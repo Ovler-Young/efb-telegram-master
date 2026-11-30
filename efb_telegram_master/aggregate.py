@@ -50,12 +50,16 @@ class MemberRange(TypedDict):
     end: int
 
 
-class AggregatePayload(TypedDict):
+class _AggregateFields(TypedDict):
     format_version: int
     revision: int
     children: List[SourceMember]
     confirmed_text: str
     confirmed_ranges: List[MemberRange]
+
+
+class AggregatePayload(_AggregateFields, total=False):
+    caption: bool  # The container is a photo's caption; older payloads never have it.
 
 
 @dataclass(frozen=True)
@@ -221,6 +225,13 @@ def _author_html(header: str, member: SourceMember,
     return AuthorEmojiHeader(header, emoji, offset).html_with_emoji()
 
 
+def _length_limit(confirmed: AggregatePayload | None) -> int:
+    """A photo's caption holds less text than a message."""
+    if confirmed and confirmed.get("caption"):
+        return int(MessageLimit.CAPTION_LENGTH)
+    return int(MessageLimit.MAX_TEXT_LENGTH)
+
+
 def render_members(members: List[SourceMember], *, admin_id: Optional[int] = None,
                    history: bool = False, display_timezone: ZoneInfo = DEFAULT_TIMEZONE,
                    confirmed: Optional[AggregatePayload] = None,
@@ -303,7 +314,7 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
     if not text_parts:
         return RenderedAggregate("[message removed]", "[message removed]", [])
     if (not history and not _compact_status and
-            len("\n\n".join(text_parts)) > int(MessageLimit.MAX_TEXT_LENGTH) and
+            len("\n\n".join(text_parts)) > _length_limit(confirmed) and
             any(member["status"] == MemberStatus.REDIRECTED for member in members)):
         return render_members(members, admin_id=admin_id, display_timezone=display_timezone,
                               confirmed=confirmed, author_emoji=author_emoji, _compact_status=True)
@@ -314,8 +325,11 @@ def make_aggregate(members: List[SourceMember], revision: int, *,
                    admin_id: Optional[int] = None, display_timezone: ZoneInfo = DEFAULT_TIMEZONE,
                    confirmed: Optional[AggregatePayload] = None) -> AggregatePayload:
     rendered = render_members(members, admin_id=admin_id, display_timezone=display_timezone, confirmed=confirmed)
-    return AggregatePayload(format_version=1, revision=revision, children=members,
-                            confirmed_text=rendered.text, confirmed_ranges=rendered.ranges)
+    aggregate = AggregatePayload(format_version=1, revision=revision, children=members,
+                                 confirmed_text=rendered.text, confirmed_ranges=rendered.ranges)
+    if confirmed and confirmed.get("caption"):
+        aggregate["caption"] = True
+    return aggregate
 
 
 def aggregate_fits(members: List[SourceMember], *, max_members: int = 200,
@@ -331,5 +345,5 @@ def aggregate_fits(members: List[SourceMember], *, max_members: int = 200,
         member for member in members if member["status"] != MemberStatus.REDIRECTED]
     return (len(members) <= max_members and
             len(render_members(members, admin_id=admin_id, display_timezone=display_timezone,
-                               confirmed=confirmed).text) <= int(MessageLimit.MAX_TEXT_LENGTH) and
+                               confirmed=confirmed).text) <= _length_limit(confirmed) and
             len(pickle.dumps(payload_members, protocol=5)) <= max_payload_bytes)

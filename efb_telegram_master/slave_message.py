@@ -220,11 +220,13 @@ class SlaveMessageProcessor(LocaleMixin):
                 return msg
             if msg.edit and self._aggregate_source_edit(aggregation, key, msg, msg_template, silent):
                 return msg
-            if (self.flag("text_aggregation")
-                    and self.flag.allows_text_aggregation(
-                        msg.chat, slave_origin_uid,
-                        self.db.get_text_aggregation_override(msg.chat.module_id, msg.chat.uid))
-                    and not msg.edit and msg.type == MsgType.Text and not msg.commands):
+            # Texts combine; a photo can take the texts that follow it into its caption.
+            aggregating = (self.flag("text_aggregation")
+                           and not msg.edit and msg.type in (MsgType.Text, MsgType.Image) and not msg.commands
+                           and self.flag.allows_text_aggregation(
+                               msg.chat, slave_origin_uid,
+                               self.db.get_text_aggregation_override(msg.chat.module_id, msg.chat.uid)))
+            if aggregating and msg.type == MsgType.Text:
                 from .aggregate import make_source_member
                 source = ETMMsg.from_efbmsg(msg, self.chat_manager)
                 key = (slave_origin_uid, int(tg_dest), str(thread_id) if thread_id is not None else None)
@@ -260,6 +262,11 @@ class SlaveMessageProcessor(LocaleMixin):
                         and (self.flag("text_aggregation") or key in aggregation.streams)):
                     with aggregation.independent(key):
                         aggregation.close_source_routes(key)
+                        if aggregating and msg.type == MsgType.Image:
+                            from .aggregate import make_source_member
+                            aggregation.follow_image(key, make_source_member(
+                                ETMMsg.from_efbmsg(msg, self.chat_manager),
+                                display_prefix=msg_template.removesuffix(":")))
                         self.dispatch_message(msg, msg_template, old_msg_id, tg_dest, thread_id, silent,
                                               dedupe_key=dedupe_key)
                 else:

@@ -33,10 +33,13 @@ class _Stream:
     # The (base, generation) the latest close replaced. Only a close overwrites it
     # and only a reopen consumes it; an append leaves it alone.
     closed: Optional[tuple] = None
+    # The photo just sent independently, whose caption the next text may join. Memory only.
+    lead: dict | None = None
 
     def close(self) -> None:
         self.closed = (self.base, self.generation)
         self.base = None
+        self.lead = None
         self.generation += 1
 
     def reopen(self) -> None:
@@ -242,7 +245,8 @@ class LiveTextAggregation:
                            base=stream.base, inherit=inherit, generation=stream.generation,
                            recent=stream.recent, last_new=now, waiting=waiting,
                            due=(now + window) if waiting else now,
-                           silent=silent)
+                           silent=silent, lead=stream.lead)
+            stream.lead = None
             request = QueueRequest("send_message", (), {"chat_id": key[1], "text": "", "_slave_id": key[0],
                                                          "_send_mode": "eventual"},
                                    encode_aggregation(context), predecessor_id=predecessor)
@@ -272,6 +276,15 @@ class LiveTextAggregation:
         finally:
             if reserved[0]:
                 self.scheduler._lock.release()
+
+    def follow_image(self, key, member):
+        """Let the next text of this source join the image now sent independently, as its caption.
+
+        Call inside ``independent(key)``; any later close of the stream forgets the image.
+        """
+        stream = self.streams[tuple(key)]
+        stream.lead = member
+        stream.last_new = member["received_time"].timestamp()
 
     def bind_independent_requests(self, requests):
         boundary = self._independent.get()
@@ -420,6 +433,8 @@ class LiveTextAggregation:
                 log = self.manager.channel.db.get_msg_log(master_msg_id=f"{context['key'][1]}.{base['message_id']}")
                 if log and log.aggregate and log.aggregate["revision"] > base["aggregate"]["revision"]:
                     base = dict(base, aggregate=log.aggregate)
+            elif context.get("lead") and not context.get("incoming_boundary"):
+                base = self._image_base(context)
             members = context["members"]
             children = None
         owner = base and base["owner"]
@@ -446,6 +461,9 @@ class LiveTextAggregation:
             operation = "edit_message_text"
             kwargs.pop("disable_notification")
             kwargs["message_id"] = base["message_id"]
+            if aggregate.get("caption"):
+                operation = "edit_message_caption"
+                kwargs["caption"] = kwargs.pop("text")
         elif context["key"][2] is not None:
             kwargs["message_thread_id"] = int(context["key"][2])
         frozen = dict(format_version=1, kind=ContextKind.AGGREGATE, key=context["key"], aggregate=aggregate,
@@ -458,6 +476,19 @@ class LiveTextAggregation:
         if can_edit:
             self.container_tails[f"{context['key'][1]}.{base['message_id']}"] = row.id
         return result
+
+    def _image_base(self, context):
+        """The confirmed photo a text batch follows, as a one-member caption container."""
+        lead = context["lead"]
+        resolved = self.manager.channel.db.resolve_source_member(*member_identity(lead),
+                                                                 str(context["key"][1]), context["key"][2])
+        log = resolved[0] if resolved else None
+        if log is None or log.aggregate or log.media_type != "Photo" or log.master_msg_id_alt:
+            # Not sent, not sent as a photo, or already moved: the text starts its own message.
+            return None
+        aggregate = make_aggregate([lead], 0, admin_id=self.admin_id, display_timezone=self.display_timezone)
+        aggregate["caption"] = True
+        return {"message_id": int(log.master_msg_id.rsplit(".", 1)[1]), "owner": log.sender_bot_id, "aggregate": aggregate}
 
     def reconcile(self, row, receipt, sender_bot_id, file_bot_id=None):
         context = decode_aggregation(row.log_context)

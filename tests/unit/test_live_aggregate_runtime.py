@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
-from telegram import Chat, Message
+from telegram import Chat, Message, PhotoSize
 from telegram.error import BadRequest, NetworkError, RetryAfter
 
 from efb_telegram_master.aggregate import make_source_member, member_identity
@@ -55,6 +55,15 @@ class Transport:
         saved["caption"] = html.unescape(re.sub(r"<[^>]+>", "", caption or "")) if parse_mode == "HTML" else caption
         saved["caption_entities"] = [entity.to_dict() for entity in kwargs.get("caption_entities", [])]
         message = Message.de_json(saved, None)
+        self.messages[message_id] = message
+        return message
+
+    def send_photo(self, chat_id, photo, caption=None, **kwargs):
+        self.calls.append(("send_photo", chat_id, caption, kwargs))
+        message_id = len(self.messages) + 1
+        message = Message(message_id, datetime.datetime.now().astimezone(), Chat(chat_id, "supergroup"),
+                          caption=caption, photo=[PhotoSize("photo-file", "photo-unique", 100, 100)],
+                          message_thread_id=kwargs.get("message_thread_id"))
         self.messages[message_id] = message
         return message
 

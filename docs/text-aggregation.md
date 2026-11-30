@@ -80,7 +80,13 @@ Whether a new text message is aggregated is decided in this order:
 2. The chat's stored value, when it is `True` or `False`.
 3. Otherwise `text_aggregation_rules` when configured; else `text_aggregation_origins` and `text_aggregation_chat_types` (a missing filter allows everything). The decision is made in `Flags.allows_text_aggregation` in `utils.py`.
 
-Messages with commands and non-text messages are never aggregated. Edits of a
+Messages with commands and non-text messages are never aggregated, with one
+exception: when a photo was just sent, the texts that follow it are added to the
+photo's caption, under the same conditions as for texts (otherwise they start a
+new message). The photo then becomes the first member of the container, which
+is saved with `caption: True` and is limited to Telegram's 1024-character
+caption. After a restart, for a photo sent as a file, or when the text goes out
+through another bot than the photo, the text starts a new message. Edits of a
 source that is already a member are not subject to this decision.
 
 ### The `/aggregation` command

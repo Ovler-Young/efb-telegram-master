@@ -1,8 +1,10 @@
 import copy
+import re
 import threading
 from types import SimpleNamespace
 from unittest.mock import patch, Mock
 import datetime
+from pathlib import Path
 
 import pytest
 from telegram.error import BadRequest, NetworkError
@@ -976,3 +978,96 @@ def test_chat_override_precedence_and_master_switch(runtime):
     assert {row.slave_message_id for row in rows if not row.aggregate} == {
         'inherited-exclusion', 'explicit-off', 'reset', 'global-disabled',
     }
+
+
+def photo_then_text(manager, handler, *, before_text=lambda: None, text="after the photo"):
+    manager.channel.flag.config["text_aggregation"] = True
+    image = source("photo", "photo caption")
+    image.type, image.mime = MsgType.Image, "image/png"
+    image.path = Path(__file__).parent.parent / "mocks" / "A.png"
+    image.file = image.path.open("rb")
+    image.chat.members.append(image.author)
+    handler.send_message(image)
+    before_text()
+    message = source("text", text)
+    message.chat.members.append(message.author)
+    handler.send_message(message)
+    while manager._outbound_queue.aggregation_rows() or manager._outbound_queue.sent_pending():
+        complete(manager)
+    return [call[0] for call in manager.transport.calls]
+
+
+@pytest.mark.parametrize("photo_confirmed_first", [False, True])
+def test_text_after_a_photo_joins_its_caption_and_follows_edits_and_removal(runtime, photo_confirmed_first):
+    manager = runtime
+    handler = processor(manager)
+    calls = photo_then_text(manager, handler, before_text=(lambda: complete(manager)) if photo_confirmed_first
+                            else (lambda: None))
+    assert calls == ["send_photo", "edit_message_caption"]
+    row = MsgLog.get()
+    assert row.media_type == "Photo" and row.aggregate["caption"]
+    assert [child["source_id"] for child in row.aggregate["children"]] == ["photo", "text"]
+    assert manager.transport.messages[1].caption == row.text
+    assert re.fullmatch(r"Alice: [\d:]+\nphoto caption\n\nAlice: [\d:]+\nafter the photo", row.text)
+    edit(handler, "text", "edited text")
+    complete(manager)
+    remove(handler, "text")
+    complete(manager)
+    assert [call[0] for call in manager.transport.calls[2:]] == ["edit_message_caption"] * 2
+    assert manager.transport.calls[2][2].endswith("\nedited text")
+    assert manager.transport.calls[3][2].endswith("\n<s>edited text</s>")
+    assert MsgLog.select().count() == 1
+
+
+@pytest.mark.parametrize("case", ["idle", "capacity", "caption too long", "other bot", "restart"])
+def test_text_after_a_photo_starts_its_own_message_when_it_cannot_join(runtime, make_queue, case):
+    manager = runtime
+    handler = processor(manager)
+    text = "x" * 1100 if case == "caption too long" else "after the photo"
+    flags = manager.channel.flag.config
+    if case == "idle":
+        flags["text_aggregation_idle_seconds"] = 0
+    if case == "capacity":
+        flags["text_aggregation_max_members"] = 1
+    if case == "other bot":
+        manager.sender_id = "700"
+
+    def before_text():
+        complete(manager)
+        manager.sender_id = None
+        if case == "restart":
+            restart(manager, make_queue=make_queue)
+
+    assert photo_then_text(manager, handler, before_text=before_text, text=text) == ["send_photo", "send_message"]
+    photo, message = MsgLog.select().order_by(MsgLog.master_msg_id)
+    assert photo.aggregate is None and photo.media_type == "Photo"
+    assert [child["source_id"] for child in message.aggregate["children"]] == ["text"]
+
+
+def test_a_caption_edit_interrupted_by_a_restart_completes_when_sent_again(runtime, make_queue):
+    manager = runtime
+    handler = processor(manager)
+
+    def interrupt_after_telegram_applies_the_caption():
+        complete(manager)
+        scheduler = manager._outbound_scheduler
+        message = source("first", "after the photo")
+        message.chat.members.append(message.author)
+        handler.send_message(message)
+        scheduler.dispatch_once()
+        next(iter(scheduler.in_flight.values())).future.result(timeout=2)  # The answer is never read.
+        restart(manager, make_queue=make_queue)
+        real_edit = manager.transport.edit_message_caption
+
+        def caption_already_applied(chat_id, message_id, caption=None, **kwargs):
+            manager.transport.edit_message_caption = real_edit
+            manager.transport.calls.append(("edit_message_caption", chat_id, caption, {"message_id": message_id}))
+            raise BadRequest("Message is not modified: specified new message content and reply markup "
+                             "are exactly the same")
+
+        manager.transport.edit_message_caption = caption_already_applied
+
+    calls = photo_then_text(manager, handler, before_text=interrupt_after_telegram_applies_the_caption, text="next")
+    assert calls == ["send_photo", "edit_message_caption", "edit_message_caption", "edit_message_caption"]
+    assert not manager._outbound_queue.connection.execute("SELECT id FROM outbound_queue").fetchall()
+    assert [child["source_id"] for child in MsgLog.get().aggregate["children"]] == ["photo", "first", "text"]

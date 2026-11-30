@@ -1738,7 +1738,7 @@ class TelegramBotManager(LocaleMixin):
         try:
             result = call_method()
         except telegram.error.BadRequest as error:
-            if (kwargs.get("_live_aggregate") and row.operation == "edit_message_text"
+            if (kwargs.get("_live_aggregate") and row.operation in {"edit_message_text", "edit_message_caption"}
                     and "message is not modified" in str(error).lower()):
                 from datetime import datetime, timezone
                 from .queued_log import decode_aggregation
