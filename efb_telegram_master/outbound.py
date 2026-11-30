@@ -79,6 +79,8 @@ RETAINED_OPERATIONS = MESSAGE_CREATING_OPERATIONS | EDIT_OPERATIONS
 # Retry reason of an edit whose result is unknown. Repeating an edit is harmless,
 # so it is tried once more instead of being held like a send.
 UNCONFIRMED_EDIT_RETRY = "unconfirmed_edit"
+# Retry reason of a send whose result is unknown: it is sent once more, then held.
+UNCONFIRMED_SEND_RETRY = "unconfirmed_send"
 # Longest Telegram error description kept with a held row.
 HOLD_REASON_LIMIT = 200
 
@@ -1171,22 +1173,23 @@ class OutboundQueue:
         """Settle every attempt a restart left in flight, whoever left it.
 
         Nothing is in flight while the queue opens. A send's outcome is unknown, so
-        it is held like a send whose answer was lost and is never sent again by the
-        bot; a held row does not keep the rows after it waiting. An edit is sent
-        again as stored: if it already applied, Telegram answers "message is not
-        modified", which counts as delivered.
+        it is treated like a send whose answer was lost: sent once more, or held if
+        it already was; a held row does not keep the rows after it waiting. An edit
+        is sent again as stored: if it already applied, Telegram answers "message is
+        not modified", which counts as delivered.
         """
         interrupted = connection.execute(
-            "SELECT id, telegram_chat_id, operation FROM outbound_queue "
+            "SELECT id, telegram_chat_id, operation, priority, unconfirmed_at FROM outbound_queue "
             "WHERE delivery_state=? AND delivery_hold=? ORDER BY id", (QUEUED, HoldKind.IN_FLIGHT.value),
         ).fetchall()
-        for row_id, chat_id, operation in interrupted:
-            if operation in EDIT_OPERATIONS:
+        for row_id, chat_id, operation, priority, unconfirmed_at in interrupted:
+            resend = operation in MESSAGE_CREATING_OPERATIONS and priority == 0 and unconfirmed_at is None
+            if operation in EDIT_OPERATIONS or resend:
                 connection.execute(
                     "UPDATE outbound_queue SET delivery_hold=NULL, reconcile_attempts=0, reconcile_after=0, "
                     "unconfirmed_at=COALESCE(unconfirmed_at, ?) WHERE id=?", (time.time(), row_id),
                 )
-                outcome = "its edit is sent again"
+                outcome = "it is sent once more" if resend else "its edit is sent again"
             else:
                 connection.execute(
                     "UPDATE outbound_queue SET delivery_hold=? WHERE id=?",
@@ -3045,8 +3048,8 @@ class OutboundQueue:
             message_id = args[index]
         return message_id if isinstance(message_id, int) else None
 
-    def edit_unconfirmed(self, row_id: int) -> bool:
-        """Whether Telegram did not confirm an earlier try of this edit."""
+    def earlier_try_unconfirmed(self, row_id: int) -> bool:
+        """Whether Telegram did not confirm an earlier try of this row."""
         with self._lock:
             row = self.connection.execute(
                 "SELECT unconfirmed_at FROM outbound_queue WHERE id=?", (row_id,)
@@ -3126,7 +3129,7 @@ class OutboundQueue:
         """Count a send that failed with a retryable error; retry at ``retry_at`` (Unix time).
 
         The deadline is stored once the row is failing. ``unconfirmed`` records
-        that Telegram may have applied this try (an edit whose result is unknown).
+        that Telegram may have applied this try (its result is unknown).
 
         Flood waits are not counted: they hold back the whole chat, not this row.
         A row that is not waiting (its attempt was not released) is left
@@ -4393,6 +4396,15 @@ class OutboundQueueScheduler:
                             row_id, submitted.row.operation, type(error).__name__,
                             type(error.__cause__).__name__ if error.__cause__ else "none",
                         )
+                    unconfirmed_send = decision.retry_reason == UNCONFIRMED_SEND_RETRY
+                    if unconfirmed_send:
+                        logging.getLogger(__name__).warning(
+                            "Queue row %s (%s): Telegram did not confirm the send (error=%s/%s, sender=%s); "
+                            "sending it once more, held if that is not confirmed either.",
+                            row_id, submitted.row.operation, type(error).__name__,
+                            type(error.__cause__).__name__ if error.__cause__ else "none",
+                            submitted.selection.sender_bot_id or "main",
+                        )
                     if decision.kind == "retry_eventual" and (submitted.row.priority == 0 or unconfirmed_edit):
                         if decision.retry_at is None:
                             raise RuntimeError("Retry decision requires a retry deadline.")
@@ -4403,7 +4415,7 @@ class OutboundQueueScheduler:
                             if not isinstance(error, RetryAfter):
                                 self.queue.defer_failed_send(
                                     row_id, time.time() + max(0.0, decision.retry_at - time.monotonic()),
-                                    unconfirmed=unconfirmed_edit,
+                                    unconfirmed=unconfirmed_edit or unconfirmed_send,
                                 )
                         except Exception as persistence_error:
                             self._stop_for_persistence_error(persistence_error)

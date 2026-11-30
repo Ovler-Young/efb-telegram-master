@@ -20,6 +20,7 @@ from efb_telegram_master.db_runtime import connection_scope
 from efb_telegram_master.outbound import HISTORY_REPLAY_KEY, OutboundQueueScheduler
 from tests.unit.test_outbound_queue_runtime_evidence import ControlledExecutor, manager_adapter
 from tests.unit.test_live_aggregate import source, receipt, SourceCache
+from tests.unit.test_delivery_uncertainty import tried_once
 from tests.unit.test_database_safety import (
     postgres_config as postgres_config, postgres_server_config as postgres_server_config,
 )
@@ -423,7 +424,7 @@ def test_video_copy_success_never_invokes_file_id_fallback(history, make_queue):
 
 
 @pytest.mark.parametrize('during_fallback', [False, True])
-def test_video_response_loss_stays_uncertain_and_is_never_sent_again(history, during_fallback, make_queue):
+def test_video_response_loss_after_its_resend_stays_uncertain_and_is_not_sent_again(history, during_fallback, make_queue):
     target = populate(history, [None])
     timeout = TimedOut()
     timeout.__cause__ = httpx.ReadTimeout('response lost')
@@ -434,6 +435,7 @@ def test_video_response_loss_stays_uncertain_and_is_never_sent_again(history, du
     try:
         manager.enqueue_history_operation(source_key='slave chat', target_chat_id=-1002,
             operation=op, args=(), kwargs=kwargs, history_entry_ids=[target.id])
+        tried_once(manager._outbound_queue)
         scheduler.dispatch_once()
         finish_attempt(executor, scheduler)
         for _ in range(5):

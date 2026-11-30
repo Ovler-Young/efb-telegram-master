@@ -18,6 +18,7 @@ from efb_telegram_master.queued_log import encode_aggregation
 from tests.unit.test_delivery_uncertainty import (
     accepted_then_lost_response,
     setup_manager,
+    tried_once,
 )
 
 CHAT = -1001
@@ -245,10 +246,11 @@ def test_a_long_edit_applied_without_an_answer_still_sends_its_full_text(tmp_pat
     queue.close()
 
 
-def test_a_timed_out_send_is_still_held_with_telegrams_error_text(tmp_path, make_queue):
+def test_a_timed_out_send_sent_once_more_is_held_with_telegrams_error_text(tmp_path, make_queue):
     queue = make_queue(tmp_path)
     row_id, _ = queue.enqueue_many([QueueRequest("send_message", (CHAT, "hello"), {"_slave_id": "slave"})],
                                    OPERATIONS.__getitem__)
+    tried_once(queue)
     manager = setup_manager(queue)
     manager.TRANSPORT_RETRY_SECONDS = 0
     attempts = []

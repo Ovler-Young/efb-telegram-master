@@ -1253,9 +1253,10 @@ def test_bot_stops_itself_when_the_send_worker_stops_for_good(tmp_path, monkeypa
 
     kill.assert_called_once_with(os.getpid(), signal.SIGTERM)
     reopened = make_queue(tmp_path)
+    # The interrupted send is kept and sent once more.
     assert reopened.connection.execute(
         "SELECT delivery_hold FROM outbound_queue WHERE id=?", (row_id,)
-    ).fetchone()[0] == "uncertain:TimedOut/Restart"
+    ).fetchone() == (None,)
 
 
 def test_bot_stops_itself_when_a_database_error_ends_the_send_worker(tmp_path, monkeypatch, make_queue):

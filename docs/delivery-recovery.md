@@ -17,8 +17,14 @@ Held rows keep their payload, sidecar and original MsgLog context. They are not
 silently marked sent and are not deleted. Other runnable rows, including newer
 messages to the same chat, continue. Definite RetryAfter rejections still retry
 at the requested deadline. ConnectError/ConnectTimeout/PoolTimeout causes are
-also retryable because the HTTP request was not sent. Read/write failures and
-unknown network outcomes are not blindly retried for message-creating calls.
+also retryable because the HTTP request was not sent. After a read/write failure
+or another unknown network outcome, a queued message-creating call is sent once
+more after the transport retry delay; its sender rests in that chat for a minute,
+so another sender that is in the chat takes it. Most such sends never reached the
+chat, so a duplicate is rare. The earlier try is recorded in `unconfirmed_at`, and
+a second unknown outcome holds the row as above. The log shows `Telegram did not
+confirm the send ... sending it once more`. A call whose caller waits for the
+answer (creating a forum topic, for example) is held at once.
 
 A text or caption edit (`edit_message_text`, `edit_message_caption`) whose
 result is ambiguous for the same reasons is not held, unless it appends new
@@ -125,7 +131,8 @@ original bot. Edit/delete routing continues to use the actual author.
 ## Diagnostics and streaming
 
 `etm_outbound_failures_total{stage="uncertain"}` counts newly detected ambiguous
-results of sends. A retried edit counts as a retry with reason `unconfirmed_edit`,
+results of sends. A send tried once more counts as a retry with reason
+`unconfirmed_send`, a retried edit as one with reason `unconfirmed_edit`,
 and a dropped edit as a `terminal` failure. A healthy worker can coexist with held
 records; queue depth alone does not mean that those records are awaiting a safe
 automatic retry.
@@ -200,7 +207,7 @@ Every row of the outbound queue (the `outbound_queue` table, in `outbound-queue.
 on SQLite and in the same PostgreSQL schema as the message tables on PostgreSQL) is in
 exactly one state, read from its `delivery_state` and `delivery_hold` columns (and `reconcile_after` for a
 deferred row). `hold_reason` only explains a hold with the error's text, and
-`unconfirmed_at` only marks an edit whose earlier try Telegram did not confirm;
+`unconfirmed_at` only marks a send or edit whose earlier try Telegram did not confirm;
 neither decides a state. A queue written by an earlier version gains both
 columns when this version opens it (SQLite) or at database startup
 (PostgreSQL); rows from before then have them empty. An earlier version still
@@ -218,8 +225,8 @@ Stored spellings never change between versions.
 |---|---|---|---|
 | waiting | `queued` / NULL | Will be sent when its destination's turn comes. | None. |
 | deferred | `queued` / NULL, `reconcile_after` ahead | Media acquisition failed before any send, or a send kept failing with a retryable error (a connection that never reached Telegram, a chat migration) for 3 attempts; retried after a backoff. Earlier failed sends are retried after a backoff the scheduler keeps in memory, and the row stays waiting. | None. |
-| in_flight | `queued` / `in_flight` | Attempt recorded before submission. Only a send in progress is in this state: opening the queue settles any row a restart left here, a send into `uncertain:TimedOut/Restart` and an edit back to waiting. | None while the bot runs. |
-| uncertain | `queued` / `uncertain:<Class>[/<Cause>]` | Ambiguous result of a send: Telegram may have accepted it. `uncertain:TimedOut/Restart` is a send a restart interrupted. An edit is retried once or dropped instead, unless it appends new messages (see the top of this guide). | `/confirm_send` on the delivered message. |
+| in_flight | `queued` / `in_flight` | Attempt recorded before submission. Only a send in progress is in this state: opening the queue settles any row a restart left here: a send or an edit back to waiting, or a send already tried once into `uncertain:TimedOut/Restart`. | None while the bot runs. |
+| uncertain | `queued` / `uncertain:<Class>[/<Cause>]` | Ambiguous result of a send that was already tried once more, or that its caller waited for: Telegram may have accepted it. `uncertain:TimedOut/Restart` is such a send a restart interrupted. An edit is retried once or dropped instead, unless it appends new messages (see the top of this guide). | `/confirm_send` on the delivered message. |
 | uncertain (operator) | `queued` / `uncertain:operator_observed_delivery` | Held offline by `hold_send` for a send already seen on Telegram. | `/confirm_send`; any configured bot is accepted. |
 | invalid_payload | `queued` / `invalid_payload` | The stored request cannot be decoded. Not evidence of delivery. | Investigate the row. |
 | history_failed | `queued` / `history_failed:<Class>` | History replay was rejected. Startup re-queues `RequiredSenderUnavailableError` rows that never started an attempt. | Investigate, or `/confirm_send` if it was delivered. |
@@ -330,8 +337,9 @@ invalid_payload; hold_uncertain is not allowed there, so the row was left
 unchanged.` It is handled like any other queue persistence error, and the row
 keeps its bytes. In particular a hold never replaces another hold, and an
 acquisition retry never clears one. Settling an interrupted `in_flight` row when
-the queue opens writes the row straight to the state `hold_uncertain` (a send)
-or `release_attempt` (an edit) would leave it in, uncertain or waiting; it is
+the queue opens writes the row straight to the state `hold_uncertain` (a send
+already tried once) or `release_attempt` (any other send or an edit) would leave
+it in, uncertain or waiting; it is
 not an event, and it leaves the row's payload and sender as stored. Three events
 are reported instead of stopping: releasing a row that is not in flight logs
 `Send attempt not released: ...`, counting a failed send on a row that is not
@@ -379,8 +387,10 @@ the chat after the messages that overtook it; nothing is dropped.
 
 Opening the queue settles every attempt a restart or a host reboot left in
 flight, whichever build left it, so the rows after it are not kept waiting.
-A send is held as `uncertain:TimedOut/Restart` and is never sent again by
-itself; `/confirm_send` resolves it as for a send whose answer was lost. This
+A send is released and sent once more, as after a lost answer; a send that was
+already tried once, or that its caller waited for, is held as
+`uncertain:TimedOut/Restart` instead, and `/confirm_send` resolves it as for a
+send whose answer was lost. This
 is the one hold whose second part is not an exception class: it names the
 cause, and its first part keeps the held send handled like a timed-out one by
 `/confirm_send` and the clearing tool. An edit is released as stored and sent
@@ -389,7 +399,7 @@ out unchanged by the bot that owns the container, and if Telegram had already
 applied it, "message is not modified" counts as delivered. A second lost answer
 on it holds it or drops it as described at the top of this guide. Each row logs
 `Queue row N for chat C (operation) was interrupted by a restart while
-sending; ...`, saying whether it was held or its edit is sent again.
+sending; ...`, saying whether it was held or sent again.
 
 Some dependents of a failing row need its Telegram message, not only its turn:
 an edit of a container (`member_update`, including a removal or routing hint),

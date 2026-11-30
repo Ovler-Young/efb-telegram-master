@@ -50,8 +50,10 @@ from .outbound import (
     OutboundQueueScheduler,
     QUEUED_OPERATIONS,
     EDIT_OPERATIONS,
+    MESSAGE_CREATING_OPERATIONS,
     RETAINED_OPERATIONS,
     UNCONFIRMED_EDIT_RETRY,
+    UNCONFIRMED_SEND_RETRY,
     telegram_error_text,
     transport_definitely_not_sent,
     IllegalAggregationTransitionError,
@@ -396,6 +398,7 @@ class TelegramBotManager(LocaleMixin):
     SHUTDOWN_DRAIN_TIMEOUT = 5.0
     SHUTDOWN_JOIN_GRACE = 1.0
     TRANSPORT_RETRY_SECONDS = 1.0
+    UNCONFIRMED_SEND_COOLDOWN_SECONDS = 60.0
     _bot_chat_state_lock_initialization_lock = threading.Lock()
 
     # Type declarations for instance attributes assigned in __init__
@@ -1747,7 +1750,7 @@ class TelegramBotManager(LocaleMixin):
                                        text=context["aggregate"]["confirmed_text"],
                                        message_thread_id=int(key[2]) if key[2] is not None else None)
             if (row.operation in EDIT_OPERATIONS and "message is not modified" in str(error).lower()
-                    and self._outbound_queue.edit_unconfirmed(row.id)):
+                    and self._outbound_queue.earlier_try_unconfirmed(row.id)):
                 # Telegram applied the earlier try of this edit and only its answer was lost.
                 if row.operation == "edit_message_caption":
                     # Its message log needs the media from Telegram's answer, so
@@ -2040,8 +2043,24 @@ class TelegramBotManager(LocaleMixin):
                 time.monotonic() + self.TRANSPORT_RETRY_SECONDS,
                 UNCONFIRMED_EDIT_RETRY,
             )
-        # No response is not a negative acknowledgment. Retain the log and media,
-        # and never let a restart turn an unknown result into another remote send.
+        # A send whose answer was lost most often never reached the chat: it is
+        # sent once more, and its sender rests in that chat so another sender can
+        # take it (a hang stays with its sender). Only a second loss holds it.
+        if (operation in MESSAGE_CREATING_OPERATIONS and ambiguous_network and row.priority == 0
+                and not self._outbound_queue.earlier_try_unconfirmed(row.id)):
+            key = (selection.sender_bot_id, getattr(error, "_etm_telegram_chat_id", row.telegram_chat_id))
+            with self._get_bot_chat_state_lock():
+                self._bot_chat_disabled_until[key] = max(
+                    self._bot_chat_disabled_until.get(key, 0.0),
+                    time.monotonic() + self.UNCONFIRMED_SEND_COOLDOWN_SECONDS,
+                )
+            return QueuedCompletionDecision(
+                QueuedCompletionKind.RETRY_EVENTUAL,
+                time.monotonic() + self.TRANSPORT_RETRY_SECONDS,
+                UNCONFIRMED_SEND_RETRY,
+            )
+        # No response is not a negative acknowledgment. Retain the log and media;
+        # a send that already had its one more try is not sent again by the bot.
         if isinstance(error, InvalidTelegramResponseError) or operation in RETAINED_OPERATIONS and (
             ambiguous_network or not isinstance(error, telegram.error.TelegramError)
             or (type(error) is telegram.error.TelegramError and isinstance(error.__cause__, ValueError))

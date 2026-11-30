@@ -22,6 +22,7 @@ from efb_telegram_master.slave_message import SlaveMessageProcessor
 from efb_telegram_master.utils import chat_id_to_str
 from tests.unit.test_live_aggregate import source, SourceCache
 from tests.unit.test_live_aggregate_runtime import runtime, append, complete
+from tests.unit.test_delivery_uncertainty import tried_once
 
 
 def restart(manager, make_queue):
@@ -449,6 +450,7 @@ def test_an_edit_waiting_for_a_first_send_that_ended_held_is_held_and_sending_go
     manager.TRANSPORT_RETRY_SECONDS = 0
     queue, scheduler = manager._outbound_queue, manager._outbound_scheduler
     append(manager, "one", 1, "original")
+    tried_once(queue)
     manager.transport.error = error
     scheduler.dispatch_once()
     (_, submitted), = scheduler.in_flight.items()
@@ -485,6 +487,7 @@ def test_a_removal_behind_a_standalone_send_that_ended_held_is_held_and_sending_
     message.commands = MessageCommands([MessageCommand(name="Action", callable_name="action")])
     with patch("ehforwarderbot.coordinator.get_module_by_id", return_value=SimpleNamespace(action=lambda: "x")):
         handler.send_message(message)
+        tried_once(queue)
         manager.transport.error = error
         scheduler.dispatch_once()
         for submitted in tuple(scheduler.in_flight.values()):
