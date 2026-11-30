@@ -214,7 +214,9 @@ def test_only_legacy_unattempted_sender_rejection_is_released(history, hold, att
     queue = manager._outbound_queue
     enqueue_owned(manager, target, operation, kwargs)
     with queue.connection:
-        queue.connection.execute('UPDATE outbound_queue SET delivery_hold=?, attempt_started_at=?', (hold, 123.0 if attempted else None))
+        # An interrupted send already sent once more stays held after the restart.
+        queue.connection.execute('UPDATE outbound_queue SET delivery_hold=?, attempt_started_at=?, unconfirmed_at=1',
+                                 (hold, 123.0 if attempted else None))
     queue.close()
     with_reopened = make_queue(history.path)
     try:

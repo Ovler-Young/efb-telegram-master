@@ -1473,7 +1473,7 @@ def test_postgresql_payload_version_reads_under_the_queue_lock(tmp_path, postgre
         queue.close()
 
 
-def test_postgresql_queue_has_one_owner_and_holds_interrupted_sends(tmp_path, postgres_config, manager_factory):
+def test_postgresql_queue_has_one_owner_and_sends_an_interrupted_send_once_more(tmp_path, postgres_config, manager_factory):
     manager_factory(tmp_path, postgres_config)
     queue = _postgresql_queue(tmp_path / "first", postgres_config)
     try:
@@ -1487,8 +1487,8 @@ def test_postgresql_queue_has_one_owner_and_holds_interrupted_sends(tmp_path, po
     reopened = _postgresql_queue(tmp_path / "second", postgres_config)
     try:
         assert reopened.connection.execute(
-            "SELECT delivery_hold FROM outbound_queue WHERE id = ?", (row_id,)
-        ).fetchone() == ("uncertain:TimedOut/Restart",)
+            "SELECT delivery_hold, unconfirmed_at IS NOT NULL FROM outbound_queue WHERE id = ?", (row_id,)
+        ).fetchone() == (None, True)
     finally:
         reopened.close()
 
@@ -1756,7 +1756,7 @@ def test_moved_queue_loads_and_progresses_exactly_as_its_sqlite_copy(
     assert rows["blocking"] in initial["ready heads"]  # A blocking row goes ahead of its lane.
     assert rows["behind waiting"] not in initial["ready heads"]
     states = {row_id: (state, attempts) for row_id, state, attempts in initial["states"]}
-    assert states[rows["in flight"]] == ("uncertain", 0)  # Opening held the interrupted send.
+    assert states[rows["in flight"]] == ("waiting", 0)  # Opening sends the interrupted send once more.
     assert states[rows["sent pending"]][0] == "sent_pending"
     assert len({state for state, _ in states.values()}) >= 6
     assert ("legacy media", b"legacy inline media") in on_postgresql

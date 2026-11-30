@@ -23,6 +23,7 @@ from efb_telegram_master.outbound import OutboundQueueScheduler, QueueRequest, S
 from efb_telegram_master.queued_log import decode_aggregation
 from efb_telegram_master.utils import ExperimentalFlagsManager, format_message_time
 from tests.unit.test_live_aggregate import source
+from tests.unit.test_delivery_uncertainty import tried_once
 
 
 class Transport:
@@ -194,7 +195,7 @@ def test_restart_interrupting_a_combined_message_does_not_keep_its_continuation_
         append(manager, "two", 5)
     scheduler = manager._outbound_scheduler
     scheduler.dispatch_once()
-    row_id, submitted = next(iter(scheduler.in_flight.items()))
+    submitted = next(iter(scheduler.in_flight.values()))
     submitted.future.result(timeout=2)  # Telegram applied it, but the answer is never read.
     queue_path = manager._outbound_queue.path.parent
     manager._outbound_queue.close()
@@ -223,9 +224,10 @@ def test_restart_interrupting_a_combined_message_does_not_keep_its_continuation_
     children = [[child["source_id"] for child in log.aggregate["children"]]
                 for log in MsgLog.select() if log.aggregate]
     if interrupted == "send":
-        # The interrupted send is never sent again; the continuation goes out as its own message.
-        assert rows == [(row_id, "uncertain:TimedOut/Restart")]
-        assert [call[0] for call in manager.transport.calls] == ["send_message", "send_message"]
+        # The interrupted send is sent once more, then the continuation joins it.
+        assert rows == []
+        assert [call[0] for call in manager.transport.calls] == ["send_message", "send_message", "edit_message_text"]
+        assert children == [["one", "three"]]
     else:
         # The interrupted edit is sent again, "not modified" completes it, then the continuation joins.
         assert rows == []
@@ -277,6 +279,7 @@ def test_rolling_count_fixed_deadline_and_topic_boundary_order(runtime):
 def test_uncertain_attempt_blocks_successor(runtime):
     manager = runtime
     append(manager, "one", 1)
+    tried_once(manager._outbound_queue)
     manager.transport.error = NetworkError("response lost")
     manager._outbound_scheduler.dispatch_once()
     submitted = next(iter(manager._outbound_scheduler.in_flight.values()))

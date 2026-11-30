@@ -37,6 +37,12 @@ class ImmediateExecutor:
 
 
 
+def tried_once(queue):
+    """Mark the queued rows as already sent once more, so a lost answer or a restart holds a send."""
+    with queue.connection:
+        queue.connection.execute("UPDATE outbound_queue SET unconfirmed_at=1")
+
+
 def fail_receipt_updates(queue, queue_backend):
     """Make every later write of a completion receipt fail, as an unavailable database would."""
     with queue.connection:
@@ -73,7 +79,7 @@ def accepted_then_lost_response(accepted, cause_type=httpx.ReadTimeout):
 
 
 @pytest.mark.parametrize("cause_type", [httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.RemoteProtocolError])
-def test_accepted_document_with_lost_response_is_not_retried_or_deleted(tmp_path, monkeypatch, cause_type, make_queue):
+def test_a_send_with_a_lost_response_is_sent_once_more_then_held(tmp_path, monkeypatch, cause_type, make_queue):
     clock = [100.0]
     monkeypatch.setattr("efb_telegram_master.outbound.time.monotonic", lambda: clock[0])
     queue = make_queue(tmp_path)
@@ -81,15 +87,29 @@ def test_accepted_document_with_lost_response_is_not_retried_or_deleted(tmp_path
         [QueueRequest("send_document", (42, b"archive bytes"), {})], lambda _: document,
     )
     accepted = []
-    manager = manager_adapter()
+    manager = setup_manager(queue)
     manager._bot = SimpleNamespace(send_document=accepted_then_lost_response(accepted, cause_type))
-    scheduler = OutboundQueueScheduler(queue, manager, ImmediateExecutor(), 1)
+    scheduler = manager._outbound_scheduler
     try:
+        scheduler.dispatch_once()
+        scheduler.harvest_completed()
+        # Its sender rests in that chat first: the send waits rather than going straight back to it.
+        clock[0] += 30.0
+        scheduler.dispatch_once()
+        assert len(accepted) == 1
+        assert queue.connection.execute(
+            "SELECT delivery_hold, unconfirmed_at IS NOT NULL FROM outbound_queue WHERE id=?", (row_id,)
+        ).fetchone() == (None, True)
         for _ in range(6):
+            clock[0] += 40.0
             scheduler.dispatch_once()
             scheduler.harvest_completed()
-            clock[0] += 40.0
-        assert len(accepted) == 1, "a lost response caused duplicate remote sends"
+        assert len(accepted) == 2, "a lost response was sent again more than once"
+        assert queue.connection.execute(
+            "SELECT delivery_hold FROM outbound_queue WHERE id=?", (row_id,)
+        ).fetchone()[0].startswith("uncertain:")
+        with pytest.raises(DeliveryUncertainError):
+            waiter.result(timeout=1)
         assert queue.connection.execute("SELECT count(*) FROM outbound_queue WHERE id=?", (row_id,)).fetchone()[0] == 1
         assert list(queue.media_dir.iterdir()), "unconfirmed media must be retained"
         assert not scheduler.stopping
@@ -115,6 +135,7 @@ def setup_manager(queue):
 def test_unknown_result_survives_restart_and_other_messages_continue(tmp_path, make_queue):
     queue = make_queue(tmp_path)
     original, _ = queue.enqueue_many([QueueRequest("send_document", (42, b"archive bytes"), {})], lambda _: document)
+    tried_once(queue)
     accepted = []
     manager = setup_manager(queue)
     manager._bot = SimpleNamespace(send_document=accepted_then_lost_response(accepted))
@@ -138,9 +159,9 @@ def test_unknown_result_survives_restart_and_other_messages_continue(tmp_path, m
     queue.close()
 
 
-def test_crash_after_remote_acceptance_before_harvest_does_not_resend(tmp_path, make_queue):
+def test_a_send_a_restart_interrupted_is_sent_once_more(tmp_path, make_queue):
     queue = make_queue(tmp_path)
-    row_id, _ = queue.enqueue_many([QueueRequest("send_document", (42, b"archive bytes"), {})], lambda _: document)
+    queue.enqueue_many([QueueRequest("send_document", (42, b"archive bytes"), {})], lambda _: document)
     sender = Mock(return_value=delivered_message())
     manager = setup_manager(queue)
     manager._bot = SimpleNamespace(send_document=sender)
@@ -154,9 +175,7 @@ def test_crash_after_remote_acceptance_before_harvest_does_not_resend(tmp_path, 
     for _ in range(3):
         manager._outbound_scheduler.dispatch_once()
         manager._outbound_scheduler.harvest_completed()
-    assert sender.call_count == 1
-    assert queue.connection.execute("SELECT delivery_hold FROM outbound_queue WHERE id=?", (row_id,)).fetchone()[0] == "uncertain:TimedOut/Restart"
-    assert manager.confirm_queued_delivery(row_id, delivered_message())
+    assert sender.call_count == 2
     assert not queue.connection.execute("SELECT id FROM outbound_queue").fetchall()
     queue.close()
 
@@ -301,8 +320,9 @@ def test_a_send_interrupted_by_a_restart_lets_later_messages_go_and_stays_confir
     # An older build left an interrupted send with its attempts already counted.
     with queue.connection:
         queue.connection.execute(
-            "UPDATE outbound_queue SET reconcile_attempts=? WHERE id=?", (attempts_left, row_id))
-    # Restart before the response was harvested: the outcome of the send is unknown.
+            "UPDATE outbound_queue SET reconcile_attempts=?, unconfirmed_at=1 WHERE id=?", (attempts_left, row_id))
+    # Restart before the response was harvested: the outcome of the send, already
+    # sent once more, is unknown.
     queue.close()
     with caplog.at_level(logging.WARNING, logger="efb_telegram_master.outbound"):
         queue = make_queue(tmp_path)
@@ -330,6 +350,7 @@ def test_operator_confirmation_writes_real_msglog_without_resending(tmp_path, ma
     manager.channel = SimpleNamespace(db=db)
     context = manager._encode_queued_log_context(QueuedDbLogContext(message_with_group(), None))
     row_id, _ = queue.enqueue_many([QueueRequest("send_document", (42, b"archive bytes"), {}, context)], lambda _: document)
+    tried_once(queue)
     accepted = []
     manager._bot = SimpleNamespace(send_document=accepted_then_lost_response(accepted))
     manager._outbound_scheduler.dispatch_once()
@@ -417,10 +438,12 @@ def test_real_ptb_httpx_lost_response_does_not_generate_second_send(tmp_path, mo
         "send_document", (42, b"archive bytes"), {"caption": "x" * 2048} if supplemental else {}
     )], lambda _: document)
     try:
+        tried_once(queue)
         manager._outbound_scheduler.dispatch_once()
         if supplemental:
             manager._outbound_scheduler.harvest_completed()
             assert waiter.result(timeout=1).message_id == 100
+            tried_once(queue)
             manager._outbound_scheduler.dispatch_once()
             [row_id] = manager._outbound_scheduler.in_flight
         failure = manager._outbound_scheduler.in_flight[row_id].future.exception()
@@ -520,6 +543,7 @@ def test_381_mb_sidecar_reaches_http_transport_without_whole_file_read(tmp_path,
     tracemalloc.start()
     try:
         row_id, _ = queue.enqueue_many([QueueRequest("send_document", (42, source), {"filename": "archive.zip"})], lambda _: document)
+        tried_once(queue)
         assert len(queue.heads()[0].payload) < 4096
         manager._outbound_scheduler.dispatch_once()
         manager._outbound_scheduler.harvest_completed()
@@ -586,6 +610,7 @@ def test_supplement_failure_keeps_content_and_reconciles_primary(tmp_path, manag
     manager._bot = SimpleNamespace(send_document=send)
     with queue.connection:
         queue.connection.execute("UPDATE outbound_queue SET reconcile_after=0")
+    tried_once(queue)
     for _ in range(4):
         manager._outbound_scheduler.dispatch_once()
         manager._outbound_scheduler.harvest_completed()
@@ -771,6 +796,7 @@ def test_long_edit_attachment_retries_presend_failure_and_holds_interrupted_send
     scheduler.dispatch_once()
     scheduler.harvest_completed()
     assert queue.connection.execute("SELECT delivery_hold FROM outbound_queue").fetchone() == (None,)
+    tried_once(queue)
     scheduler.dispatch_once()
     assert supplement.call_count == 2
     # Crash after the supplemental request, before its receipt can be harvested.
@@ -868,6 +894,8 @@ def test_confirming_primary_after_crash_preserves_pending_attachment(tmp_path, o
         return primary(*args, **kwargs)
     sender = SimpleNamespace(send_document=send, edit_message_text=send)
     manager._bot = sender
+    if operation == "send_document":
+        tried_once(queue)
     manager._outbound_scheduler.dispatch_once()
     # The primary ACK reached the process, but its durable transaction did not run.
     queue.close()
@@ -928,6 +956,7 @@ def test_history_confirmation_after_crash_uses_last_attempted_operation(tmp_path
     manager._bot = sender
     manager.get_file = Mock(return_value=SimpleNamespace(file_path=str(source)))
     scheduler = manager._outbound_scheduler
+    tried_once(queue)
     scheduler.dispatch_once()
     if path == "copy_after_retry":
         scheduler.harvest_completed()
@@ -962,6 +991,7 @@ def test_shutdown_releases_accepted_future_with_unpersistable_receipt(tmp_path, 
     )], lambda _: document)
     primary = Mock(return_value=delivered_message())
     manager._bot = SimpleNamespace(send_document=primary)
+    tried_once(queue)
     fail_receipt_updates(queue, queue_backend)
     scheduler = manager._outbound_scheduler
     scheduler.dispatch_once()
