@@ -1095,3 +1095,30 @@ def test_a_caption_edit_interrupted_by_a_restart_completes_when_sent_again(runti
     assert calls == ["send_photo", "edit_message_caption", "edit_message_caption", "edit_message_caption"]
     assert not manager._outbound_queue.connection.execute("SELECT id FROM outbound_queue").fetchall()
     assert [child["source_id"] for child in MsgLog.get().aggregate["children"]] == ["photo", "first", "text"]
+
+
+@pytest.mark.parametrize("change", ["caption", "reactions"])
+def test_text_after_a_changed_photo_keeps_the_change(runtime, change):
+    manager = runtime
+    handler = processor(manager)
+
+    def change_photo():
+        complete(manager)
+        edited = photo("photo", "edited caption" if change == "caption" else "photo caption")
+        edited.edit = True
+        if change == "reactions":
+            edited.reactions = {"👍": [edited.author]}
+        sending = threading.Thread(target=handler.send_message, args=(edited,))
+        sending.start()
+        while sending.is_alive():
+            if manager._outbound_queue.heads():
+                complete(manager)
+            sending.join(timeout=0.01)
+
+    assert photo_then_text(manager, handler, before_text=change_photo) == [
+        "send_photo", "edit_message_caption", "send_message"]
+    changed = manager.transport.calls[1][2]
+    assert changed == ("Alice:\nedited caption" if change == "caption" else "Alice:\nphoto caption\n[👍×1]")
+    photo_row, text_row = MsgLog.select().order_by(MsgLog.master_msg_id)
+    assert photo_row.aggregate is None and manager.transport.messages[1].caption == changed
+    assert [child["source_id"] for child in text_row.aggregate["children"]] == ["text"]
