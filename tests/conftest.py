@@ -121,7 +121,13 @@ def load_test_coordinator(tmp_path_factory, monkey_class, channel_config) -> Mod
     channel_config_path = get_config_path(TelegramChannel.channel_id)
     dump_config(channel_config_path, channel_config)
 
-    ehforwarderbot.coordinator.add_channel(TelegramChannel())
+    try:
+        # The channel reads its config once, while it is built.
+        channel = TelegramChannel()
+    finally:
+        # Keep the bot token out of files under the pytest base temp directory.
+        channel_config_path.unlink(missing_ok=True)
+    ehforwarderbot.coordinator.add_channel(channel)
 
     return ehforwarderbot.coordinator
 
