@@ -1058,9 +1058,7 @@ class DatabaseManager:
         with database.atomic(*(() if isinstance(database.obj, PostgresqlDatabase) else ("IMMEDIATE",))):
             row = self._locked_message_log(master_id)
             previous = row.aggregate if row else None
-            if row and previous is None and (not aggregate.get("caption") or member_identity(aggregate["children"][0])
-                                             != (row.slave_origin_uid, row.slave_message_id)):
-                # Only a photo becomes a container, by taking texts into its caption.
+            if row and previous is None and not aggregate.get("caption"):  # Only a photo may become a container.
                 raise ValueError("Cannot replace an independent message with a live aggregate.")
             if row is not None and previous and previous["revision"] >= aggregate["revision"]:
                 return row

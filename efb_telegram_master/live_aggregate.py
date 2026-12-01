@@ -278,10 +278,6 @@ class LiveTextAggregation:
                 self.scheduler._lock.release()
 
     def follow_image(self, key, member):
-        """Let the next text of this source join the image now sent independently, as its caption.
-
-        Call inside ``independent(key)``; any later close of the stream forgets the image.
-        """
         stream = self.streams[tuple(key)]
         stream.lead = member
         stream.last_new = member["received_time"].timestamp()
@@ -478,17 +474,13 @@ class LiveTextAggregation:
         return result
 
     def _image_base(self, context):
-        """The confirmed photo a text batch follows, as a one-member caption container."""
         lead = context["lead"]
         resolved = self.manager.channel.db.resolve_source_member(*member_identity(lead),
                                                                  str(context["key"][1]), context["key"][2])
         log = resolved[0] if resolved else None
-        if log is None or log.aggregate or log.media_type != "Photo" or log.master_msg_id_alt:
-            # Not sent, not sent as a photo, or already moved: the text starts its own message.
-            return None
-        if (log.text or "") != (member_message(lead).text or "") or log._misc().get("reactions"):
-            # Edited since it was sent, or shows reactions: a caption rebuilt from the members would drop that.
-            return None
+        if (log is None or log.aggregate or log.media_type != "Photo" or log.master_msg_id_alt
+                or (log.text or "") != (member_message(lead).text or "") or log._misc().get("reactions")):
+            return None  # Not sent as a photo, moved, edited or reacted to: the text starts its own message.
         aggregate = make_aggregate([lead], 0, admin_id=self.admin_id, display_timezone=self.display_timezone)
         aggregate["caption"] = True
         return {"message_id": int(log.master_msg_id.rsplit(".", 1)[1]), "owner": log.sender_bot_id, "aggregate": aggregate}

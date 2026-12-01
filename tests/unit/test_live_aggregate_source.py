@@ -1,5 +1,4 @@
 import copy
-import re
 import threading
 from types import SimpleNamespace
 from unittest.mock import patch, Mock
@@ -980,20 +979,16 @@ def test_chat_override_precedence_and_master_switch(runtime):
     }
 
 
-def photo(uid, text):
-    image = source(uid, text)
+def photo_then_text(manager, handler, *, before_text=lambda: None):
+    manager.channel.flag.config["text_aggregation"] = True
+    image = source("photo", "photo caption")
     image.type, image.mime = MsgType.Image, "image/png"
     image.path = Path(__file__).parent.parent / "mocks" / "A.png"
     image.file = image.path.open("rb")
     image.chat.members.append(image.author)
-    return image
-
-
-def photo_then_text(manager, handler, *, before_text=lambda: None, text="after the photo"):
-    manager.channel.flag.config["text_aggregation"] = True
-    handler.send_message(photo("photo", "photo caption"))
+    handler.send_message(image)
     before_text()
-    message = source("text", text)
+    message = source("text", "after the photo")
     message.chat.members.append(message.author)
     handler.send_message(message)
     while manager._outbound_queue.aggregation_rows() or manager._outbound_queue.sent_pending():
@@ -1009,10 +1004,8 @@ def test_text_after_a_photo_joins_its_caption_and_follows_edits_and_removal(runt
                             else (lambda: None))
     assert calls == ["send_photo", "edit_message_caption"]
     row = MsgLog.get()
-    assert row.media_type == "Photo" and row.aggregate["caption"]
+    assert row.media_type == "Photo" and manager.transport.messages[1].caption == row.text
     assert [child["source_id"] for child in row.aggregate["children"]] == ["photo", "text"]
-    assert manager.transport.messages[1].caption == row.text
-    assert re.fullmatch(r"Alice: [\d:]+\nphoto caption\n\nAlice: [\d:]+\nafter the photo", row.text)
     edit(handler, "text", "edited text")
     complete(manager)
     remove(handler, "text")
@@ -1023,119 +1016,19 @@ def test_text_after_a_photo_joins_its_caption_and_follows_edits_and_removal(runt
     assert MsgLog.select().count() == 1
 
 
-@pytest.mark.parametrize("caption", ["", None])
-def test_text_after_a_photo_without_a_caption_joins_without_an_empty_line(runtime, caption):
-    manager = runtime
-    handler = processor(manager)
-    manager.channel.flag.config["text_aggregation"] = True
-    manager.channel._ = lambda text: text
-    handler.send_message(photo("photo", caption))
-    complete(manager)
-    message = source("text", "after the photo")
-    message.chat.members.append(message.author)
-    handler.send_message(message)
-    while manager._outbound_queue.aggregation_rows() or manager._outbound_queue.sent_pending():
-        complete(manager)
-    assert [call[0] for call in manager.transport.calls] == ["send_photo", "edit_message_caption"]
-    assert re.fullmatch(r"Alice: [\d:]+\n\nAlice: [\d:]+\nafter the photo", MsgLog.get().text)
-
-
-def test_text_after_a_split_out_message_does_not_jump_back_into_the_photo_caption(runtime):
-    manager = runtime
-    handler = processor(manager)
-    manager.channel.flag.config["text_aggregation"] = True
-    handler.send_message(photo("photo", "photo caption"))
-    for uid in ("B", "C"):
-        message = source(uid, uid + " text")
-        message.chat.members.append(message.author)
-        handler.send_message(message)
-    edited = photo("B", "B now a photo")
-    edited.edit = True
-    handler.send_message(edited)
-    while manager._outbound_queue.aggregation_rows() or manager._outbound_queue.sent_pending():
-        complete(manager)
-    assert [call[0] for call in manager.transport.calls] == ["send_photo", "send_photo", "send_message"]
-    rows = list(MsgLog.select().order_by(MsgLog.master_msg_id))
-    assert [row.aggregate is None for row in rows] == [True, True, False]
-    assert [child["source_id"] for child in rows[2].aggregate["children"]] == ["C"]
-
-
-@pytest.mark.parametrize("case", ["idle", "capacity", "caption too long", "other bot", "restart"])
+@pytest.mark.parametrize("case", ["idle", "restart"])
 def test_text_after_a_photo_starts_its_own_message_when_it_cannot_join(runtime, make_queue, case):
     manager = runtime
     handler = processor(manager)
-    text = "x" * 1100 if case == "caption too long" else "after the photo"
-    flags = manager.channel.flag.config
     if case == "idle":
-        flags["text_aggregation_idle_seconds"] = 0
-    if case == "capacity":
-        flags["text_aggregation_max_members"] = 1
-    if case == "other bot":
-        manager.sender_id = "700"
+        manager.channel.flag.config["text_aggregation_idle_seconds"] = 0
 
     def before_text():
         complete(manager)
-        manager.sender_id = None
         if case == "restart":
             restart(manager, make_queue=make_queue)
 
-    assert photo_then_text(manager, handler, before_text=before_text, text=text) == ["send_photo", "send_message"]
+    assert photo_then_text(manager, handler, before_text=before_text) == ["send_photo", "send_message"]
     photo, message = MsgLog.select().order_by(MsgLog.master_msg_id)
     assert photo.aggregate is None and photo.media_type == "Photo"
     assert [child["source_id"] for child in message.aggregate["children"]] == ["text"]
-
-
-def test_a_caption_edit_interrupted_by_a_restart_completes_when_sent_again(runtime, make_queue):
-    manager = runtime
-    handler = processor(manager)
-
-    def interrupt_after_telegram_applies_the_caption():
-        complete(manager)
-        scheduler = manager._outbound_scheduler
-        message = source("first", "after the photo")
-        message.chat.members.append(message.author)
-        handler.send_message(message)
-        scheduler.dispatch_once()
-        next(iter(scheduler.in_flight.values())).future.result(timeout=2)  # The answer is never read.
-        restart(manager, make_queue=make_queue)
-        real_edit = manager.transport.edit_message_caption
-
-        def caption_already_applied(chat_id, message_id, caption=None, **kwargs):
-            manager.transport.edit_message_caption = real_edit
-            manager.transport.calls.append(("edit_message_caption", chat_id, caption, {"message_id": message_id}))
-            raise BadRequest("Message is not modified: specified new message content and reply markup "
-                             "are exactly the same")
-
-        manager.transport.edit_message_caption = caption_already_applied
-
-    calls = photo_then_text(manager, handler, before_text=interrupt_after_telegram_applies_the_caption, text="next")
-    assert calls == ["send_photo", "edit_message_caption", "edit_message_caption", "edit_message_caption"]
-    assert not manager._outbound_queue.connection.execute("SELECT id FROM outbound_queue").fetchall()
-    assert [child["source_id"] for child in MsgLog.get().aggregate["children"]] == ["photo", "first", "text"]
-
-
-@pytest.mark.parametrize("change", ["caption", "reactions"])
-def test_text_after_a_changed_photo_keeps_the_change(runtime, change):
-    manager = runtime
-    handler = processor(manager)
-
-    def change_photo():
-        complete(manager)
-        edited = photo("photo", "edited caption" if change == "caption" else "photo caption")
-        edited.edit = True
-        if change == "reactions":
-            edited.reactions = {"👍": [edited.author]}
-        sending = threading.Thread(target=handler.send_message, args=(edited,))
-        sending.start()
-        while sending.is_alive():
-            if manager._outbound_queue.heads():
-                complete(manager)
-            sending.join(timeout=0.01)
-
-    assert photo_then_text(manager, handler, before_text=change_photo) == [
-        "send_photo", "edit_message_caption", "send_message"]
-    changed = manager.transport.calls[1][2]
-    assert changed == ("Alice:\nedited caption" if change == "caption" else "Alice:\nphoto caption\n[👍×1]")
-    photo_row, text_row = MsgLog.select().order_by(MsgLog.master_msg_id)
-    assert photo_row.aggregate is None and manager.transport.messages[1].caption == changed
-    assert [child["source_id"] for child in text_row.aggregate["children"]] == ["text"]

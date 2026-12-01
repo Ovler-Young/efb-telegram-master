@@ -7,11 +7,11 @@ import pickle
 from collections.abc import Callable
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
-from typing import List, NamedTuple, Optional, Tuple, TypedDict
+from typing import List, NamedTuple, Optional, Tuple
 
 from ehforwarderbot.chat import Chat, SelfChatMember
-from ehforwarderbot.constants import MsgType
 from telegram.constants import MessageLimit
+from typing_extensions import NotRequired, TypedDict
 
 from . import queued_log
 from .custom_emoji import AuthorEmojiHeader, UserEmoji
@@ -51,16 +51,13 @@ class MemberRange(TypedDict):
     end: int
 
 
-class _AggregateFields(TypedDict):
+class AggregatePayload(TypedDict):
     format_version: int
     revision: int
     children: List[SourceMember]
     confirmed_text: str
     confirmed_ranges: List[MemberRange]
-
-
-class AggregatePayload(_AggregateFields, total=False):
-    caption: bool  # The container is a photo's caption; older payloads never have it.
+    caption: NotRequired[bool]  # The container is a photo's caption.
 
 
 @dataclass(frozen=True)
@@ -226,11 +223,10 @@ def _author_html(header: str, member: SourceMember,
     return AuthorEmojiHeader(header, emoji, offset).html_with_emoji()
 
 
-def _length_limit(confirmed: AggregatePayload | None) -> int:
+def _length_limit(confirmed: Optional[AggregatePayload]) -> int:
     """A photo's caption holds less text than a message."""
-    if confirmed and confirmed.get("caption"):
-        return int(MessageLimit.CAPTION_LENGTH)
-    return int(MessageLimit.MAX_TEXT_LENGTH)
+    caption = confirmed and confirmed.get("caption")
+    return int(MessageLimit.CAPTION_LENGTH if caption else MessageLimit.MAX_TEXT_LENGTH)
 
 
 def render_members(members: List[SourceMember], *, admin_id: Optional[int] = None,
@@ -299,10 +295,6 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
                 prefix = f"{author_prefix} {timestamp}\n" if name else f"{timestamp}\n"
                 author_html = f"{_author_html(author_prefix, member, author_emoji)} " if name else ""
                 prefix_html = author_html + f"<code>{timestamp}</code>\n"
-        if (not body and not reply_text and member["status"] == MemberStatus.ACTIVE
-                and member_message(member).type == MsgType.Image):
-            # A photo with no caption of its own has no body line to separate from its header.
-            prefix, prefix_html = prefix.removesuffix("\n"), prefix_html.removesuffix("\n")
         visible = prefix + reply_text + body
         visible_html = prefix_html + html.escape(reply_text) + body_html
         previous_display = removed_displays.get(member_identity(member))
