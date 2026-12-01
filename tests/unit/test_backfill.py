@@ -12,6 +12,7 @@ from ehforwarderbot.types import ChatID, ModuleID
 
 from efb_telegram_master import utils
 from efb_telegram_master.chat_binding import ChatBindingManager, ChatListStorage
+from efb_telegram_master.aggregate import MemberStatus
 from efb_telegram_master.constants import Flags
 from efb_telegram_master.db import HistoryMigrationEntry, MsgLog
 from efb_telegram_master.utils import TelegramChatID, TelegramMessageID, TelegramTopicID
@@ -394,6 +395,30 @@ def test_queue_history_migration_entries_persists_pending_rows():
     assert entries[0]["formatted_text"] == "*author* `19:33:31`\nhello\n\n"
     assert entries[1]["source_master_msg_id"] == "10.21"
     assert entries[1]["formatted_text"] is None
+
+
+def test_queue_history_migration_entries_replays_a_photo_that_took_texts_as_the_photo():
+    manager = ChatBindingManager.__new__(ChatBindingManager)
+    manager.db = Mock()
+    manager.chat_manager = Mock()
+    manager.logger = Mock()
+    time = datetime(2026, 10, 9, 11, 33, 31, tzinfo=timezone.utc)
+    members = [{"status": MemberStatus.ACTIVE, "source_time": time, "received_time": time} for _ in range(2)]
+    photo_log = Mock()
+    photo_log.master_msg_id = "10.21"
+    photo_log.text = "caption and joined text"
+    photo_log.media_type = "Photo"
+    photo_log.time = time
+    photo_log.aggregate = {"children": members}
+    photo_log.source_member = None
+    manager.db.get_recent_messages.return_value = [photo_log]
+    manager.db.replace_history_migration_entries.return_value = 1
+
+    ChatBindingManager._queue_history_migration_entries(manager, "tests.mocks.slave.chat", 12345)
+
+    entries = list(manager.db.replace_history_migration_entries.call_args.args[3])
+    assert [(entry["source_master_msg_id"], entry["media_type"], entry["formatted_text"]) for entry in entries] == [
+        ("10.21", "Photo", None)]
 
 
 def test_process_pending_history_migrations_transfers_entries_to_durable_queue_before_waiting():

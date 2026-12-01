@@ -100,7 +100,8 @@ class SourceMemberSelector:
         text = aggregate['confirmed_text']
         # Telegram's nested reply is the user's displayed snapshot, which may
         # predate the last confirmed edit even when its quote remains present.
-        if message.reply_to_message.text != text or not quote.text:
+        replied = message.reply_to_message
+        if (replied.text if replied.text is not None else replied.caption) != text or not quote.text:
             return None
         first = text.find(quote.text)
         if first < 0 or first != text.rfind(quote.text):

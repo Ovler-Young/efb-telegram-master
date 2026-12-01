@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from typing import List, NamedTuple, Optional, Tuple, TypedDict
 
 from ehforwarderbot.chat import Chat, SelfChatMember
+from ehforwarderbot.constants import MsgType
 from telegram.constants import MessageLimit
 
 from . import queued_log
@@ -298,6 +299,10 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
                 prefix = f"{author_prefix} {timestamp}\n" if name else f"{timestamp}\n"
                 author_html = f"{_author_html(author_prefix, member, author_emoji)} " if name else ""
                 prefix_html = author_html + f"<code>{timestamp}</code>\n"
+        if (not body and not reply_text and member["status"] == MemberStatus.ACTIVE
+                and member_message(member).type == MsgType.Image):
+            # A photo with no caption of its own has no body line to separate from its header.
+            prefix, prefix_html = prefix.removesuffix("\n"), prefix_html.removesuffix("\n")
         visible = prefix + reply_text + body
         visible_html = prefix_html + html.escape(reply_text) + body_html
         previous_display = removed_displays.get(member_identity(member))

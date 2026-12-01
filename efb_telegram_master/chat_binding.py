@@ -1791,13 +1791,18 @@ class ChatBindingManager(LocaleMixin):
                 page = self.db.get_recent_messages(slave_chat_id, limit=32, after=after)
                 for msg_log in page:
                     aggregate = msg_log.aggregate
-                    members = aggregate["children"] if aggregate is not None else [msg_log.source_member]
+                    # A photo that took texts is replayed as the photo; its caption already holds them.
+                    photo_container = aggregate is not None and msg_log.media_type not in (None, 'Text')
+                    if aggregate is None:
+                        members = [msg_log.source_member]
+                    else:
+                        members = aggregate["children"][:1] if photo_container else aggregate["children"]
                     for member in members:
-                        if member is not None and member["status"] == MemberStatus.REDIRECTED:
+                        if member is not None and member["status"] == MemberStatus.REDIRECTED and not photo_container:
                             continue
                         source_time = member["source_time"] if member is not None else msg_log.time
                         received_time = member["received_time"] if member is not None else None
-                        media_type = 'Text' if aggregate is not None else msg_log.media_type
+                        media_type = 'Text' if aggregate is not None and not photo_container else msg_log.media_type
                         formatted_text = None
                         if member is not None and not (media_type and media_type != 'Text'):
                             # History has its own author/timestamp header. Render

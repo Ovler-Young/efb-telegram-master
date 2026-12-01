@@ -128,6 +128,16 @@ def test_confirmed_utf16_quote_is_unique_and_ambiguities_choose(handler):
     assert handler.sent[-1].target.uid == 'source-1'
 
 
+def test_quote_in_a_photo_caption_selects_its_member(handler):
+    target = container(handler, ('emoji first', 'uniquely selected'))
+    # Telegram shows a photo's text as its caption, not as text.
+    photo = Message(target.message_id, target.date, target.chat, caption=target.text,
+                    message_thread_id=target.message_thread_id)
+    position = utf16_length(target.text[:target.text.index('uniquely')])
+    handler.msg(incoming(photo, quote=TextQuote('uniquely', position)), SimpleNamespace())
+    assert handler.sent[-1].target.uid == 'source-1'
+
+
 def test_callbacks_bind_requester_and_expire_and_recheck_source_route(handler):
     target = container(handler)
     handler.msg(incoming(target), SimpleNamespace())

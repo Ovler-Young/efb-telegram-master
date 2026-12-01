@@ -486,7 +486,7 @@ class LiveTextAggregation:
         if log is None or log.aggregate or log.media_type != "Photo" or log.master_msg_id_alt:
             # Not sent, not sent as a photo, or already moved: the text starts its own message.
             return None
-        if log.text != member_message(lead).text or log._misc().get("reactions"):
+        if (log.text or "") != (member_message(lead).text or "") or log._misc().get("reactions"):
             # Edited since it was sent, or shows reactions: a caption rebuilt from the members would drop that.
             return None
         aggregate = make_aggregate([lead], 0, admin_id=self.admin_id, display_timezone=self.display_timezone)

@@ -1023,6 +1023,23 @@ def test_text_after_a_photo_joins_its_caption_and_follows_edits_and_removal(runt
     assert MsgLog.select().count() == 1
 
 
+@pytest.mark.parametrize("caption", ["", None])
+def test_text_after_a_photo_without_a_caption_joins_without_an_empty_line(runtime, caption):
+    manager = runtime
+    handler = processor(manager)
+    manager.channel.flag.config["text_aggregation"] = True
+    manager.channel._ = lambda text: text
+    handler.send_message(photo("photo", caption))
+    complete(manager)
+    message = source("text", "after the photo")
+    message.chat.members.append(message.author)
+    handler.send_message(message)
+    while manager._outbound_queue.aggregation_rows() or manager._outbound_queue.sent_pending():
+        complete(manager)
+    assert [call[0] for call in manager.transport.calls] == ["send_photo", "edit_message_caption"]
+    assert re.fullmatch(r"Alice: [\d:]+\n\nAlice: [\d:]+\nafter the photo", MsgLog.get().text)
+
+
 def test_text_after_a_split_out_message_does_not_jump_back_into_the_photo_caption(runtime):
     manager = runtime
     handler = processor(manager)
