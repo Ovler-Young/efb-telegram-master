@@ -771,7 +771,7 @@ class LiveTextAggregation:
                 index = next(index for index, child in enumerate(pending["members"]) if member_identity(child) == member_identity(member))
                 before, after = copy.deepcopy(pending), copy.deepcopy(pending)
                 before["members"] = pending["members"][:index]
-                after.update(members=pending["members"][index + 1:], base=None, inherit=False,
+                after.update(members=pending["members"][index + 1:], base=None, inherit=False, lead=None,
                              generation=self.streams[tuple(key)].generation)
                 context["split"] = dict(row_id=pending_id, before=before if before["members"] else None,
                                         after=after if after["members"] else None, tail=self.streams[tuple(key)].tail)

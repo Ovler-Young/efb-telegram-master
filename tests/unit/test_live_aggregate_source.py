@@ -980,14 +980,18 @@ def test_chat_override_precedence_and_master_switch(runtime):
     }
 
 
-def photo_then_text(manager, handler, *, before_text=lambda: None, text="after the photo"):
-    manager.channel.flag.config["text_aggregation"] = True
-    image = source("photo", "photo caption")
+def photo(uid, text):
+    image = source(uid, text)
     image.type, image.mime = MsgType.Image, "image/png"
     image.path = Path(__file__).parent.parent / "mocks" / "A.png"
     image.file = image.path.open("rb")
     image.chat.members.append(image.author)
-    handler.send_message(image)
+    return image
+
+
+def photo_then_text(manager, handler, *, before_text=lambda: None, text="after the photo"):
+    manager.channel.flag.config["text_aggregation"] = True
+    handler.send_message(photo("photo", "photo caption"))
     before_text()
     message = source("text", text)
     message.chat.members.append(message.author)
@@ -1017,6 +1021,26 @@ def test_text_after_a_photo_joins_its_caption_and_follows_edits_and_removal(runt
     assert manager.transport.calls[2][2].endswith("\nedited text")
     assert manager.transport.calls[3][2].endswith("\n<s>edited text</s>")
     assert MsgLog.select().count() == 1
+
+
+def test_text_after_a_split_out_message_does_not_jump_back_into_the_photo_caption(runtime):
+    manager = runtime
+    handler = processor(manager)
+    manager.channel.flag.config["text_aggregation"] = True
+    handler.send_message(photo("photo", "photo caption"))
+    for uid in ("B", "C"):
+        message = source(uid, uid + " text")
+        message.chat.members.append(message.author)
+        handler.send_message(message)
+    edited = photo("B", "B now a photo")
+    edited.edit = True
+    handler.send_message(edited)
+    while manager._outbound_queue.aggregation_rows() or manager._outbound_queue.sent_pending():
+        complete(manager)
+    assert [call[0] for call in manager.transport.calls] == ["send_photo", "send_photo", "send_message"]
+    rows = list(MsgLog.select().order_by(MsgLog.master_msg_id))
+    assert [row.aggregate is None for row in rows] == [True, True, False]
+    assert [child["source_id"] for child in rows[2].aggregate["children"]] == ["C"]
 
 
 @pytest.mark.parametrize("case", ["idle", "capacity", "caption too long", "other bot", "restart"])
