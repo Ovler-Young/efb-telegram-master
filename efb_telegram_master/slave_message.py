@@ -501,6 +501,7 @@ class SlaveMessageProcessor(LocaleMixin):
         xid = msg.uid
         chat = self.chat_manager.update_chat_obj(msg.chat)
         self.channel.chat_binding.sync_chat_title(chat)
+        self.channel.chat_binding.sync_chat_photo(chat)
         msg.chat = chat
         msg.author = self.chat_manager.get_or_enrol_member(msg.chat, msg.author)
 

@@ -1,9 +1,11 @@
+import io
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 from ehforwarderbot.chat import GroupChat
 from ehforwarderbot.status import ChatUpdates
+from PIL import Image
 from telegram.error import BadRequest
 
 from efb_telegram_master import utils
@@ -29,6 +31,8 @@ def remote(channel, slave):
         channel.db.remove_chat_assoc(slave_uid=slave_uid)
         channel.db.remove_topic_assoc(slave_uid=slave_uid)
         channel.chat_binding._synced_titles.clear()
+        channel.chat_binding._photo_checked_at.clear()
+        channel.chat_binding._photo_hashes.clear()
 
     forget()
     yield lambda name: GroupChat(channel=slave, uid=uid, name=name)
@@ -149,14 +153,86 @@ def test_only_a_singly_linked_group_titled_by_etm_is_renamed(channel, remote, na
         set_title.assert_not_called()
 
 
+def sync_photo(channel, chat, *, a_day_later=False):
+    if a_day_later:
+        for slave_uid in channel.chat_binding._photo_checked_at:
+            channel.chat_binding._photo_checked_at[slave_uid] -= channel.chat_binding.PHOTO_CHECK_INTERVAL
+    channel.chat_binding.sync_chat_photo(chat)
+    channel.chat_binding.title_sync_worker.submit(lambda: None).result(timeout=10)
+
+
+def png(colour):
+    out = io.BytesIO()
+    Image.new("RGB", (256, 256), colour).save(out, "PNG")
+    return out.getvalue()
+
+
+@pytest.fixture
+def linked_group(channel, remote):
+    """The remote chat, singly linked to a group."""
+    chat = channel.chat_manager.update_chat_obj(remote(FULL))
+    master_uid = utils.chat_id_to_str(channel.channel_id, str(GROUP))
+    channel.db.add_chat_assoc(master_uid, utils.chat_id_to_str(chat=chat))
+    yield chat
+    channel.db.remove_chat_assoc(master_uid=master_uid)
+
+
+def test_group_photo_is_set_only_when_a_due_check_finds_a_new_picture(channel, slave, linked_group):
+    tg_chat = SimpleNamespace(title=linked_group.chat_title, is_forum=False)
+    picture = png("red")
+    uploads = []
+
+    with patch.object(channel.bot_manager, "get_chat_info", return_value=tg_chat), \
+            patch.object(channel.bot_manager, "set_chat_photo",
+                         side_effect=lambda chat_id, photo: uploads.append((chat_id, photo.read()))), \
+            patch.object(slave, "get_chat_picture", side_effect=lambda _: io.BytesIO(picture)) as fetch:
+        sync_photo(channel, linked_group)
+        sync_photo(channel, linked_group)  # within the interval
+        assert fetch.call_count == 1
+        sync_photo(channel, linked_group, a_day_later=True)  # same picture
+        assert fetch.call_count == 2
+        assert uploads == [(GROUP, png("red"))]
+        picture = png("blue")
+        sync_photo(channel, linked_group, a_day_later=True)
+
+    assert uploads == [(GROUP, png("red")), (GROUP, png("blue"))]
+
+
+def test_photo_of_a_hand_titled_group_is_left_alone(channel, slave, linked_group):
+    tg_chat = SimpleNamespace(title="319 WAH 远程指挥部 | Telegram分部", is_forum=False)
+
+    with patch.object(channel.bot_manager, "get_chat_info", return_value=tg_chat), \
+            patch.object(channel.bot_manager, "set_chat_photo") as set_photo, \
+            patch.object(slave, "get_chat_picture") as fetch:
+        sync_photo(channel, linked_group)
+
+    fetch.assert_not_called()
+    set_photo.assert_not_called()
+
+
+def test_failed_picture_download_is_logged(channel, slave, linked_group):
+    tg_chat = SimpleNamespace(title=linked_group.chat_title, is_forum=False)
+
+    with patch.object(channel.bot_manager, "get_chat_info", return_value=tg_chat), \
+            patch.object(channel.bot_manager, "set_chat_photo") as set_photo, \
+            patch.object(slave, "get_chat_picture", side_effect=OSError("download failed")), \
+            patch.object(channel.chat_binding.logger, "warning") as warning:
+        sync_photo(channel, linked_group)
+
+    set_photo.assert_not_called()
+    assert "download failed" in str(warning.call_args)
+
+
 def test_messages_and_chat_updates_sync_the_title(channel, slave):
     chat = slave.chat_with_alias
     status = ChatUpdates(channel=slave, modified_chats=[chat.uid])
     message = SimpleNamespace(uid="title-sync", chat=chat, author=chat.other, vendor_specific={})
 
     with patch.object(channel.chat_binding, "sync_chat_title") as sync_title, \
+            patch.object(channel.chat_binding, "sync_chat_photo") as sync_photo_mock, \
             patch.object(channel.slave_messages, "generate_message_template", return_value=""):
         channel.slave_messages.get_slave_msg_dest(message)
         channel.slave_messages.send_status(status)
 
     assert [call.args[0].uid for call in sync_title.call_args_list] == [chat.uid, chat.uid]
+    assert [call.args[0].uid for call in sync_photo_mock.call_args_list] == [chat.uid]
