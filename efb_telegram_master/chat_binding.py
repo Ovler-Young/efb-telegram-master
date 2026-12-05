@@ -8,8 +8,9 @@ import shlex
 import urllib.parse
 import threading
 import time
+from collections.abc import Collection, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from typing import Tuple, Dict, Optional, List, TYPE_CHECKING, IO, Union, Pattern, cast
 
 import telegram  # lgtm [py/import-and-import-from]
@@ -1352,16 +1353,7 @@ class ChatBindingManager(LocaleMixin):
             desc, picture, pic_resized = self._get_chat_info_and_picture(chat, channel)
 
             if desc:
-                try:
-                    self.bot.set_chat_description(
-                        tg_chat.id, self.truncate_ellipsis(desc, self.MAX_LEN_CHAT_DESC))
-                except BadRequest as e:
-                    if "Chat description is not modified" in e.message:
-                        pass
-                    else:
-                        self.logger.exception("Exception occurred while trying to update chat description: %s", e)
-                except TelegramError as e:  # description is not updated
-                    self.logger.exception("Exception occurred while trying to update chat description: %s", e)
+                self._set_group_description(TelegramChatID(tg_chat.id), desc)
 
             if picture:
                 self._set_group_photo(TelegramChatID(tg_chat.id), chat, picture, pic_resized)
@@ -1391,6 +1383,15 @@ class ChatBindingManager(LocaleMixin):
                 picture.close()
             if pic_resized and getattr(pic_resized, 'close', None):
                 pic_resized.close()
+
+    def _set_group_description(self, tg_chat_id: TelegramChatID, desc: str) -> None:
+        try:
+            self.bot.set_chat_description(tg_chat_id, self.truncate_ellipsis(desc, self.MAX_LEN_CHAT_DESC))
+        except BadRequest as e:
+            if "Chat description is not modified" not in e.message:
+                self.logger.exception("Exception occurred while trying to update chat description: %s", e)
+        except TelegramError as e:  # description is not updated
+            self.logger.exception("Exception occurred while trying to update chat description: %s", e)
 
     def _get_chat_info_and_picture(self, chat: ETMChatType, channel: SlaveChannel) -> Tuple[Optional[str], Optional[IO], Optional[IO]]:
         """
@@ -1466,7 +1467,7 @@ class ChatBindingManager(LocaleMixin):
         updated_count = 0
         for slave_uid, thread_id in topics_to_update:
             try:
-                success = self._paced_topic_update(tg_chat_id, thread_id, slave_uid)
+                success = self._update_single_topic_info(tg_chat_id, thread_id, slave_uid, paced=True)
                 if success:
                     updated_count += 1
             except Exception as e:
@@ -1509,9 +1510,9 @@ class ChatBindingManager(LocaleMixin):
                     etm_chat = self.chat_manager.update_chat_obj(chat)
                     checked += 1
                     push = self.sync_chat_title(etm_chat)
-                    photo_check = self.sync_chat_photo(etm_chat)
                     if push is not None:  # one at a time: renames seen in messages must not wait for the whole sweep
                         push.result()
+                    photo_check = self.sync_chat_photo(etm_chat)  # after the push: a rename checks it already
                     if photo_check is not None:  # one at a time: hundreds of downloads at once may upset a channel
                         photo_check.join(self.SWEEP_PHOTO_WAIT)
                 except Exception:
@@ -1547,20 +1548,24 @@ class ChatBindingManager(LocaleMixin):
         except Exception:
             self.logger.warning("Failed to look up the Telegram titles of %s", slave_uid, exc_info=True)
             return
+        renamed: set[str] = set()
         if forum_id is not None and not keep_topic:
             try:
                 thread_id = self.db.get_topic_thread_id(slave_uid, forum_id)
                 name = self.truncate_ellipsis(self._topic_title(chat), self.MAX_LEN_SYNCED_TITLE)
-                applied = f"{forum_id} {thread_id} {name}"
+                topic = f"{forum_id} {thread_id}"
                 info = self.db.get_slave_chat_info(chat.module_id, chat.uid)
-                if info is None or info.applied_topic_name != applied:
+                previous = info and info.applied_topic_name
+                if previous != f"{topic} {name}":
                     try:
                         # Name only: passing an icon, even an empty one, would replace the topic's icon.
                         self.bot.edit_forum_topic(chat_id=forum_id, message_thread_id=thread_id, name=name)
+                        if previous and previous.startswith(f"{topic} "):  # not the first name seen for it
+                            renamed.add(topic)
                     except Exception as e:
                         if str(e).replace("_", " ").casefold() != "topic not modified":
                             raise
-                    self.db.set_applied_topic_name(chat, applied)
+                    self.db.set_applied_topic_name(chat, f"{topic} {name}")
             except Exception:
                 self.logger.warning("Failed to rename the topic of %s", slave_uid, exc_info=True)
         for master_uid in master_uids:
@@ -1573,8 +1578,11 @@ class ChatBindingManager(LocaleMixin):
                 # A title that only goes on from the new one is kept: the new name may be cut short.
                 if not current_title.startswith(title):
                     self.bot.set_chat_title(tg_chat_id, title)
+                    renamed.add(str(tg_chat_id))
             except Exception:
                 self.logger.warning("Failed to rename the group of %s", slave_uid, exc_info=True)
+        if renamed:
+            self.sync_chat_photo(chat, renamed)
 
     def _etm_titled_group(self, master_uid: EFBChannelChatIDStr,
                           chat: ETMChatType) -> tuple[TelegramChatID, str] | None:
@@ -1592,27 +1600,30 @@ class ChatBindingManager(LocaleMixin):
             return None
         return tg_chat_id, tg_chat.title
 
-    def sync_chat_photo(self, chat: ETMChatType) -> threading.Thread | None:
+    def sync_chat_photo(self, chat: ETMChatType, renamed: Collection[str] = ()) -> threading.Thread | None:
         """Give a remote chat's picture to its topic and singly-linked group, in the background.
 
-        The picture is fetched at most once per ``PHOTO_CHECK_INTERVAL``. Returns the started check, if any.
+        The picture is fetched at most once per ``PHOTO_CHECK_INTERVAL``, and when a destination in ``renamed`` was
+        just renamed. Returns the started check, if any.
         """
         slave_uid = utils.chat_id_to_str(chat=chat)
         now = time.monotonic()
         checked_at = self._photo_checked_at.get(slave_uid)
-        if checked_at is not None and now - checked_at < self.PHOTO_CHECK_INTERVAL:
+        if not renamed and checked_at is not None and now - checked_at < self.PHOTO_CHECK_INTERVAL:
             return None
         self._photo_checked_at[slave_uid] = now
         # A download may stall without a timeout, and pins are paced: neither may hold up title pushes or exit.
-        check = threading.Thread(target=self._push_chat_photo, args=(slave_uid, chat),
+        check = threading.Thread(target=self._push_chat_photo, args=(slave_uid, chat, renamed),
                                  name="ETM photo check", daemon=True)
         check.start()
         return check
 
-    def _push_chat_photo(self, slave_uid: EFBChannelChatIDStr, chat: ETMChatType) -> None:
-        """Run the picture part of ``/update_info`` for each destination whose picture changed.
+    def _push_chat_photo(self, slave_uid: EFBChannelChatIDStr, chat: ETMChatType,
+                         renamed: Collection[str] = ()) -> None:
+        """Run the rest of ``/update_info`` for each destination in ``renamed`` or whose picture changed.
 
-        A destination seen for the first time only remembers the picture.
+        A group's photo is set only when the picture changed. A destination seen for the first time only remembers
+        the picture.
         """
         picture = pic_resized = None
         try:
@@ -1621,12 +1632,16 @@ class ChatBindingManager(LocaleMixin):
             forum_id = self.db.get_topic_chat_id(slave_uid)
             if not groups and forum_id is None:
                 return
-            _, picture, pic_resized = self._get_chat_info_and_picture(chat, coordinator.slaves[chat.module_id])
-            if not picture:
+            desc, picture, pic_resized = self._get_chat_info_and_picture(chat, coordinator.slaves[chat.module_id])
+            if not picture and not renamed:
                 return
-            outline = self._picture_outline(picture)
+            outline = self._picture_outline(picture) if picture else None
             info = self.db.get_slave_chat_info(chat.module_id, chat.uid)
             for tg_chat_id, _ in groups:
+                if desc and str(tg_chat_id) in renamed:
+                    self._set_group_description(tg_chat_id, desc)
+                if not picture or outline is None:
+                    continue
                 # Setting even an identical photo posts a service message in the group.
                 changed = self._picture_changed(info and info.applied_group_photo, str(tg_chat_id), outline)
                 if changed is None:
@@ -1636,11 +1651,11 @@ class ChatBindingManager(LocaleMixin):
             if forum_id is not None:
                 thread_id = self.db.get_topic_thread_id(slave_uid, forum_id)
                 topic = f"{forum_id} {thread_id}"
-                changed = self._picture_changed(info and info.applied_topic_photo, topic, outline)
-                if changed is None:
+                changed = self._picture_changed(info and info.applied_topic_photo, topic, outline) if outline else False
+                if thread_id is not None and (changed or topic in renamed):
+                    self._update_single_topic_info(forum_id, thread_id, slave_uid, rename=False, paced=True)
+                elif changed is None and outline:
                     self.db.set_applied_topic_photo(chat, f"{topic} {outline.hex()}")
-                elif changed and thread_id is not None:
-                    self._paced_topic_update(forum_id, thread_id, slave_uid, rename=False)
         except Exception:
             self.logger.warning("Failed to update the picture of %s", slave_uid, exc_info=True)
         finally:
@@ -1674,16 +1689,20 @@ class ChatBindingManager(LocaleMixin):
         self.bot.set_chat_photo(tg_chat_id, upload)
         self.db.set_applied_group_photo(chat, f"{tg_chat_id} {outline.hex()}")
 
-    def _paced_topic_update(self, tg_chat_id: TelegramChatID, thread_id: TelegramTopicID, slave_uid: str,
-                            rename: bool = True) -> bool:
+    @contextmanager
+    def _pin_pace(self, paced: bool) -> Iterator[None]:
+        """Let paced pins go one at a time, ``PIN_INTERVAL`` apart."""
+        if not paced:
+            yield
+            return
         with self._pin_lock:
             try:
-                return self._update_single_topic_info(tg_chat_id, thread_id, slave_uid, rename)
+                yield
             finally:
                 time.sleep(self.PIN_INTERVAL)
 
     def _update_single_topic_info(self, tg_chat_id: TelegramChatID, thread_id: TelegramTopicID, slave_uid: str,
-                                  rename: bool = True) -> bool:
+                                  rename: bool = True, paced: bool = False) -> bool:
         """
         Update a single topic with chat avatar and description, then pin the message.
         Returns True if successful.
@@ -1717,30 +1736,31 @@ class ChatBindingManager(LocaleMixin):
             desc, picture, pic_resized = self._get_chat_info_and_picture(chat, channel)
 
             sent_message = None
-            if picture:
-                outline = self._picture_outline(picture)
-                sent_message = self.bot.send_photo(
-                    chat_id=tg_chat_id,
-                    photo=picture or pic_resized,
-                    caption=self.truncate_ellipsis(desc or chat.chat_title, self.MAX_LEN_CAPTION),
-                    message_thread_id=thread_id,
-                    disable_notification=True
-                )
-                self.db.set_applied_topic_photo(chat, f"{tg_chat_id} {thread_id} {outline.hex()}")
-            elif desc:
-                sent_message = self.bot.send_message(
-                    chat_id=tg_chat_id,
-                    text=desc or chat.chat_title,
-                    message_thread_id=thread_id,
-                    disable_notification=True
-                )
+            with self._pin_pace(paced and bool(picture or desc)):
+                if picture:
+                    outline = self._picture_outline(picture)
+                    sent_message = self.bot.send_photo(
+                        chat_id=tg_chat_id,
+                        photo=picture or pic_resized,
+                        caption=self._cut_caption(desc or chat.chat_title),
+                        message_thread_id=thread_id,
+                        disable_notification=True
+                    )
+                    self.db.set_applied_topic_photo(chat, f"{tg_chat_id} {thread_id} {outline.hex()}")
+                elif desc:
+                    sent_message = self.bot.send_message(
+                        chat_id=tg_chat_id,
+                        text=desc or chat.chat_title,
+                        message_thread_id=thread_id,
+                        disable_notification=True
+                    )
 
-            if sent_message:
-                self.bot.pin_chat_message(
-                    chat_id=tg_chat_id,
-                    message_id=sent_message.message_id,
-                    disable_notification=True
-                )
+                if sent_message:
+                    self.bot.pin_chat_message(
+                        chat_id=tg_chat_id,
+                        message_id=sent_message.message_id,
+                        disable_notification=True
+                    )
 
             return True
 
@@ -2246,6 +2266,14 @@ class ChatBindingManager(LocaleMixin):
                 'source_sender_bot_id': source.file_bot_id,
             }
         return 'copy_message', kwargs
+
+    @classmethod
+    def _cut_caption(cls, text: str) -> str:
+        """Cut a caption to ``MAX_LEN_CAPTION`` as Telegram counts it, in UTF-16 code units."""
+        units = text.encode("utf-16-le")
+        if len(units) <= cls.MAX_LEN_CAPTION * 2:
+            return text
+        return units[:(cls.MAX_LEN_CAPTION - 1) * 2].decode("utf-16-le", "ignore") + "…"
 
     @staticmethod
     def truncate_ellipsis(text: str, length: int) -> str:
