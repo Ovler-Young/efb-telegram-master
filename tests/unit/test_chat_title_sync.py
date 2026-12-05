@@ -72,13 +72,12 @@ def test_pushed_name_survives_restart_with_a_cut_short_or_blank_name(channel, re
     assert restarted.update_chat_obj(remote(reported)).name == FULL
 
 
-@pytest.mark.parametrize(("name", "alias"), [("", None), (" ", None), (FULL, " ")])
-def test_blank_name_or_alias_is_never_pushed(channel, remote, name, alias):
+@pytest.mark.parametrize("name", ["", " "])
+def test_blank_name_is_never_pushed(channel, remote, name):
     manager = channel.chat_manager
     chat = manager.update_chat_obj(remote(FULL))
     channel.db.add_topic_assoc(FORUM, THREAD, utils.chat_id_to_str(chat=chat))
     blank = remote(name)
-    blank.alias = alias
 
     with patch.object(channel.bot_manager, "edit_forum_topic") as edit:
         sync(channel, chat)
@@ -86,6 +85,27 @@ def test_blank_name_or_alias_is_never_pushed(channel, remote, name, alias):
 
     edit.assert_called_once()
     assert channel.db.get_slave_chat_info(chat.module_id, chat.uid).slave_chat_name == FULL
+
+
+@pytest.mark.parametrize("full_update", [False, True])
+def test_empty_alias_clears_the_stored_one(channel, remote, full_update):
+    manager = channel.chat_manager
+
+    def report(alias):
+        chat = remote(FULL)
+        chat.alias = alias
+        return chat
+
+    chat = manager.update_chat_obj(report("备注"))
+    chat.update_to_db()
+    manager.delete_chat_object(chat.module_id, chat.uid)
+    assert manager.update_chat_obj(report("")).alias is None  # first sight in a new run
+
+    manager.update_chat_obj(report("备注"))
+    cached = manager.update_chat_obj(report(""), full_update=full_update)
+
+    assert cached.display_name == FULL
+    assert channel.db.get_slave_chat_info(cached.module_id, cached.uid).slave_chat_alias is None
 
 
 def test_topic_is_renamed_once_per_name_and_keeps_its_icon(channel, remote):
