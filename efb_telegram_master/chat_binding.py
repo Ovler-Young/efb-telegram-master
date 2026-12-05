@@ -1520,7 +1520,7 @@ class ChatBindingManager(LocaleMixin):
     def sync_chat_title(self, chat: ETMChatType) -> Future[None] | None:
         """Give a remote chat's name to its forum topic and singly-linked group, in the background.
 
-        Each name is pushed once per run, so a chat renamed while ETM was not
+        Each name is checked once per run, so a chat renamed while ETM was not
         running catches up the next time it is seen.
         """
         slave_uid = utils.chat_id_to_str(chat=chat)
@@ -1547,14 +1547,20 @@ class ChatBindingManager(LocaleMixin):
             return
         if forum_id is not None and not keep_topic:
             try:
-                # Name only: passing an icon, even an empty one, would replace the topic's icon.
-                self.bot.edit_forum_topic(
-                    chat_id=forum_id,
-                    message_thread_id=self.db.get_topic_thread_id(slave_uid, forum_id),
-                    name=self.truncate_ellipsis(self._topic_title(chat), self.MAX_LEN_SYNCED_TITLE))
-            except Exception as e:
-                if str(e).replace("_", " ").casefold() != "topic not modified":
-                    self.logger.warning("Failed to rename the topic of %s", slave_uid, exc_info=True)
+                thread_id = self.db.get_topic_thread_id(slave_uid, forum_id)
+                name = self.truncate_ellipsis(self._topic_title(chat), self.MAX_LEN_SYNCED_TITLE)
+                applied = f"{forum_id} {thread_id} {name}"
+                info = self.db.get_slave_chat_info(chat.module_id, chat.uid)
+                if info is None or info.applied_topic_name != applied:
+                    try:
+                        # Name only: passing an icon, even an empty one, would replace the topic's icon.
+                        self.bot.edit_forum_topic(chat_id=forum_id, message_thread_id=thread_id, name=name)
+                    except Exception as e:
+                        if str(e).replace("_", " ").casefold() != "topic not modified":
+                            raise
+                    self.db.set_applied_topic_name(chat, applied)
+            except Exception:
+                self.logger.warning("Failed to rename the topic of %s", slave_uid, exc_info=True)
         for master_uid in master_uids:
             try:
                 group = self._etm_titled_group(master_uid, chat)
