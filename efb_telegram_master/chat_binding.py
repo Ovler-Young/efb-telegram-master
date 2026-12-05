@@ -1,5 +1,6 @@
 # coding=utf-8
 
+import hashlib
 import html
 import io
 import logging
@@ -8,6 +9,7 @@ import shlex
 import urllib.parse
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from typing import Tuple, Dict, Optional, List, TYPE_CHECKING, IO, Union, Pattern, cast
 
@@ -102,7 +104,9 @@ class ChatBindingManager(LocaleMixin):
     TELEGRAM_MIN_PROFILE_PICTURE_SIZE = 256
     MAX_LEN_CHAT_TITLE = 255
     MAX_LEN_CHAT_DESC = 255
+    MAX_LEN_SYNCED_TITLE = 128  # Telegram's limit for topic names and group titles
     FORUM_RELINK_THRESHOLD = 960_000
+    PHOTO_CHECK_INTERVAL = 24 * 3600.0  # channels report no picture changes, so pictures are compared this often
     display_timezone = DEFAULT_TIMEZONE
 
     def __init__(self, channel: 'TelegramChannel'):
@@ -118,6 +122,10 @@ class ChatBindingManager(LocaleMixin):
         self._history_migration_locks_lock = threading.Lock()
         self._history_migration_locks: Dict[Tuple[int, Optional[TelegramTopicID]], threading.Lock] = {}
         self._history_migration_thread: Optional[threading.Thread] = None
+        self._synced_titles: dict[EFBChannelChatIDStr, str] = {}
+        self._photo_checked_at: dict[EFBChannelChatIDStr, float] = {}
+        self._photo_hashes: dict[TelegramChatID, str] = {}
+        self.title_sync_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ETM title sync")
 
         # Link handler
         non_edit_filter = Filters.update.message | Filters.update.channel_post
@@ -1466,6 +1474,113 @@ class ChatBindingManager(LocaleMixin):
             return True, message, updated_count
 
         return False, self._('Failed to update any topics.'), 0
+
+    def sync_chat_title(self, chat: ETMChatType) -> None:
+        """Give a remote chat's name to its forum topic and singly-linked group, in the background.
+
+        Each name is pushed once per run, so a chat renamed while ETM was not
+        running catches up the next time it is seen.
+        """
+        slave_uid = utils.chat_id_to_str(chat=chat)
+        if self._synced_titles.get(slave_uid) == chat.chat_title:
+            return
+        # With no rename seen, a name as long as the observed cuts may be shorter than the one its topic shows.
+        keep_topic = slave_uid not in self._synced_titles and 28 <= len(chat.display_name.encode()) <= 31 \
+            and chat.display_name == self.chat_manager.names_before_run.get(self.chat_manager.get_cache_key(chat))
+        self._synced_titles[slave_uid] = chat.chat_title
+        with suppress(RuntimeError):  # the worker is already shut down
+            self.title_sync_worker.submit(self._push_chat_title, slave_uid, chat, keep_topic)
+
+    def _push_chat_title(self, slave_uid: EFBChannelChatIDStr, chat: ETMChatType, keep_topic: bool) -> None:
+        try:
+            forum_id = self.db.get_topic_chat_id(slave_uid)
+            master_uids = self.db.get_chat_assoc(slave_uid=slave_uid)
+            if forum_id is None and not master_uids:
+                return
+            # The stored name keeps a name cut short from replacing this one after a restart.
+            chat.update_to_db()
+        except Exception:
+            self.logger.warning("Failed to look up the Telegram titles of %s", slave_uid, exc_info=True)
+            return
+        if forum_id is not None and not keep_topic:
+            try:
+                # Name only: passing an icon, even an empty one, would replace the topic's icon.
+                self.bot.edit_forum_topic(
+                    chat_id=forum_id,
+                    message_thread_id=self.db.get_topic_thread_id(slave_uid, forum_id),
+                    name=self.truncate_ellipsis(self._topic_title(chat), self.MAX_LEN_SYNCED_TITLE))
+            except Exception as e:
+                if str(e).replace("_", " ").casefold() != "topic not modified":
+                    self.logger.warning("Failed to rename the topic of %s", slave_uid, exc_info=True)
+        for master_uid in master_uids:
+            try:
+                group = self._etm_titled_group(master_uid, chat)
+                if group is None:
+                    continue
+                tg_chat_id, current_title = group
+                title = self.truncate_ellipsis(chat.chat_title, self.MAX_LEN_SYNCED_TITLE)
+                # A title that only goes on from the new one is kept: the new name may be cut short.
+                if not current_title.startswith(title):
+                    self.bot.set_chat_title(tg_chat_id, title)
+            except Exception:
+                self.logger.warning("Failed to rename the group of %s", slave_uid, exc_info=True)
+
+    def _etm_titled_group(self, master_uid: EFBChannelChatIDStr,
+                          chat: ETMChatType) -> tuple[TelegramChatID, str] | None:
+        """ID and title of a Telegram group whose title and photo may follow ``chat``.
+
+        That is a non-forum group linked to this chat only, with a title set by ETM.
+        """
+        if len(self.db.get_chat_assoc(master_uid=master_uid)) != 1:
+            return None
+        tg_chat_id = TelegramChatID(int(utils.chat_id_str_to_id(master_uid)[1]))
+        tg_chat = self.bot.get_chat_info(tg_chat_id)
+        # Only a title starting with this chat's emoji was set by ETM; others are the user's own.
+        own_prefix = chat.chat_title.removesuffix(chat.display_name)
+        if tg_chat.is_forum or not tg_chat.title.startswith(own_prefix):
+            return None
+        return tg_chat_id, tg_chat.title
+
+    def sync_chat_photo(self, chat: ETMChatType) -> None:
+        """Give a remote chat's picture to its singly-linked group, in the background.
+
+        The picture is fetched at most once per ``PHOTO_CHECK_INTERVAL``.
+        """
+        slave_uid = utils.chat_id_to_str(chat=chat)
+        now = time.monotonic()
+        checked_at = self._photo_checked_at.get(slave_uid)
+        if checked_at is not None and now - checked_at < self.PHOTO_CHECK_INTERVAL:
+            return
+        self._photo_checked_at[slave_uid] = now
+        # A download may stall without a timeout: it must hold up neither title pushes nor exit.
+        threading.Thread(target=self._push_chat_photo, args=(slave_uid, chat),
+                         name="ETM photo check", daemon=True).start()
+
+    def _push_chat_photo(self, slave_uid: EFBChannelChatIDStr, chat: ETMChatType) -> None:
+        picture = pic_resized = None
+        try:
+            groups = [group for master_uid in self.db.get_chat_assoc(slave_uid=slave_uid)
+                      if (group := self._etm_titled_group(master_uid, chat))]
+            if not groups:
+                return
+            _, picture, pic_resized = self._get_chat_info_and_picture(chat, coordinator.slaves[chat.module_id])
+            if not picture:
+                return
+            picture.seek(0)
+            digest = hashlib.sha256(picture.read()).hexdigest()
+            upload = pic_resized or picture
+            for tg_chat_id, _ in groups:
+                # Setting even an identical photo posts a service message in the group.
+                if self._photo_hashes.get(tg_chat_id) != digest:
+                    upload.seek(0)
+                    self.bot.set_chat_photo(tg_chat_id, upload)
+                    self._photo_hashes[tg_chat_id] = digest
+        except Exception:
+            self.logger.warning("Failed to update the group photo of %s", slave_uid, exc_info=True)
+        finally:
+            for file in (picture, pic_resized):
+                if file:
+                    file.close()
 
     def _update_single_topic_info(self, tg_chat_id: TelegramChatID, thread_id: TelegramTopicID, slave_uid: str) -> bool:
         """

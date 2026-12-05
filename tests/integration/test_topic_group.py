@@ -1,7 +1,10 @@
+import asyncio
 import re
 from queue import Empty
+from uuid import uuid4
 
 import pytest
+from telethon.tl.functions.messages import GetForumTopicsByIDRequest
 
 from efb_telegram_master import utils
 from .helper.filters import in_chats, regex
@@ -69,3 +72,32 @@ async def test_reply_inside_topic_routes_back_to_slave(helper, client, slave_wit
 
     assert slave_message.chat.uid == chat.uid
     assert slave_message.text == "topic reply integration"
+
+
+async def test_renamed_chat_renames_its_topic(helper, client, slave_with_topic_group, bot_topic_group,
+                                              channel_with_topic_group):
+    chat = slave_with_topic_group.chat_with_alias
+    old_alias = chat.alias
+
+    async def deliver():
+        sent = slave_with_topic_group.send_text_message(chat, chat.other)
+        return await helper.wait_for_message(in_chats(bot_topic_group) & regex(re.escape(sent.text)))
+
+    async def wait_for_topic_title(thread_id, expected):
+        for _ in range(60):
+            topics = await client(GetForumTopicsByIDRequest(peer=bot_topic_group, topics=[thread_id]))
+            if topics.topics[0].title == expected:
+                return
+            await asyncio.sleep(1)
+        assert topics.topics[0].title == expected
+
+    thread_id = get_message_thread_id(await deliver())
+    try:
+        chat.alias = f"Renamed {uuid4().hex[:8]}"
+        await deliver()
+        cached = channel_with_topic_group.chat_manager.get_chat(chat.module_id, chat.uid)
+        assert cached.alias == chat.alias
+        await wait_for_topic_title(thread_id, channel_with_topic_group.chat_binding._topic_title(cached))
+    finally:
+        chat.alias = old_alias
+        channel_with_topic_group.chat_manager.update_chat_obj(chat)

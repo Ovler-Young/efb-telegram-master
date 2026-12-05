@@ -1,6 +1,6 @@
 import logging
 from contextlib import suppress
-from typing import TYPE_CHECKING, Optional, Dict, Tuple, Iterator, overload, cast, MutableSequence, Collection
+from typing import TYPE_CHECKING, Optional, Dict, Tuple, Iterator, overload, cast, MutableSequence, Collection, TypeVar
 
 from typing_extensions import Literal
 
@@ -16,6 +16,15 @@ if TYPE_CHECKING:
 CacheKey = Tuple[ModuleID, ChatID]
 """Cache storage key: module_id, chat_id"""
 
+Name = TypeVar("Name", str, str | None)
+
+
+def _unless_cut_short(stored: str | None, new: Name) -> Name:
+    """``new``, unless it is only the start of ``stored``: some channels at times report names cut short."""
+    if new and stored and new != stored and stored.startswith(new):
+        return stored
+    return new
+
 
 class ChatObjectCacheManager:
     """Maintain and update chat objects from all slave channels and
@@ -28,6 +37,7 @@ class ChatObjectCacheManager:
         self.logger = logging.getLogger(__name__)
 
         self.cache: Dict[CacheKey, ETMChatType] = dict()
+        self.names_before_run: dict[CacheKey, str] = {}
 
         self.logger.debug("Loading chats from slave channels...")
         # load all chats from all slave channels and convert to ETMChat object
@@ -49,9 +59,15 @@ class ChatObjectCacheManager:
         """Convert and enrol a chat object for the first time.
         """
         etm_chat = convert_chat(self.db, chat)
+        stored = self.db.get_slave_chat_info(etm_chat.module_id, etm_chat.uid)
+        if stored is not None:
+            etm_chat.name = _unless_cut_short(stored.slave_chat_name, etm_chat.name)
+            etm_chat.alias = _unless_cut_short(stored.slave_chat_alias, etm_chat.alias)
 
         self.logger.debug("Compound enrol %s members of %s", len(etm_chat.members), etm_chat)
         self.enrol(etm_chat)
+        if stored is not None:  # so a rename made while ETM was not running shows too
+            self.names_before_run[self.get_cache_key(etm_chat)] = stored.slave_chat_alias or stored.slave_chat_name
 
         return etm_chat
 
@@ -62,6 +78,7 @@ class ChatObjectCacheManager:
         """
         key = self.get_cache_key(chat)
         self.cache[key] = chat
+        self.names_before_run[key] = chat.display_name
         self.logger.debug("Enrolling key %s with value %s", key, chat)
 
     @staticmethod
@@ -153,20 +170,22 @@ class ChatObjectCacheManager:
 
         if full_update:
             etm_chat = convert_chat(self.db, chat)
-            cached.name = etm_chat.name
-            cached.alias = etm_chat.alias
+            cached.name = _unless_cut_short(cached.name, etm_chat.name)
+            cached.alias = _unless_cut_short(cached.alias, etm_chat.alias)
             cached.description = etm_chat.description
             cached.vendor_specific = etm_chat.vendor_specific
             cached.notification = etm_chat.notification
             cached.members = self.update_chat_members(cached, etm_chat.members, full_update)
             cached.update_to_db()
         else:
-            if chat.name != cached.name or \
-                    chat.alias != cached.alias or \
+            name = _unless_cut_short(cached.name, chat.name)
+            alias = _unless_cut_short(cached.alias, chat.alias)
+            if name != cached.name or \
+                    alias != cached.alias or \
                     chat.notification != cached.notification or \
                     chat.description != cached.description:
-                cached.name = chat.name
-                cached.alias = chat.alias
+                cached.name = name
+                cached.alias = alias
                 cached.notification = chat.notification
                 cached.description = chat.description
                 cached.update_to_db()
