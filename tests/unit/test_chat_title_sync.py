@@ -294,6 +294,67 @@ def test_title_push_does_not_wait_behind_a_stalled_picture_download(channel, sla
     assert daemon == [True]
 
 
+def sweep(channel):
+    channel.chat_binding.sweep_chats()
+    join_photo_checks()
+
+
+@pytest.mark.parametrize(("listed", "pushed"), [
+    pytest.param("新群名", ["新群名"], id="renamed"),
+    pytest.param(CUT, [], id="cut-short"),
+    pytest.param("", [], id="empty"),
+])
+def test_sweep_pushes_the_listed_name_of_a_quiet_linked_chat(channel, slave, remote, listed, pushed):
+    chat = channel.chat_manager.update_chat_obj(remote(FULL))
+    channel.db.add_topic_assoc(FORUM, THREAD, utils.chat_id_to_str(chat=chat))
+
+    with patch.object(channel.bot_manager, "edit_forum_topic") as edit:
+        sync(channel, chat)
+        edit.reset_mock()
+        with patch.object(slave, "get_chats", return_value=[remote(listed)]):
+            sweep(channel)
+
+    assert [call.kwargs["name"].split(" ", 1)[1] for call in edit.call_args_list] == pushed
+
+
+def test_sweep_checks_the_photo_of_a_quiet_singly_linked_group(channel, slave, linked_group):
+    tg_chat = SimpleNamespace(title=linked_group.chat_title, is_forum=False)
+
+    with patch.object(channel.bot_manager, "get_chat_info", return_value=tg_chat), \
+            patch.object(channel.bot_manager, "set_chat_title"), \
+            patch.object(channel.bot_manager, "set_chat_photo") as set_photo, \
+            patch.object(slave, "get_chats", return_value=[linked_group]), \
+            patch.object(slave, "get_chat_picture", return_value=io.BytesIO(png("red"))):
+        sweep(channel)
+
+    set_photo.assert_called_once()
+
+
+def test_sweeps_go_on_after_one_fails(channel, slave):
+    binding = channel.chat_binding
+    listed_twice = threading.Event()
+    calls = []
+
+    def broken():
+        calls.append(None)
+        if len(calls) == 2:
+            listed_twice.set()
+        raise OSError("not connected")
+
+    with patch.object(slave, "get_chats", side_effect=broken), \
+            patch.object(binding, "SWEEP_START_DELAY", 0), patch.object(binding, "SWEEP_INTERVAL", 0.01):
+        binding.start_chat_sweep()
+        try:
+            assert listed_twice.wait(10)
+        finally:
+            binding.chat_sweep_stopped.set()
+            for thread in threading.enumerate():
+                if thread.name == "ETM chat sweep":
+                    thread.join(10)
+                    assert not thread.is_alive()
+            binding.chat_sweep_stopped.clear()
+
+
 def test_messages_and_chat_updates_sync_the_title(channel, slave):
     chat = slave.chat_with_alias
     status = ChatUpdates(channel=slave, modified_chats=[chat.uid])

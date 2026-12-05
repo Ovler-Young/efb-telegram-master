@@ -624,6 +624,7 @@ class TelegramChannel(MasterChannel):
         Message polling process.
         """
         self.custom_emoji_creator.start()
+        self.chat_binding.start_chat_sweep()
         self.bot_manager.polling()
 
     def error(self, update: object, context: CallbackContext):
@@ -790,6 +791,7 @@ class TelegramChannel(MasterChannel):
         self.logger.debug("Gracefully stopping %s (%s).", self.channel_name, self.channel_id)
         self.rpc_utilities.shutdown()
         self.custom_emoji_creator.stop()
+        self.chat_binding.chat_sweep_stopped.set()
         self.chat_binding.title_sync_worker.shutdown(wait=False, cancel_futures=True)
         self.bot_manager.graceful_stop()
         self.master_messages.stop_worker()
