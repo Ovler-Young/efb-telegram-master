@@ -1616,9 +1616,9 @@ class ChatBindingManager(LocaleMixin):
             for tg_chat_id, _ in groups:
                 # Setting even an identical photo posts a service message in the group.
                 info = self.db.get_slave_chat_info(chat.module_id, chat.uid)
-                group, _, applied = (info and info.applied_group_photo or "").partition(" ")
+                stored_group, _, applied = (info and info.applied_group_photo or "").partition(" ")
                 previous = bytes.fromhex(applied)
-                if group != str(tg_chat_id) or len(previous) != len(outline) or \
+                if stored_group != str(tg_chat_id) or len(previous) != len(outline) or \
                         any(abs(a - b) > 16 for a, b in zip(previous, outline)):
                     upload.seek(0)
                     self.bot.set_chat_photo(tg_chat_id, upload)
