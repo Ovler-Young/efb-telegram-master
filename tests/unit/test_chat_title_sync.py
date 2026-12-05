@@ -135,9 +135,9 @@ def test_hand_titled_group_is_left_alone(channel, slave, remote):
     set_photo.assert_not_called()
 
 
-def png(colour):
+def png(colour, image_format="PNG"):
     out = io.BytesIO()
-    Image.new("RGB", (256, 256), colour).save(out, "PNG")
+    Image.new("RGB", (256, 256), colour).save(out, image_format)
     return out.getvalue()
 
 
@@ -147,9 +147,9 @@ def test_group_photo_is_set_only_when_the_picture_changes(channel, slave, remote
     tg_chat = SimpleNamespace(title=chat.chat_title, is_forum=False)
     uploads = []
 
-    def check(colour):
+    def check(colour, image_format="PNG"):
         channel.chat_binding._photo_checked_at.clear()  # all a restart, or a day, leaves to do
-        with patch.object(slave, "get_chat_picture", return_value=io.BytesIO(png(colour))):
+        with patch.object(slave, "get_chat_picture", return_value=io.BytesIO(png(colour, image_format))):
             channel.chat_binding.sync_chat_photo(chat)
             join_photo_checks()
 
@@ -157,7 +157,7 @@ def test_group_photo_is_set_only_when_the_picture_changes(channel, slave, remote
             patch.object(channel.bot_manager, "set_chat_photo",
                          side_effect=lambda chat_id, photo: uploads.append((chat_id, photo.read()))):
         check("red")
-        check("red")
+        check("red", "JPEG")  # the same picture, downloaded again in other bytes
         assert uploads == [(GROUP, png("red"))]
         check("blue")
 

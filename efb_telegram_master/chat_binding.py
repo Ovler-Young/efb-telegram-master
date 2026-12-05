@@ -1,6 +1,5 @@
 # coding=utf-8
 
-import hashlib
 import html
 import io
 import logging
@@ -1616,16 +1615,20 @@ class ChatBindingManager(LocaleMixin):
             if not picture:
                 return
             picture.seek(0)
-            digest = hashlib.sha256(picture.read()).hexdigest()
+            # Each download of an unchanged picture may be encoded anew: compare an 8x8 greyscale outline.
+            with Image.open(picture) as image:
+                outline = image.convert("L").resize((8, 8), Image.Resampling.BOX).tobytes()
             upload = pic_resized or picture
             for tg_chat_id, _ in groups:
                 # Setting even an identical photo posts a service message in the group.
-                applied = f"{tg_chat_id} {digest}"
                 info = self.db.get_slave_chat_info(chat.module_id, chat.uid)
-                if info is None or info.applied_group_photo != applied:
+                stored_group, _, applied = (info and info.applied_group_photo or "").partition(" ")
+                previous = bytes.fromhex(applied)
+                if stored_group != str(tg_chat_id) or len(previous) != len(outline) or \
+                        any(abs(a - b) > 16 for a, b in zip(previous, outline)):
                     upload.seek(0)
                     self.bot.set_chat_photo(tg_chat_id, upload)
-                    self.db.set_applied_group_photo(chat, applied)
+                    self.db.set_applied_group_photo(chat, f"{tg_chat_id} {outline.hex()}")
         except Exception:
             self.logger.warning("Failed to update the group photo of %s", slave_uid, exc_info=True)
         finally:
