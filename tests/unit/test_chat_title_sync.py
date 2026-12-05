@@ -246,3 +246,33 @@ def test_sweep_reaches_a_quiet_linked_chat(channel, slave, remote):
     assert set_title.call_args.args[1].endswith(FULL)
     set_photo.assert_not_called()  # first sight only records the picture
     assert channel.db.get_slave_chat_info(chat.module_id, chat.uid).applied_group_photo.startswith(f"{GROUP} ")
+
+
+def test_sweep_checks_one_picture_at_a_time(channel, slave, remote):
+    other = GroupChat(channel=slave, uid="title_sync_group_2", name="另一个群")
+    chats = [remote(FULL), other]
+    for number, chat in enumerate(chats):
+        channel.db.add_topic_assoc(FORUM, TelegramTopicID(THREAD + number), utils.chat_id_to_str(chat=chat))
+    running = []
+    most_at_once = 0
+
+    def download(_):
+        nonlocal most_at_once
+        running.append(None)
+        most_at_once = max(most_at_once, len(running))
+        threading.Event().wait(0.2)
+        running.pop()
+        return io.BytesIO(png("red"))
+
+    try:
+        with patch.object(channel.bot_manager, "edit_forum_topic"), \
+                patch.object(slave, "get_chats", return_value=chats), \
+                patch.object(slave, "get_chat_picture", side_effect=download):
+            channel.chat_binding.sweep_chats()
+            join_photo_checks()
+    finally:
+        channel.chat_manager.delete_chat_object(slave.channel_id, other.uid)
+        channel.db.delete_slave_chat_info(slave.channel_id, other.uid)
+        channel.db.remove_topic_assoc(slave_uid=utils.chat_id_to_str(chat=other))
+
+    assert most_at_once == 1

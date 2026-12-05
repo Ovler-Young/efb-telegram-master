@@ -107,6 +107,7 @@ class ChatBindingManager(LocaleMixin):
     MAX_LEN_CAPTION = 1023  # from 1024 on, the bot manager adds the full caption as a file
     FORUM_RELINK_THRESHOLD = 960_000
     PHOTO_CHECK_INTERVAL = 24 * 3600.0  # channels report no picture changes, so pictures are compared this often
+    SWEEP_PHOTO_WAIT = 120.0  # a stalled download must not hold up the sweep for longer than this
     SWEEP_START_DELAY = 60.0  # lets the channels connect before their chats are listed
     SWEEP_INTERVAL = 24 * 3600.0
     PIN_INTERVAL = 30.0  # seems pinning message has a special rate limit but I didn't find the official documentation
@@ -1508,9 +1509,11 @@ class ChatBindingManager(LocaleMixin):
                     etm_chat = self.chat_manager.update_chat_obj(chat)
                     checked += 1
                     push = self.sync_chat_title(etm_chat)
-                    self.sync_chat_photo(etm_chat)
+                    photo_check = self.sync_chat_photo(etm_chat)
                     if push is not None:  # one at a time: renames seen in messages must not wait for the whole sweep
                         push.result()
+                    if photo_check is not None:  # one at a time: hundreds of downloads at once may upset a channel
+                        photo_check.join(self.SWEEP_PHOTO_WAIT)
                 except Exception:
                     failed += 1
                     self.logger.debug("Failed to sync a chat of %s", channel_id, exc_info=True)
@@ -1589,20 +1592,22 @@ class ChatBindingManager(LocaleMixin):
             return None
         return tg_chat_id, tg_chat.title
 
-    def sync_chat_photo(self, chat: ETMChatType) -> None:
+    def sync_chat_photo(self, chat: ETMChatType) -> threading.Thread | None:
         """Give a remote chat's picture to its topic and singly-linked group, in the background.
 
-        The picture is fetched at most once per ``PHOTO_CHECK_INTERVAL``.
+        The picture is fetched at most once per ``PHOTO_CHECK_INTERVAL``. Returns the started check, if any.
         """
         slave_uid = utils.chat_id_to_str(chat=chat)
         now = time.monotonic()
         checked_at = self._photo_checked_at.get(slave_uid)
         if checked_at is not None and now - checked_at < self.PHOTO_CHECK_INTERVAL:
-            return
+            return None
         self._photo_checked_at[slave_uid] = now
         # A download may stall without a timeout, and pins are paced: neither may hold up title pushes or exit.
-        threading.Thread(target=self._push_chat_photo, args=(slave_uid, chat),
-                         name="ETM photo check", daemon=True).start()
+        check = threading.Thread(target=self._push_chat_photo, args=(slave_uid, chat),
+                                 name="ETM photo check", daemon=True)
+        check.start()
+        return check
 
     def _push_chat_photo(self, slave_uid: EFBChannelChatIDStr, chat: ETMChatType) -> None:
         """Run the picture part of ``/update_info`` for each destination whose picture changed.
