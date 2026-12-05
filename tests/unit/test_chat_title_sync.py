@@ -45,20 +45,22 @@ def sync(channel, chat):
     channel.chat_binding.title_sync_worker.submit(lambda: None).result(timeout=10)
 
 
+@pytest.mark.parametrize("reported", [CUT, "", " \u3000"])
 @pytest.mark.parametrize("full_update", [False, True])
-def test_cut_short_name_never_replaces_the_full_one(channel, remote, full_update):
+def test_cut_short_or_blank_name_never_replaces_the_full_one(channel, remote, full_update, reported):
     manager = channel.chat_manager
     manager.update_chat_obj(remote(CUT))
 
     assert manager.update_chat_obj(remote(FULL), full_update=full_update).name == FULL
-    cached = manager.update_chat_obj(remote(CUT), full_update=full_update)
+    cached = manager.update_chat_obj(remote(reported), full_update=full_update)
 
     assert cached.name == FULL
     assert channel.db.get_slave_chat_info(cached.module_id, cached.uid).slave_chat_name == FULL
     assert manager.update_chat_obj(remote("新群名"), full_update=full_update).name == "新群名"
 
 
-def test_pushed_name_survives_restart_with_a_cut_short_name(channel, remote):
+@pytest.mark.parametrize("reported", [CUT, ""])
+def test_pushed_name_survives_restart_with_a_cut_short_or_blank_name(channel, remote, reported):
     slave_uid = utils.chat_id_to_str(chat=remote(FULL))
     channel.db.add_topic_assoc(FORUM, THREAD, slave_uid)
     with patch.object(channel.bot_manager, "edit_forum_topic"):
@@ -67,7 +69,23 @@ def test_pushed_name_survives_restart_with_a_cut_short_name(channel, remote):
     with patch.dict("ehforwarderbot.coordinator.slaves", {}, clear=True):
         restarted = ChatObjectCacheManager(channel)
 
-    assert restarted.update_chat_obj(remote(CUT)).name == FULL
+    assert restarted.update_chat_obj(remote(reported)).name == FULL
+
+
+@pytest.mark.parametrize(("name", "alias"), [("", None), (" ", None), (FULL, " ")])
+def test_blank_name_or_alias_is_never_pushed(channel, remote, name, alias):
+    manager = channel.chat_manager
+    chat = manager.update_chat_obj(remote(FULL))
+    channel.db.add_topic_assoc(FORUM, THREAD, utils.chat_id_to_str(chat=chat))
+    blank = remote(name)
+    blank.alias = alias
+
+    with patch.object(channel.bot_manager, "edit_forum_topic") as edit:
+        sync(channel, chat)
+        sync(channel, manager.update_chat_obj(blank))
+
+    edit.assert_called_once()
+    assert channel.db.get_slave_chat_info(chat.module_id, chat.uid).slave_chat_name == FULL
 
 
 def test_topic_is_renamed_once_per_name_and_keeps_its_icon(channel, remote):

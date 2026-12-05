@@ -20,9 +20,9 @@ Name = TypeVar("Name", str, str | None)
 
 
 def _unless_cut_short(stored: str | None, new: Name) -> Name:
-    """``new``, unless it is only the start of ``stored``: some channels at times report names cut short."""
-    if new and stored and new != stored and stored.startswith(new):
-        return stored
+    """``new``, unless it is blank or only the start of ``stored``: some channels at times report such names."""
+    if new is not None and (not new.strip() or stored and stored.startswith(new)):
+        return cast(Name, stored)
     return new
 
 
