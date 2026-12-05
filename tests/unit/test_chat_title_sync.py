@@ -66,7 +66,7 @@ def test_pushed_name_survives_restart_with_a_cut_short_name(channel, remote):
 
 
 def test_topic_is_renamed_once_per_name_and_keeps_its_icon(channel, remote):
-    chat = channel.chat_manager.update_chat_obj(remote(CUT))
+    chat = channel.chat_manager.update_chat_obj(remote("旧群名"))
     channel.db.add_topic_assoc(FORUM, THREAD, utils.chat_id_to_str(chat=chat))
 
     with patch.object(channel.bot_manager, "edit_forum_topic",
@@ -82,6 +82,43 @@ def test_topic_is_renamed_once_per_name_and_keeps_its_icon(channel, remote):
         for name in (first, channel.chat_binding._topic_title(chat))
     ]
     warning.assert_not_called()
+
+
+@pytest.mark.parametrize(("stored", "reported", "renamed"), [
+    pytest.param(None, ["a" * 27], True, id="catch-up-27-bytes"),
+    pytest.param(None, ["a" * 28], False, id="catch-up-28-bytes"),
+    pytest.param(CUT, [CUT], False, id="catch-up-stored-name"),
+    pytest.param(None, ["a" * 31], False, id="catch-up-31-bytes"),
+    pytest.param(None, ["a" * 32], True, id="catch-up-32-bytes"),
+    pytest.param("旧群名", [CUT], True, id="renamed-while-stopped"),
+    pytest.param(None, ["旧群名", CUT], True, id="renamed-before-first-push"),
+])
+def test_catch_up_leaves_a_topic_alone_when_the_name_may_be_cut_short(channel, remote, stored, reported, renamed):
+    manager = channel.chat_manager
+    if stored:  # known from an earlier run
+        chat = manager.update_chat_obj(remote(stored))
+        chat.update_to_db()
+        del manager.cache[manager.get_cache_key(chat)]
+    for name in reported:
+        chat = manager.update_chat_obj(remote(name))
+    channel.db.add_topic_assoc(FORUM, THREAD, utils.chat_id_to_str(chat=chat))
+
+    with patch.object(channel.bot_manager, "edit_forum_topic") as edit:
+        sync(channel, chat)
+
+    assert edit.call_count == int(renamed)
+
+
+def test_rename_seen_after_the_catch_up_reaches_the_topic(channel, remote):
+    manager = channel.chat_manager
+    chat = manager.update_chat_obj(remote(CUT))
+    channel.db.add_topic_assoc(FORUM, THREAD, utils.chat_id_to_str(chat=chat))
+
+    with patch.object(channel.bot_manager, "edit_forum_topic") as edit:
+        for name in (CUT, "旧群名", CUT):
+            sync(channel, manager.update_chat_obj(remote(name)))
+
+    assert [call.kwargs["name"].split(" ", 1)[1] for call in edit.call_args_list] == ["旧群名", CUT]
 
 
 @pytest.mark.parametrize(("name", "current", "linked_chats", "renamed"), [

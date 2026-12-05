@@ -1480,11 +1480,14 @@ class ChatBindingManager(LocaleMixin):
         slave_uid = utils.chat_id_to_str(chat=chat)
         if self._synced_titles.get(slave_uid) == chat.chat_title:
             return
+        # With no rename seen, a name as long as the observed cuts may be shorter than the one its topic shows.
+        keep_topic = slave_uid not in self._synced_titles and 28 <= len(chat.display_name.encode()) <= 31 \
+            and chat.display_name == self.chat_manager.names_before_run.get(self.chat_manager.get_cache_key(chat))
         self._synced_titles[slave_uid] = chat.chat_title
         with suppress(RuntimeError):  # the worker is already shut down
-            self.title_sync_worker.submit(self._push_chat_title, slave_uid, chat)
+            self.title_sync_worker.submit(self._push_chat_title, slave_uid, chat, keep_topic)
 
-    def _push_chat_title(self, slave_uid: EFBChannelChatIDStr, chat: ETMChatType) -> None:
+    def _push_chat_title(self, slave_uid: EFBChannelChatIDStr, chat: ETMChatType, keep_topic: bool) -> None:
         try:
             forum_id = self.db.get_topic_chat_id(slave_uid)
             master_uids = self.db.get_chat_assoc(slave_uid=slave_uid)
@@ -1495,7 +1498,7 @@ class ChatBindingManager(LocaleMixin):
         except Exception:
             self.logger.warning("Failed to look up the Telegram titles of %s", slave_uid, exc_info=True)
             return
-        if forum_id is not None:
+        if forum_id is not None and not keep_topic:
             try:
                 # Name only: passing an icon, even an empty one, would replace the topic's icon.
                 self.bot.edit_forum_topic(

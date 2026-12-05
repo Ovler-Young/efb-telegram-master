@@ -37,6 +37,7 @@ class ChatObjectCacheManager:
         self.logger = logging.getLogger(__name__)
 
         self.cache: Dict[CacheKey, ETMChatType] = dict()
+        self.names_before_run: dict[CacheKey, str] = {}
 
         self.logger.debug("Loading chats from slave channels...")
         # load all chats from all slave channels and convert to ETMChat object
@@ -65,6 +66,8 @@ class ChatObjectCacheManager:
 
         self.logger.debug("Compound enrol %s members of %s", len(etm_chat.members), etm_chat)
         self.enrol(etm_chat)
+        if stored is not None:  # so a rename made while ETM was not running shows too
+            self.names_before_run[self.get_cache_key(etm_chat)] = stored.slave_chat_alias or stored.slave_chat_name
 
         return etm_chat
 
@@ -75,6 +78,7 @@ class ChatObjectCacheManager:
         """
         key = self.get_cache_key(chat)
         self.cache[key] = chat
+        self.names_before_run[key] = chat.display_name
         self.logger.debug("Enrolling key %s with value %s", key, chat)
 
     @staticmethod
