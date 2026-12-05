@@ -20,9 +20,9 @@ Name = TypeVar("Name", str, str | None)
 
 
 def _unless_cut_short(stored: str | None, new: Name) -> Name:
-    """``new``, unless it is only the start of ``stored``: some channels at times report names cut short."""
-    if new and stored and new != stored and stored.startswith(new):
-        return stored
+    """``new``, unless it is blank or only the start of ``stored``: some channels at times report such names."""
+    if new is not None and (not new.strip() or stored and stored.startswith(new)):
+        return cast(Name, stored)
     return new
 
 
@@ -62,7 +62,7 @@ class ChatObjectCacheManager:
         stored = self.db.get_slave_chat_info(etm_chat.module_id, etm_chat.uid)
         if stored is not None:
             etm_chat.name = _unless_cut_short(stored.slave_chat_name, etm_chat.name)
-            etm_chat.alias = _unless_cut_short(stored.slave_chat_alias, etm_chat.alias)
+            etm_chat.alias = _unless_cut_short(stored.slave_chat_alias, etm_chat.alias or None)
 
         self.logger.debug("Compound enrol %s members of %s", len(etm_chat.members), etm_chat)
         self.enrol(etm_chat)
@@ -171,7 +171,7 @@ class ChatObjectCacheManager:
         if full_update:
             etm_chat = convert_chat(self.db, chat)
             cached.name = _unless_cut_short(cached.name, etm_chat.name)
-            cached.alias = _unless_cut_short(cached.alias, etm_chat.alias)
+            cached.alias = _unless_cut_short(cached.alias, etm_chat.alias or None)
             cached.description = etm_chat.description
             cached.vendor_specific = etm_chat.vendor_specific
             cached.notification = etm_chat.notification
@@ -179,7 +179,7 @@ class ChatObjectCacheManager:
             cached.update_to_db()
         else:
             name = _unless_cut_short(cached.name, chat.name)
-            alias = _unless_cut_short(cached.alias, chat.alias)
+            alias = _unless_cut_short(cached.alias, chat.alias or None)  # "": no alias
             if name != cached.name or \
                     alias != cached.alias or \
                     chat.notification != cached.notification or \
