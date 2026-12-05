@@ -104,10 +104,12 @@ class ChatBindingManager(LocaleMixin):
     MAX_LEN_CHAT_TITLE = 255
     MAX_LEN_CHAT_DESC = 255
     MAX_LEN_SYNCED_TITLE = 128  # Telegram's limit for topic names and group titles
+    MAX_LEN_CAPTION = 1023  # from 1024 on, the bot manager adds the full caption as a file
     FORUM_RELINK_THRESHOLD = 960_000
     PHOTO_CHECK_INTERVAL = 24 * 3600.0  # channels report no picture changes, so pictures are compared this often
     SWEEP_START_DELAY = 60.0  # lets the channels connect before their chats are listed
     SWEEP_INTERVAL = 24 * 3600.0
+    PIN_INTERVAL = 30.0  # seems pinning message has a special rate limit but I didn't find the official documentation
     display_timezone = DEFAULT_TIMEZONE
 
     def __init__(self, channel: 'TelegramChannel'):
@@ -125,6 +127,7 @@ class ChatBindingManager(LocaleMixin):
         self._history_migration_thread: Optional[threading.Thread] = None
         self._synced_titles: dict[EFBChannelChatIDStr, str] = {}
         self._photo_checked_at: dict[EFBChannelChatIDStr, float] = {}
+        self._pin_lock = threading.Lock()
         self.title_sync_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ETM title sync")
         self.chat_sweep_stopped = threading.Event()
 
@@ -1360,7 +1363,7 @@ class ChatBindingManager(LocaleMixin):
                     self.logger.exception("Exception occurred while trying to update chat description: %s", e)
 
             if picture:
-                self.bot.set_chat_photo(tg_chat.id, pic_resized or picture)
+                self._set_group_photo(TelegramChatID(tg_chat.id), chat, picture, pic_resized)
             else:
                 raise EFBOperationNotSupported()
 
@@ -1462,13 +1465,11 @@ class ChatBindingManager(LocaleMixin):
         updated_count = 0
         for slave_uid, thread_id in topics_to_update:
             try:
-                success = self._update_single_topic_info(tg_chat_id, thread_id, slave_uid)
+                success = self._paced_topic_update(tg_chat_id, thread_id, slave_uid)
                 if success:
                     updated_count += 1
             except Exception as e:
                 self.logger.warning(f"Failed to update topic {thread_id}: {e}")
-
-            time.sleep(30) # seems pinning message has a special rate limit but I didn't find the official documentation
 
         if updated_count > 0:
             message = self.ngettext('Updated {count} topic.', 'Updated {count} topics.', updated_count).format(count=updated_count)
@@ -1501,14 +1502,13 @@ class ChatBindingManager(LocaleMixin):
                     return
                 try:
                     slave_uid = utils.chat_id_to_str(chat=chat)
-                    in_group = bool(self.db.get_chat_assoc(slave_uid=slave_uid))
-                    if not in_group and self.db.get_topic_thread_id(slave_uid) is None:
+                    if not self.db.get_chat_assoc(slave_uid=slave_uid) and \
+                            self.db.get_topic_thread_id(slave_uid) is None:
                         continue
                     etm_chat = self.chat_manager.update_chat_obj(chat)
                     checked += 1
                     push = self.sync_chat_title(etm_chat)
-                    if in_group:
-                        self.sync_chat_photo(etm_chat)
+                    self.sync_chat_photo(etm_chat)
                     if push is not None:  # one at a time: renames seen in messages must not wait for the whole sweep
                         push.result()
                 except Exception:
@@ -1590,7 +1590,7 @@ class ChatBindingManager(LocaleMixin):
         return tg_chat_id, tg_chat.title
 
     def sync_chat_photo(self, chat: ETMChatType) -> None:
-        """Give a remote chat's picture to its singly-linked group, in the background.
+        """Give a remote chat's picture to its topic and singly-linked group, in the background.
 
         The picture is fetched at most once per ``PHOTO_CHECK_INTERVAL``.
         """
@@ -1600,43 +1600,85 @@ class ChatBindingManager(LocaleMixin):
         if checked_at is not None and now - checked_at < self.PHOTO_CHECK_INTERVAL:
             return
         self._photo_checked_at[slave_uid] = now
-        # A download may stall without a timeout: it must hold up neither title pushes nor exit.
+        # A download may stall without a timeout, and pins are paced: neither may hold up title pushes or exit.
         threading.Thread(target=self._push_chat_photo, args=(slave_uid, chat),
                          name="ETM photo check", daemon=True).start()
 
     def _push_chat_photo(self, slave_uid: EFBChannelChatIDStr, chat: ETMChatType) -> None:
+        """Run the picture part of ``/update_info`` for each destination whose picture changed.
+
+        A destination seen for the first time only remembers the picture.
+        """
         picture = pic_resized = None
         try:
             groups = [group for master_uid in self.db.get_chat_assoc(slave_uid=slave_uid)
                       if (group := self._etm_titled_group(master_uid, chat))]
-            if not groups:
+            forum_id = self.db.get_topic_chat_id(slave_uid)
+            if not groups and forum_id is None:
                 return
             _, picture, pic_resized = self._get_chat_info_and_picture(chat, coordinator.slaves[chat.module_id])
             if not picture:
                 return
-            picture.seek(0)
-            # Each download of an unchanged picture may be encoded anew: compare an 8x8 greyscale outline.
-            with Image.open(picture) as image:
-                outline = image.convert("L").resize((8, 8), Image.Resampling.BOX).tobytes()
-            upload = pic_resized or picture
+            outline = self._picture_outline(picture)
+            info = self.db.get_slave_chat_info(chat.module_id, chat.uid)
             for tg_chat_id, _ in groups:
                 # Setting even an identical photo posts a service message in the group.
-                info = self.db.get_slave_chat_info(chat.module_id, chat.uid)
-                stored_group, _, applied = (info and info.applied_group_photo or "").partition(" ")
-                previous = bytes.fromhex(applied)
-                if stored_group != str(tg_chat_id) or len(previous) != len(outline) or \
-                        any(abs(a - b) > 16 for a, b in zip(previous, outline)):
-                    upload.seek(0)
-                    self.bot.set_chat_photo(tg_chat_id, upload)
+                changed = self._picture_changed(info and info.applied_group_photo, str(tg_chat_id), outline)
+                if changed is None:
                     self.db.set_applied_group_photo(chat, f"{tg_chat_id} {outline.hex()}")
+                elif changed:
+                    self._set_group_photo(tg_chat_id, chat, picture, pic_resized)
+            if forum_id is not None:
+                thread_id = self.db.get_topic_thread_id(slave_uid, forum_id)
+                topic = f"{forum_id} {thread_id}"
+                changed = self._picture_changed(info and info.applied_topic_photo, topic, outline)
+                if changed is None:
+                    self.db.set_applied_topic_photo(chat, f"{topic} {outline.hex()}")
+                elif changed and thread_id is not None:
+                    self._paced_topic_update(forum_id, thread_id, slave_uid, rename=False)
         except Exception:
-            self.logger.warning("Failed to update the group photo of %s", slave_uid, exc_info=True)
+            self.logger.warning("Failed to update the picture of %s", slave_uid, exc_info=True)
         finally:
             for file in (picture, pic_resized):
                 if file:
                     file.close()
 
-    def _update_single_topic_info(self, tg_chat_id: TelegramChatID, thread_id: TelegramTopicID, slave_uid: str) -> bool:
+    @staticmethod
+    def _picture_outline(picture: IO) -> bytes:
+        """An 8x8 greyscale outline: each download of an unchanged picture may be encoded anew."""
+        picture.seek(0)
+        with Image.open(picture) as image:
+            outline = image.convert("L").resize((8, 8), Image.Resampling.BOX).tobytes()
+        picture.seek(0)
+        return outline
+
+    @staticmethod
+    def _picture_changed(applied: str | None, destination: str, outline: bytes) -> bool | None:
+        """Whether ``outline`` differs from the one stored for ``destination``; None if none is stored."""
+        stored, _, previous_hex = (applied or "").rpartition(" ")
+        if stored != destination:
+            return None
+        previous = bytes.fromhex(previous_hex)
+        return len(previous) != len(outline) or any(abs(a - b) > 16 for a, b in zip(previous, outline))
+
+    def _set_group_photo(self, tg_chat_id: TelegramChatID, chat: ETMChatType, picture: IO,
+                         pic_resized: IO | None) -> None:
+        outline = self._picture_outline(picture)
+        upload = pic_resized or picture
+        upload.seek(0)
+        self.bot.set_chat_photo(tg_chat_id, upload)
+        self.db.set_applied_group_photo(chat, f"{tg_chat_id} {outline.hex()}")
+
+    def _paced_topic_update(self, tg_chat_id: TelegramChatID, thread_id: TelegramTopicID, slave_uid: str,
+                            rename: bool = True) -> bool:
+        with self._pin_lock:
+            try:
+                return self._update_single_topic_info(tg_chat_id, thread_id, slave_uid, rename)
+            finally:
+                time.sleep(self.PIN_INTERVAL)
+
+    def _update_single_topic_info(self, tg_chat_id: TelegramChatID, thread_id: TelegramTopicID, slave_uid: str,
+                                  rename: bool = True) -> bool:
         """
         Update a single topic with chat avatar and description, then pin the message.
         Returns True if successful.
@@ -1653,14 +1695,15 @@ class ChatBindingManager(LocaleMixin):
             chat = self.chat_manager.update_chat_obj(channel.get_chat(chat_uid), full_update=True)
 
             try:
-                self.bot.edit_forum_topic(
-                    chat_id=tg_chat_id,
-                    message_thread_id=thread_id,
-                    name=self.truncate_ellipsis(
-                        self._topic_title(chat),
-                        self.MAX_LEN_CHAT_TITLE),
-                    icon_custom_emoji_id=""
-                )
+                if rename:
+                    self.bot.edit_forum_topic(
+                        chat_id=tg_chat_id,
+                        message_thread_id=thread_id,
+                        name=self.truncate_ellipsis(
+                            self._topic_title(chat),
+                            self.MAX_LEN_CHAT_TITLE),
+                        icon_custom_emoji_id=""
+                    )
             except TelegramError as e:
                 if e.message != "Topic_not_modified":
                     self.logger.warning(f"Failed to update topic {thread_id} for chat {slave_uid}: {e}")
@@ -1670,13 +1713,15 @@ class ChatBindingManager(LocaleMixin):
 
             sent_message = None
             if picture:
+                outline = self._picture_outline(picture)
                 sent_message = self.bot.send_photo(
                     chat_id=tg_chat_id,
                     photo=picture or pic_resized,
-                    caption=desc or chat.chat_title,
+                    caption=self.truncate_ellipsis(desc or chat.chat_title, self.MAX_LEN_CAPTION),
                     message_thread_id=thread_id,
                     disable_notification=True
                 )
+                self.db.set_applied_topic_photo(chat, f"{tg_chat_id} {thread_id} {outline.hex()}")
             elif desc:
                 sent_message = self.bot.send_message(
                     chat_id=tg_chat_id,
