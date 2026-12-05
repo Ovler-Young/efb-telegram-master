@@ -1552,8 +1552,9 @@ class ChatBindingManager(LocaleMixin):
         if checked_at is not None and now - checked_at < self.PHOTO_CHECK_INTERVAL:
             return
         self._photo_checked_at[slave_uid] = now
-        with suppress(RuntimeError):  # the worker is already shut down
-            self.title_sync_worker.submit(self._push_chat_photo, slave_uid, chat)
+        # A download may stall without a timeout: it must hold up neither title pushes nor exit.
+        threading.Thread(target=self._push_chat_photo, args=(slave_uid, chat),
+                         name="ETM photo check", daemon=True).start()
 
     def _push_chat_photo(self, slave_uid: EFBChannelChatIDStr, chat: ETMChatType) -> None:
         picture = pic_resized = None

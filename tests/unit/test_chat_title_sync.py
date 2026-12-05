@@ -1,4 +1,5 @@
 import io
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -158,7 +159,14 @@ def sync_photo(channel, chat, *, a_day_later=False):
         for slave_uid in channel.chat_binding._photo_checked_at:
             channel.chat_binding._photo_checked_at[slave_uid] -= channel.chat_binding.PHOTO_CHECK_INTERVAL
     channel.chat_binding.sync_chat_photo(chat)
-    channel.chat_binding.title_sync_worker.submit(lambda: None).result(timeout=10)
+    join_photo_checks()
+
+
+def join_photo_checks():
+    for thread in threading.enumerate():
+        if thread.name == "ETM photo check":
+            thread.join(10)
+            assert not thread.is_alive()
 
 
 def png(colour):
@@ -221,6 +229,31 @@ def test_failed_picture_download_is_logged(channel, slave, linked_group):
 
     set_photo.assert_not_called()
     assert "download failed" in str(warning.call_args)
+
+
+def test_title_push_does_not_wait_behind_a_stalled_picture_download(channel, slave, linked_group):
+    tg_chat = SimpleNamespace(title=linked_group.chat_title.replace(FULL, "旧群名"), is_forum=False)
+    downloading, release = threading.Event(), threading.Event()
+    daemon = []
+
+    def stalled(_):
+        daemon.append(threading.current_thread().daemon)
+        downloading.set()
+        release.wait(30)
+
+    with patch.object(channel.bot_manager, "get_chat_info", return_value=tg_chat), \
+            patch.object(channel.bot_manager, "set_chat_title") as set_title, \
+            patch.object(slave, "get_chat_picture", side_effect=stalled):
+        try:
+            channel.chat_binding.sync_chat_photo(linked_group)
+            assert downloading.wait(10)
+            sync(channel, linked_group)
+            set_title.assert_called_once_with(GROUP, linked_group.chat_title)
+        finally:
+            release.set()
+            join_photo_checks()
+
+    assert daemon == [True]
 
 
 def test_messages_and_chat_updates_sync_the_title(channel, slave):
