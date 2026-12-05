@@ -392,6 +392,8 @@ class SlaveChatInfo(BaseModel):
     pickle = BlobField(null=True)
     applied_group_photo = TextField(null=True)
     """Telegram group ID and digest of the chat picture last set as its photo."""
+    applied_topic_name = ContentTextField(null=True)
+    """Forum group ID, thread ID and the name last given to the chat's topic."""
 
 
 class DatabaseManager:
@@ -1401,6 +1403,18 @@ class DatabaseManager:
             if self.get_slave_chat_info(chat.module_id, chat.uid) is None:
                 self.set_slave_chat_info(chat)
             SlaveChatInfo.update(applied_group_photo=applied).where(
+                (SlaveChatInfo.slave_channel_id == chat.module_id) &
+                (SlaveChatInfo.slave_chat_uid == chat.uid) &
+                SlaveChatInfo.slave_chat_group_id.is_null()
+            ).execute()
+
+    @observe_database_method("set_applied_topic_name")
+    def set_applied_topic_name(self, chat: 'ETMChatType', applied: str) -> None:
+        """Remember the topic name set for a top-level chat."""
+        with self._chat_settings_lock:
+            if self.get_slave_chat_info(chat.module_id, chat.uid) is None:
+                self.set_slave_chat_info(chat)
+            SlaveChatInfo.update(applied_topic_name=applied).where(
                 (SlaveChatInfo.slave_channel_id == chat.module_id) &
                 (SlaveChatInfo.slave_chat_uid == chat.uid) &
                 SlaveChatInfo.slave_chat_group_id.is_null()

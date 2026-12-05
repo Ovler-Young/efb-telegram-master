@@ -72,6 +72,21 @@ def test_title_follows_a_rename(channel, remote):
     edit.assert_called_once_with(chat_id=FORUM, message_thread_id=THREAD, name=channel.chat_binding._topic_title(chat))
 
 
+def test_topic_name_is_not_sent_again_after_a_restart(channel, remote):
+    chat = channel.chat_manager.update_chat_obj(remote(FULL))
+    link_topic(channel, chat)
+
+    with patch.object(channel.bot_manager, "edit_forum_topic") as edit:
+        sync(channel, chat)
+        channel.chat_binding._synced_titles.clear()  # all a restart leaves is the database
+        channel.chat_manager.delete_chat_object(chat.module_id, chat.uid)
+        sync(channel, channel.chat_manager.update_chat_obj(remote(FULL)))
+        edit.assert_called_once()
+        sync(channel, channel.chat_manager.update_chat_obj(remote("新群名")))
+
+    assert edit.call_count == 2
+
+
 def test_cut_short_or_blank_name_never_replaces_a_full_one(channel, remote):
     manager = channel.chat_manager
 
