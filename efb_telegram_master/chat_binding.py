@@ -8,6 +8,7 @@ import shlex
 import urllib.parse
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from typing import Tuple, Dict, Optional, List, TYPE_CHECKING, IO, Union, Pattern, cast
 
@@ -102,6 +103,7 @@ class ChatBindingManager(LocaleMixin):
     TELEGRAM_MIN_PROFILE_PICTURE_SIZE = 256
     MAX_LEN_CHAT_TITLE = 255
     MAX_LEN_CHAT_DESC = 255
+    MAX_LEN_SYNCED_TITLE = 128  # Telegram's limit for topic names and group titles
     FORUM_RELINK_THRESHOLD = 960_000
     display_timezone = DEFAULT_TIMEZONE
 
@@ -118,6 +120,8 @@ class ChatBindingManager(LocaleMixin):
         self._history_migration_locks_lock = threading.Lock()
         self._history_migration_locks: Dict[Tuple[int, Optional[TelegramTopicID]], threading.Lock] = {}
         self._history_migration_thread: Optional[threading.Thread] = None
+        self._synced_titles: dict[EFBChannelChatIDStr, str] = {}
+        self.title_sync_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ETM title sync")
 
         # Link handler
         non_edit_filter = Filters.update.message | Filters.update.channel_post
@@ -1466,6 +1470,54 @@ class ChatBindingManager(LocaleMixin):
             return True, message, updated_count
 
         return False, self._('Failed to update any topics.'), 0
+
+    def sync_chat_title(self, chat: ETMChatType) -> None:
+        """Give a remote chat's name to its forum topic and singly-linked group, in the background.
+
+        Each name is pushed once per run, so a chat renamed while ETM was not
+        running catches up the next time it is seen.
+        """
+        slave_uid = utils.chat_id_to_str(chat=chat)
+        if self._synced_titles.get(slave_uid) == chat.chat_title:
+            return
+        self._synced_titles[slave_uid] = chat.chat_title
+        with suppress(RuntimeError):  # the worker is already shut down
+            self.title_sync_worker.submit(self._push_chat_title, slave_uid, chat)
+
+    def _push_chat_title(self, slave_uid: EFBChannelChatIDStr, chat: ETMChatType) -> None:
+        try:
+            forum_id = self.db.get_topic_chat_id(slave_uid)
+            master_uids = self.db.get_chat_assoc(slave_uid=slave_uid)
+            if forum_id is None and not master_uids:
+                return
+            # The stored name keeps a name cut short from replacing this one after a restart.
+            chat.update_to_db()
+        except Exception:
+            self.logger.warning("Failed to look up the Telegram titles of %s", slave_uid, exc_info=True)
+            return
+        if forum_id is not None:
+            try:
+                # Name only: passing an icon, even an empty one, would replace the topic's icon.
+                self.bot.edit_forum_topic(
+                    chat_id=forum_id,
+                    message_thread_id=self.db.get_topic_thread_id(slave_uid, forum_id),
+                    name=self.truncate_ellipsis(self._topic_title(chat), self.MAX_LEN_SYNCED_TITLE))
+            except Exception as e:
+                if str(e).replace("_", " ").casefold() != "topic not modified":
+                    self.logger.warning("Failed to rename the topic of %s", slave_uid, exc_info=True)
+        for master_uid in master_uids:
+            try:
+                if len(self.db.get_chat_assoc(master_uid=master_uid)) != 1:
+                    continue
+                tg_chat_id = TelegramChatID(int(utils.chat_id_str_to_id(master_uid)[1]))
+                tg_chat = self.bot.get_chat_info(tg_chat_id)
+                title = self.truncate_ellipsis(chat.chat_title, self.MAX_LEN_SYNCED_TITLE)
+                # Only a title starting with this chat's emoji was set by ETM; others are the user's own.
+                own_prefix = chat.chat_title.removesuffix(chat.display_name)
+                if not tg_chat.is_forum and tg_chat.title.startswith(own_prefix) and tg_chat.title != title:
+                    self.bot.set_chat_title(tg_chat_id, title)
+            except Exception:
+                self.logger.warning("Failed to rename the group of %s", slave_uid, exc_info=True)
 
     def _update_single_topic_info(self, tg_chat_id: TelegramChatID, thread_id: TelegramTopicID, slave_uid: str) -> bool:
         """

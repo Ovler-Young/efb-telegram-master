@@ -500,6 +500,7 @@ class SlaveMessageProcessor(LocaleMixin):
         """
         xid = msg.uid
         chat = self.chat_manager.update_chat_obj(msg.chat)
+        self.channel.chat_binding.sync_chat_title(chat)
         msg.chat = chat
         msg.author = self.chat_manager.get_or_enrol_member(msg.chat, msg.author)
 
@@ -1569,7 +1570,8 @@ class SlaveMessageProcessor(LocaleMixin):
                 self.chat_manager.delete_chat_object(status.channel.channel_id, i)
             for i in itertools.chain(status.new_chats, status.modified_chats):
                 chat = status.channel.get_chat(i)
-                self.chat_manager.update_chat_obj(chat, full_update=True)
+                self.channel.chat_binding.sync_chat_title(
+                    self.chat_manager.update_chat_obj(chat, full_update=True))
         elif isinstance(status, MemberUpdates):
             self.logger.debug("Received member updates from channel %s about group %s",
                               status.channel, status.chat_id)

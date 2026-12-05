@@ -790,6 +790,7 @@ class TelegramChannel(MasterChannel):
         self.logger.debug("Gracefully stopping %s (%s).", self.channel_name, self.channel_id)
         self.rpc_utilities.shutdown()
         self.custom_emoji_creator.stop()
+        self.chat_binding.title_sync_worker.shutdown(wait=False, cancel_futures=True)
         self.bot_manager.graceful_stop()
         self.master_messages.stop_worker()
         self.db.stop_worker()

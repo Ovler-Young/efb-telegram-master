@@ -1,0 +1,124 @@
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+from ehforwarderbot.chat import GroupChat
+from ehforwarderbot.status import ChatUpdates
+from telegram.error import BadRequest
+
+from efb_telegram_master import utils
+from efb_telegram_master.chat_object_cache import ChatObjectCacheManager
+from efb_telegram_master.utils import TelegramChatID, TelegramTopicID
+
+FULL = "北京化工大学2023迎新交流大群"
+CUT = "北京化工大学2023迎新"
+FORUM = TelegramChatID(-100500010)
+THREAD = TelegramTopicID(61010)
+GROUP = TelegramChatID(-100500011)
+
+
+@pytest.fixture
+def remote(channel, slave):
+    """Build the remote group as a channel would report it, and forget it afterwards."""
+    uid = "title_sync_group"
+    slave_uid = utils.chat_id_to_str(slave.channel_id, uid)
+
+    def forget():
+        channel.chat_manager.delete_chat_object(slave.channel_id, uid)
+        channel.db.delete_slave_chat_info(slave.channel_id, uid)
+        channel.db.remove_chat_assoc(slave_uid=slave_uid)
+        channel.db.remove_topic_assoc(slave_uid=slave_uid)
+        channel.chat_binding._synced_titles.clear()
+
+    forget()
+    yield lambda name: GroupChat(channel=slave, uid=uid, name=name)
+    forget()
+
+
+def sync(channel, chat):
+    channel.chat_binding.sync_chat_title(chat)
+    channel.chat_binding.title_sync_worker.submit(lambda: None).result(timeout=10)
+
+
+@pytest.mark.parametrize("full_update", [False, True])
+def test_cut_short_name_never_replaces_the_full_one(channel, remote, full_update):
+    manager = channel.chat_manager
+    manager.update_chat_obj(remote(CUT))
+
+    assert manager.update_chat_obj(remote(FULL), full_update=full_update).name == FULL
+    cached = manager.update_chat_obj(remote(CUT), full_update=full_update)
+
+    assert cached.name == FULL
+    assert channel.db.get_slave_chat_info(cached.module_id, cached.uid).slave_chat_name == FULL
+    assert manager.update_chat_obj(remote("新群名"), full_update=full_update).name == "新群名"
+
+
+def test_pushed_name_survives_restart_with_a_cut_short_name(channel, remote):
+    slave_uid = utils.chat_id_to_str(chat=remote(FULL))
+    channel.db.add_topic_assoc(FORUM, THREAD, slave_uid)
+    with patch.object(channel.bot_manager, "edit_forum_topic"):
+        sync(channel, channel.chat_manager.update_chat_obj(remote(FULL)))
+
+    with patch.dict("ehforwarderbot.coordinator.slaves", {}, clear=True):
+        restarted = ChatObjectCacheManager(channel)
+
+    assert restarted.update_chat_obj(remote(CUT)).name == FULL
+
+
+def test_topic_is_renamed_once_per_name_and_keeps_its_icon(channel, remote):
+    chat = channel.chat_manager.update_chat_obj(remote(CUT))
+    channel.db.add_topic_assoc(FORUM, THREAD, utils.chat_id_to_str(chat=chat))
+
+    with patch.object(channel.bot_manager, "edit_forum_topic",
+                      side_effect=BadRequest("Topic_not_modified")) as edit, \
+            patch.object(channel.chat_binding.logger, "warning") as warning:
+        sync(channel, chat)
+        sync(channel, chat)
+        first = channel.chat_binding._topic_title(chat)
+        sync(channel, channel.chat_manager.update_chat_obj(remote(FULL)))
+
+    assert [call.kwargs for call in edit.call_args_list] == [
+        {"chat_id": FORUM, "message_thread_id": THREAD, "name": name}
+        for name in (first, channel.chat_binding._topic_title(chat))
+    ]
+    warning.assert_not_called()
+
+
+@pytest.mark.parametrize(("current", "linked_chats", "renamed"), [
+    pytest.param("{prefix}旧群名", 1, True, id="title-set-by-etm"),
+    pytest.param("319 WAH 远程指挥部 | Telegram分部", 1, False, id="hand-made-title"),
+    pytest.param("{prefix}旧群名", 2, False, id="several-linked-chats"),
+])
+def test_only_a_singly_linked_group_titled_by_etm_is_renamed(channel, remote, current, linked_chats, renamed):
+    chat = channel.chat_manager.update_chat_obj(remote(FULL))
+    master_uid = utils.chat_id_to_str(channel.channel_id, str(GROUP))
+    others = [utils.chat_id_to_str(chat.module_id, f"title_sync_other_{i}") for i in range(linked_chats - 1)]
+    for slave_uid in [utils.chat_id_to_str(chat=chat), *others]:
+        channel.db.add_chat_assoc(master_uid, slave_uid, multiple_slave=True)
+    prefix = f"{chat.channel_emoji}{chat.chat_type_emoji} "
+    tg_chat = SimpleNamespace(title=current.format(prefix=prefix), is_forum=False)
+
+    try:
+        with patch.object(channel.bot_manager, "get_chat_info", return_value=tg_chat), \
+                patch.object(channel.bot_manager, "set_chat_title") as set_title:
+            sync(channel, chat)
+    finally:
+        channel.db.remove_chat_assoc(master_uid=master_uid)
+
+    if renamed:
+        set_title.assert_called_once_with(GROUP, prefix + FULL)
+    else:
+        set_title.assert_not_called()
+
+
+def test_messages_and_chat_updates_sync_the_title(channel, slave):
+    chat = slave.chat_with_alias
+    status = ChatUpdates(channel=slave, modified_chats=[chat.uid])
+    message = SimpleNamespace(uid="title-sync", chat=chat, author=chat.other, vendor_specific={})
+
+    with patch.object(channel.chat_binding, "sync_chat_title") as sync_title, \
+            patch.object(channel.slave_messages, "generate_message_template", return_value=""):
+        channel.slave_messages.get_slave_msg_dest(message)
+        channel.slave_messages.send_status(status)
+
+    assert [call.args[0].uid for call in sync_title.call_args_list] == [chat.uid, chat.uid]
