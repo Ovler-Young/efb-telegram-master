@@ -126,7 +126,6 @@ class ChatBindingManager(LocaleMixin):
         self._history_migration_thread: Optional[threading.Thread] = None
         self._synced_titles: dict[EFBChannelChatIDStr, str] = {}
         self._photo_checked_at: dict[EFBChannelChatIDStr, float] = {}
-        self._photo_hashes: dict[TelegramChatID, str] = {}
         self.title_sync_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ETM title sync")
         self.chat_sweep_stopped = threading.Event()
 
@@ -1615,10 +1614,12 @@ class ChatBindingManager(LocaleMixin):
             upload = pic_resized or picture
             for tg_chat_id, _ in groups:
                 # Setting even an identical photo posts a service message in the group.
-                if self._photo_hashes.get(tg_chat_id) != digest:
+                applied = f"{tg_chat_id} {digest}"
+                info = self.db.get_slave_chat_info(chat.module_id, chat.uid)
+                if info is None or info.applied_group_photo != applied:
                     upload.seek(0)
                     self.bot.set_chat_photo(tg_chat_id, upload)
-                    self._photo_hashes[tg_chat_id] = digest
+                    self.db.set_applied_group_photo(chat, applied)
         except Exception:
             self.logger.warning("Failed to update the group photo of %s", slave_uid, exc_info=True)
         finally:

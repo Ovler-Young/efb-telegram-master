@@ -390,6 +390,8 @@ class SlaveChatInfo(BaseModel):
     slave_chat_type = CharField()
     text_aggregation_enabled = BooleanField(null=True)
     pickle = BlobField(null=True)
+    applied_group_photo = TextField(null=True)
+    """Telegram group ID and digest of the chat picture last set as its photo."""
 
 
 class DatabaseManager:
@@ -1391,6 +1393,18 @@ class DatabaseManager:
                 self._text_aggregation_overrides.pop(key, None)
             else:
                 self._text_aggregation_overrides[key] = enabled
+
+    @observe_database_method("set_applied_group_photo")
+    def set_applied_group_photo(self, chat: 'ETMChatType', applied: str) -> None:
+        """Remember the group photo set for a top-level chat."""
+        with self._chat_settings_lock:
+            if self.get_slave_chat_info(chat.module_id, chat.uid) is None:
+                self.set_slave_chat_info(chat)
+            SlaveChatInfo.update(applied_group_photo=applied).where(
+                (SlaveChatInfo.slave_channel_id == chat.module_id) &
+                (SlaveChatInfo.slave_chat_uid == chat.uid) &
+                SlaveChatInfo.slave_chat_group_id.is_null()
+            ).execute()
 
     @observe_database_method("get_recent_slave_chats")
     def get_recent_slave_chats(self, master_chat_id: TelegramChatID, limit=5) -> List[EFBChannelChatIDStr]:
