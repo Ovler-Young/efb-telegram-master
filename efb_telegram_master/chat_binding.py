@@ -9,7 +9,7 @@ import shlex
 import urllib.parse
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from typing import Tuple, Dict, Optional, List, TYPE_CHECKING, IO, Union, Pattern, cast
 
@@ -107,6 +107,8 @@ class ChatBindingManager(LocaleMixin):
     MAX_LEN_SYNCED_TITLE = 128  # Telegram's limit for topic names and group titles
     FORUM_RELINK_THRESHOLD = 960_000
     PHOTO_CHECK_INTERVAL = 24 * 3600.0  # channels report no picture changes, so pictures are compared this often
+    SWEEP_START_DELAY = 60.0  # lets the channels connect before their chats are listed
+    SWEEP_INTERVAL = 24 * 3600.0
     display_timezone = DEFAULT_TIMEZONE
 
     def __init__(self, channel: 'TelegramChannel'):
@@ -126,6 +128,7 @@ class ChatBindingManager(LocaleMixin):
         self._photo_checked_at: dict[EFBChannelChatIDStr, float] = {}
         self._photo_hashes: dict[TelegramChatID, str] = {}
         self.title_sync_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ETM title sync")
+        self.chat_sweep_stopped = threading.Event()
 
         # Link handler
         non_edit_filter = Filters.update.message | Filters.update.channel_post
@@ -1475,7 +1478,47 @@ class ChatBindingManager(LocaleMixin):
 
         return False, self._('Failed to update any topics.'), 0
 
-    def sync_chat_title(self, chat: ETMChatType) -> None:
+    def start_chat_sweep(self) -> None:
+        """Sync the linked chats shortly after start and then daily, so quiet ones follow their channel too."""
+        threading.Thread(target=self._run_chat_sweeps, name="ETM chat sweep", daemon=True).start()
+
+    def _run_chat_sweeps(self) -> None:
+        delay = self.SWEEP_START_DELAY
+        while not self.chat_sweep_stopped.wait(delay):
+            self.sweep_chats()
+            delay = self.SWEEP_INTERVAL
+
+    def sweep_chats(self) -> None:
+        """Sync the title and picture of every linked chat that the channels list."""
+        checked = failed = 0
+        for channel_id, channel in list(coordinator.slaves.items()):
+            try:
+                chats = channel.get_chats()
+            except Exception:
+                failed += 1
+                self.logger.debug("Failed to list the chats of %s", channel_id, exc_info=True)
+                continue
+            for chat in chats:
+                if self.chat_sweep_stopped.is_set():
+                    return
+                try:
+                    slave_uid = utils.chat_id_to_str(chat=chat)
+                    in_group = bool(self.db.get_chat_assoc(slave_uid=slave_uid))
+                    if not in_group and self.db.get_topic_thread_id(slave_uid) is None:
+                        continue
+                    etm_chat = self.chat_manager.update_chat_obj(chat)
+                    checked += 1
+                    push = self.sync_chat_title(etm_chat)
+                    if in_group:
+                        self.sync_chat_photo(etm_chat)
+                    if push is not None:  # one at a time: renames seen in messages must not wait for the whole sweep
+                        push.result()
+                except Exception:
+                    failed += 1
+                    self.logger.debug("Failed to sync a chat of %s", channel_id, exc_info=True)
+        self.logger.info("Chat sweep: %d linked chats checked, %d failures", checked, failed)
+
+    def sync_chat_title(self, chat: ETMChatType) -> Future[None] | None:
         """Give a remote chat's name to its forum topic and singly-linked group, in the background.
 
         Each name is pushed once per run, so a chat renamed while ETM was not
@@ -1483,13 +1526,14 @@ class ChatBindingManager(LocaleMixin):
         """
         slave_uid = utils.chat_id_to_str(chat=chat)
         if self._synced_titles.get(slave_uid) == chat.chat_title:
-            return
+            return None
         # With no rename seen, a name as long as the observed cuts may be shorter than the one its topic shows.
         keep_topic = slave_uid not in self._synced_titles and 28 <= len(chat.display_name.encode()) <= 31 \
             and chat.display_name == self.chat_manager.names_before_run.get(self.chat_manager.get_cache_key(chat))
         self._synced_titles[slave_uid] = chat.chat_title
         with suppress(RuntimeError):  # the worker is already shut down
-            self.title_sync_worker.submit(self._push_chat_title, slave_uid, chat, keep_topic)
+            return self.title_sync_worker.submit(self._push_chat_title, slave_uid, chat, keep_topic)
+        return None
 
     def _push_chat_title(self, slave_uid: EFBChannelChatIDStr, chat: ETMChatType, keep_topic: bool) -> None:
         try:
