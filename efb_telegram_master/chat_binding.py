@@ -1514,7 +1514,9 @@ class ChatBindingManager(LocaleMixin):
                 title = self.truncate_ellipsis(chat.chat_title, self.MAX_LEN_SYNCED_TITLE)
                 # Only a title starting with this chat's emoji was set by ETM; others are the user's own.
                 own_prefix = chat.chat_title.removesuffix(chat.display_name)
-                if not tg_chat.is_forum and tg_chat.title.startswith(own_prefix) and tg_chat.title != title:
+                # A title that only goes on from the new one is kept: the new name may be cut short.
+                if not tg_chat.is_forum and tg_chat.title.startswith(own_prefix) \
+                        and not tg_chat.title.startswith(title):
                     self.bot.set_chat_title(tg_chat_id, title)
             except Exception:
                 self.logger.warning("Failed to rename the group of %s", slave_uid, exc_info=True)

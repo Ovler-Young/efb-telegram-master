@@ -84,13 +84,14 @@ def test_topic_is_renamed_once_per_name_and_keeps_its_icon(channel, remote):
     warning.assert_not_called()
 
 
-@pytest.mark.parametrize(("current", "linked_chats", "renamed"), [
-    pytest.param("{prefix}旧群名", 1, True, id="title-set-by-etm"),
-    pytest.param("319 WAH 远程指挥部 | Telegram分部", 1, False, id="hand-made-title"),
-    pytest.param("{prefix}旧群名", 2, False, id="several-linked-chats"),
+@pytest.mark.parametrize(("name", "current", "linked_chats", "renamed"), [
+    pytest.param(FULL, "{prefix}旧群名", 1, True, id="title-set-by-etm"),
+    pytest.param(CUT, "{prefix}" + FULL, 1, False, id="name-stored-and-reported-cut-short"),
+    pytest.param(FULL, "319 WAH 远程指挥部 | Telegram分部", 1, False, id="hand-made-title"),
+    pytest.param(FULL, "{prefix}旧群名", 2, False, id="several-linked-chats"),
 ])
-def test_only_a_singly_linked_group_titled_by_etm_is_renamed(channel, remote, current, linked_chats, renamed):
-    chat = channel.chat_manager.update_chat_obj(remote(FULL))
+def test_only_a_singly_linked_group_titled_by_etm_is_renamed(channel, remote, name, current, linked_chats, renamed):
+    chat = channel.chat_manager.update_chat_obj(remote(name))
     master_uid = utils.chat_id_to_str(channel.channel_id, str(GROUP))
     others = [utils.chat_id_to_str(chat.module_id, f"title_sync_other_{i}") for i in range(linked_chats - 1)]
     for slave_uid in [utils.chat_id_to_str(chat=chat), *others]:
@@ -106,7 +107,7 @@ def test_only_a_singly_linked_group_titled_by_etm_is_renamed(channel, remote, cu
         channel.db.remove_chat_assoc(master_uid=master_uid)
 
     if renamed:
-        set_title.assert_called_once_with(GROUP, prefix + FULL)
+        set_title.assert_called_once_with(GROUP, prefix + name)
     else:
         set_title.assert_not_called()
 
