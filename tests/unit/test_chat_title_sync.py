@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 from ehforwarderbot.chat import GroupChat
 from PIL import Image
+from telegram import Update
 
 from efb_telegram_master import utils
 from efb_telegram_master.utils import TelegramChatID, TelegramTopicID
@@ -64,9 +65,11 @@ def test_title_follows_a_rename(channel, remote):
 
     with patch.object(channel.bot_manager, "get_chat_info", return_value=tg_chat), \
             patch.object(channel.bot_manager, "set_chat_title") as set_title, \
+            patch.object(channel.bot_manager, "set_chat_description"), \
             patch.object(channel.bot_manager, "edit_forum_topic") as edit:
         chat = channel.chat_manager.update_chat_obj(remote(FULL))
         sync(channel, chat)
+        join_photo_checks()
 
     set_title.assert_called_once_with(GROUP, chat.chat_title)
     edit.assert_called_once_with(chat_id=FORUM, message_thread_id=THREAD, name=channel.chat_binding._topic_title(chat))
@@ -102,7 +105,8 @@ def test_cut_short_or_blank_name_never_replaces_a_full_one(channel, remote):
 
     with patch.object(channel.bot_manager, "get_chat_info", return_value=full_title), \
             patch.object(channel.bot_manager, "set_chat_title") as set_title, \
-            patch.object(channel.bot_manager, "edit_forum_topic") as edit:
+            patch.object(channel.bot_manager, "edit_forum_topic") as edit, \
+            patch.object(channel.bot_manager, "send_photo") as send:
         sync(channel, chat)  # the topic may already show the full name, as the group does
         edit.assert_not_called()
         sync(channel, manager.update_chat_obj(remote(FULL)))
@@ -110,9 +114,11 @@ def test_cut_short_or_blank_name_never_replaces_a_full_one(channel, remote):
             for chat in (manager.update_chat_obj(remote(reported)), restart_and_see(reported)):
                 sync(channel, chat)
                 assert chat.name == FULL
+        join_photo_checks()
 
     assert channel.db.get_slave_chat_info(chat.module_id, chat.uid).slave_chat_name == FULL
     set_title.assert_not_called()
+    send.assert_not_called()
     edit.assert_called_once()
     assert edit.call_args.kwargs["name"] == channel.chat_binding._topic_title(chat)
 
@@ -141,27 +147,138 @@ def png(colour, image_format="PNG"):
     return out.getvalue()
 
 
+def check_photo(channel, slave, chat, colour, image_format="PNG"):
+    channel.chat_binding._photo_checked_at.clear()  # all a restart, or a day, leaves to do
+    with patch.object(slave, "get_chat_picture", side_effect=lambda _: io.BytesIO(png(colour, image_format))):
+        channel.chat_binding.sync_chat_photo(chat)
+        join_photo_checks()
+
+
 def test_group_photo_is_set_only_when_the_picture_changes(channel, slave, remote):
     chat = channel.chat_manager.update_chat_obj(remote(FULL))
     link_group(channel, chat)
     tg_chat = SimpleNamespace(title=chat.chat_title, is_forum=False)
     uploads = []
 
-    def check(colour, image_format="PNG"):
-        channel.chat_binding._photo_checked_at.clear()  # all a restart, or a day, leaves to do
-        with patch.object(slave, "get_chat_picture", return_value=io.BytesIO(png(colour, image_format))):
-            channel.chat_binding.sync_chat_photo(chat)
-            join_photo_checks()
-
     with patch.object(channel.bot_manager, "get_chat_info", return_value=tg_chat), \
             patch.object(channel.bot_manager, "set_chat_photo",
                          side_effect=lambda chat_id, photo: uploads.append((chat_id, photo.read()))):
-        check("red")
-        check("red", "JPEG")  # the same picture, downloaded again in other bytes
-        assert uploads == [(GROUP, png("red"))]
-        check("blue")
+        check_photo(channel, slave, chat, "red")  # first sight: the group may show it already
+        check_photo(channel, slave, chat, "red", "JPEG")  # the same picture, downloaded again in other bytes
+        assert uploads == []
+        check_photo(channel, slave, chat, "blue")
 
-    assert uploads == [(GROUP, png("red")), (GROUP, png("blue"))]
+    assert uploads == [(GROUP, png("blue"))]
+
+
+def test_group_rename_runs_update_info_but_keeps_an_unchanged_photo(channel, slave, remote):
+    chat = channel.chat_manager.update_chat_obj(remote("旧群名"))
+    link_group(channel, chat)
+    bot = channel.bot_manager
+
+    with patch.object(bot, "get_chat_info", return_value=SimpleNamespace(title=chat.chat_title, is_forum=False)), \
+            patch.object(bot, "set_chat_title") as set_title, \
+            patch.object(bot, "set_chat_description") as set_description, \
+            patch.object(bot, "set_chat_photo") as set_photo:
+        check_photo(channel, slave, chat, "red")
+        with patch.object(slave, "get_chat_picture", side_effect=lambda _: io.BytesIO(png("red", "JPEG"))):
+            chat = channel.chat_manager.update_chat_obj(remote(FULL))
+            sync(channel, chat)
+            join_photo_checks()
+
+    set_title.assert_called_once_with(GROUP, chat.chat_title)
+    set_description.assert_called_once()
+    assert set_description.call_args.args[0] == GROUP
+    set_photo.assert_not_called()
+
+
+@pytest.fixture
+def topic_bot(channel, slave, remote):
+    """Link a remote chat to a topic and record what the bot posts there."""
+    chat = channel.chat_manager.update_chat_obj(remote(FULL))
+    link_topic(channel, chat)
+    bot = channel.bot_manager
+    with patch.object(channel.chat_binding, "PIN_INTERVAL", 0), \
+            patch.object(slave, "get_chat", return_value=remote(FULL)), \
+            patch.object(bot, "edit_forum_topic") as edit, \
+            patch.object(bot, "send_photo", return_value=SimpleNamespace(message_id=7)) as send, \
+            patch.object(bot, "pin_chat_message") as pin:
+        yield chat, SimpleNamespace(edit=edit, send=send, pin=pin)
+
+
+def test_topic_gets_a_pinned_picture_only_when_the_picture_changes(channel, slave, topic_bot):
+    chat, bot = topic_bot
+
+    check_photo(channel, slave, chat, "red")  # first sight: the topic may show it already
+    check_photo(channel, slave, chat, "red", "JPEG")
+    bot.send.assert_not_called()
+    check_photo(channel, slave, chat, "blue")
+
+    bot.send.assert_called_once()
+    assert bot.send.call_args.kwargs["chat_id"] == FORUM
+    assert bot.send.call_args.kwargs["message_thread_id"] == THREAD
+    bot.pin.assert_called_once_with(chat_id=FORUM, message_id=7, disable_notification=True)
+    bot.edit.assert_not_called()  # the name, and the topic's icon, are left as they are
+
+
+def test_topic_rename_posts_a_pinned_picture_as_update_info_does(channel, slave, remote, topic_bot):
+    chat, bot = topic_bot
+    channel.db.set_applied_topic_name(chat, f"{FORUM} {THREAD} {channel.chat_binding._topic_title(chat)}")
+    check_photo(channel, slave, chat, "red")
+
+    with patch.object(slave, "get_chat", return_value=remote("新群名")), \
+            patch.object(slave, "get_chat_picture", side_effect=lambda _: io.BytesIO(png("red"))):
+        sync(channel, channel.chat_manager.update_chat_obj(remote("新群名")))
+        join_photo_checks()
+    check_photo(channel, slave, chat, "red", "JPEG")  # the next check sees the picture the rename posted
+
+    bot.edit.assert_called_once()
+    assert "icon_custom_emoji_id" not in bot.edit.call_args.kwargs
+    assert bot.edit.call_args.kwargs["name"].endswith("新群名")
+    bot.send.assert_called_once()
+    assert bot.send.call_args.kwargs["message_thread_id"] == THREAD
+    bot.pin.assert_called_once_with(chat_id=FORUM, message_id=7, disable_notification=True)
+
+
+def test_caption_is_cut_as_telegram_counts_it(channel):
+    caption = channel.chat_binding._cut_caption("😀" * 600)
+
+    assert len(caption.encode("utf-16-le")) // 2 <= channel.chat_binding.MAX_LEN_CAPTION
+    assert caption.endswith("😀…")
+
+
+def test_update_info_in_a_topic_is_not_repeated_by_the_check(channel, slave, topic_bot):
+    chat, bot = topic_bot
+    channel.db.set_applied_topic_photo(chat, f"{FORUM} {THREAD} {bytes(64).hex()}")  # an earlier, black picture
+
+    with patch.object(slave, "get_chat_picture", side_effect=lambda _: io.BytesIO(png("red"))):
+        assert channel.chat_binding._update_forum_group_info(FORUM, THREAD)[0]
+    check_photo(channel, slave, chat, "red", "JPEG")
+
+    assert bot.edit.call_args.kwargs["icon_custom_emoji_id"] == ""
+    bot.send.assert_called_once()
+    bot.pin.assert_called_once()
+
+
+def test_update_info_in_a_group_is_not_repeated_by_the_check(channel, slave, remote):
+    chat = channel.chat_manager.update_chat_obj(remote(FULL))
+    link_group(channel, chat)
+    channel.db.set_applied_group_photo(chat, f"{GROUP} {bytes(64).hex()}")
+    update = Update.de_json({"update_id": 1, "message": {
+        "message_id": 10, "date": 1, "text": "/update_info", "chat": {"id": GROUP, "type": "supergroup"}}}, None)
+    bot = channel.bot_manager
+
+    with patch.object(bot, "get_chat_info", return_value=SimpleNamespace(title=chat.chat_title, is_forum=False)), \
+            patch.object(slave, "get_chat", return_value=remote(FULL)), \
+            patch.object(slave, "get_chat_picture", side_effect=lambda _: io.BytesIO(png("red"))), \
+            patch.object(bot, "set_chat_title"), patch.object(bot, "set_chat_description"), \
+            patch.object(bot, "set_chat_photo") as set_photo, \
+            patch("efb_telegram_master.chat_binding.sync_reply_text") as reply:
+        channel.chat_binding.update_group_info(update, None)
+        check_photo(channel, slave, chat, "red", "JPEG")
+
+    reply.assert_called_once()
+    set_photo.assert_called_once()
 
 
 def test_sweep_reaches_a_quiet_linked_chat(channel, slave, remote):
@@ -171,6 +288,7 @@ def test_sweep_reaches_a_quiet_linked_chat(channel, slave, remote):
 
     with patch.object(channel.bot_manager, "get_chat_info", return_value=tg_chat), \
             patch.object(channel.bot_manager, "set_chat_title") as set_title, \
+            patch.object(channel.bot_manager, "set_chat_description"), \
             patch.object(channel.bot_manager, "set_chat_photo") as set_photo, \
             patch.object(slave, "get_chats", return_value=[remote(FULL)]), \
             patch.object(slave, "get_chat_picture", return_value=io.BytesIO(png("red"))):
@@ -179,4 +297,35 @@ def test_sweep_reaches_a_quiet_linked_chat(channel, slave, remote):
 
     set_title.assert_called_once()
     assert set_title.call_args.args[1].endswith(FULL)
-    set_photo.assert_called_once()
+    set_photo.assert_not_called()  # first sight only records the picture
+    assert channel.db.get_slave_chat_info(chat.module_id, chat.uid).applied_group_photo.startswith(f"{GROUP} ")
+
+
+def test_sweep_checks_one_picture_at_a_time(channel, slave, remote):
+    other = GroupChat(channel=slave, uid="title_sync_group_2", name="另一个群")
+    chats = [remote(FULL), other]
+    for number, chat in enumerate(chats):
+        channel.db.add_topic_assoc(FORUM, TelegramTopicID(THREAD + number), utils.chat_id_to_str(chat=chat))
+    running = []
+    most_at_once = 0
+
+    def download(_):
+        nonlocal most_at_once
+        running.append(None)
+        most_at_once = max(most_at_once, len(running))
+        threading.Event().wait(0.2)
+        running.pop()
+        return io.BytesIO(png("red"))
+
+    try:
+        with patch.object(channel.bot_manager, "edit_forum_topic"), \
+                patch.object(slave, "get_chats", return_value=chats), \
+                patch.object(slave, "get_chat_picture", side_effect=download):
+            channel.chat_binding.sweep_chats()
+            join_photo_checks()
+    finally:
+        channel.chat_manager.delete_chat_object(slave.channel_id, other.uid)
+        channel.db.delete_slave_chat_info(slave.channel_id, other.uid)
+        channel.db.remove_topic_assoc(slave_uid=utils.chat_id_to_str(chat=other))
+
+    assert most_at_once == 1
