@@ -1,15 +1,19 @@
+import asyncio
 import pytest
 import os
 from pathlib import Path
 from types import ModuleType
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from ruamel.yaml import YAML
 from typing import List
+from unittest.mock import patch
 
 os.environ.setdefault("PTB_TIMEDELTA", "1")
 
-from telegram.error import NetworkError, TimedOut
+import telegram
+from telegram.error import BadRequest, NetworkError, TimedOut
 
 import ehforwarderbot.coordinator
 
@@ -105,6 +109,31 @@ def build_channel_config(bot_token, bot_admins, *, topic_group=None, aux_bot_tok
     return config
 
 
+# Building the channel checks each bot token against the live Bot API. One
+# dropped connection there would fail every test in the module, so the check
+# is retried a few times before giving up.
+BOT_API_CHECK_ATTEMPTS = 4
+
+
+@contextmanager
+def retry_bot_api_check():
+    original_get_me = telegram.Bot.get_me
+
+    async def get_me(self, *args, **kwargs):
+        for attempt in range(1, BOT_API_CHECK_ATTEMPTS + 1):
+            try:
+                return await original_get_me(self, *args, **kwargs)
+            except BadRequest:
+                raise
+            except NetworkError:
+                if attempt == BOT_API_CHECK_ATTEMPTS:
+                    raise
+                await asyncio.sleep(attempt)
+
+    with patch.object(telegram.Bot, "get_me", get_me):
+        yield
+
+
 def load_test_coordinator(tmp_path_factory, monkey_class, channel_config) -> ModuleType:
     tmp_path = tmp_path_factory.mktemp("etm_test")
     monkey_class.setenv("EFB_DATA_PATH", str(tmp_path))
@@ -123,7 +152,8 @@ def load_test_coordinator(tmp_path_factory, monkey_class, channel_config) -> Mod
 
     try:
         # The channel reads its config once, while it is built.
-        channel = TelegramChannel()
+        with retry_bot_api_check():
+            channel = TelegramChannel()
     finally:
         # Keep the bot token out of files under the pytest base temp directory.
         channel_config_path.unlink(missing_ok=True)

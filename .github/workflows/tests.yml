@@ -8,7 +8,7 @@ on:
       - 'setup.py'
       - '.github/workflows/tests.yml'
       - 'pytest.ini'
-  pull_request_target:
+  pull_request:
     paths:
       - 'efb_telegram_master/**.py'
       - 'tests/**.py'
@@ -24,7 +24,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   unit:
@@ -33,7 +33,7 @@ jobs:
     permissions:
       contents: read
     environment:
-      name: ${{ github.event_name == 'pull_request_target' && 'telegram-integration' || 'ci' }}
+      name: ${{ github.event_name == 'pull_request' && 'telegram-integration' || 'ci' }}
       deployment: false
     strategy:
       fail-fast: true
@@ -167,7 +167,7 @@ jobs:
           tests/unit/test_history_sender.py tests/unit/test_history_runtime_recovery.py
 
   integration:
-    if: github.event_name == 'pull_request_target' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     needs: [unit, database]
     runs-on: ubuntu-latest
     timeout-minutes: 60
