@@ -75,6 +75,17 @@ class SourceCache:
         return ChatMember(self.get_chat(module, group), uid=uid)
 
 
+def test_photo_message_log_preserves_topic_on_edit(manager):
+    message = source("photo", "photo")
+    message.type = MsgType.Image
+    message.type_telegram = TGMsgType.Photo
+    manager.add_or_update_message_log(message, receipt(topic=42))
+    assert manager.get_msg_log(master_msg_id="-100.1").master_message_thread_id == "42"
+
+    manager.add_or_update_message_log(message, SimpleNamespace(chat_id=-100, message_id=1))
+    assert manager.get_msg_log(master_msg_id="-100.1").master_message_thread_id == "42"
+
+
 def test_member_roundtrip_mapping_and_legacy_restoration(manager):
     messages = [source("one", "same"), source("two", "same", "Bob")]
     members = [make_source_member(msg) for msg in messages]

@@ -998,6 +998,7 @@ class DatabaseManager:
         assert row is not None
         if existing and row.aggregate is not None:
             raise ValueError("Live aggregates must be finalized with their source members.")
+        topic = getattr(master_message, "message_thread_id", None)
         values = {
             "master_msg_id": master_msg_id,
             "master_msg_id_alt": master_msg_id_alt,
@@ -1012,8 +1013,10 @@ class DatabaseManager:
             "file_unique_id": msg.file_unique_id,
             "mime": msg.mime,
             "sender_bot_id": sender_bot_id,
-            "pickle": self.pickle_misc_msg(msg, master_message.chat_id, getattr(master_message, "message_thread_id", None)),
+            "pickle": self.pickle_misc_msg(msg, master_message.chat_id, topic),
         }
+        if topic is not None:
+            values["master_message_thread_id"] = str(topic)
         if existing:
             changed = {
                 name: value for name, value in values.items()
@@ -1134,9 +1137,6 @@ class DatabaseManager:
             misc = pickle.loads(bytes(row.pickle)) if row.pickle else {}
             misc["source_member"] = saved_member.member
             row.pickle = pickle.dumps(misc, protocol=5)
-            topic = getattr(master_message, "message_thread_id", None)
-            if topic is not None:
-                row.master_message_thread_id = str(topic)
             row.save()
             self._add_member_mapping(row.master_msg_id, member)
             return row
