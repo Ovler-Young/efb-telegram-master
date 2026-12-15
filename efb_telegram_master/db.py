@@ -998,7 +998,8 @@ class DatabaseManager:
         assert row is not None
         if existing and row.aggregate is not None:
             raise ValueError("Live aggregates must be finalized with their source members.")
-        topic = getattr(master_message, "message_thread_id", None)
+        # In an ordinary group a reply carries the first message of its reply chain here, not a topic.
+        topic = master_message.message_thread_id if getattr(master_message, "is_topic_message", False) else None
         values = {
             "master_msg_id": master_msg_id,
             "master_msg_id_alt": master_msg_id_alt,

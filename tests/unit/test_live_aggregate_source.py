@@ -150,10 +150,12 @@ def test_persisted_photo_removal_edits_caption_and_preserves_alternate_route(run
     original.mime, original.file_bot_id = "image/jpeg", "900"
     photo = PhotoSize("photo-file", "photo-unique", 100, 100)
     receipt = Message(88, datetime.datetime.now(datetime.timezone.utc), Chat(-100, "supergroup"),
-                      caption="Alice:\n" + original.text, photo=[photo], message_thread_id=7)
+                      caption="Alice:\n" + original.text, photo=[photo], message_thread_id=7,
+                      is_topic_message=True)
     member = make_source_member(original, display_prefix="Alice")
     manager.channel.db.finalize_source_message(original, receipt, member, "700")
-    alternate = Message(89, receipt.date, receipt.chat, caption=receipt.caption, photo=[photo], message_thread_id=7)
+    alternate = Message(89, receipt.date, receipt.chat, caption=receipt.caption, photo=[photo], message_thread_id=7,
+                        is_topic_message=True)
     member["source_revision"] = 2
     manager.channel.db.finalize_source_message(original, alternate, member, "700", old_message_id=(-100, 88))
     manager.transport.messages[89] = alternate

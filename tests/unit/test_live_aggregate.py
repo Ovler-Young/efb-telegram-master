@@ -64,7 +64,8 @@ def source(uid="one", text="body", name="Alice"):
 
 
 def receipt(number=1, chat_id=-100, topic=None):
-    return SimpleNamespace(chat_id=chat_id, message_id=number, message_thread_id=topic)
+    return SimpleNamespace(chat_id=chat_id, message_id=number, message_thread_id=topic,
+                           is_topic_message=topic is not None)
 
 
 class SourceCache:
@@ -84,6 +85,12 @@ def test_photo_message_log_preserves_topic_on_edit(manager):
 
     manager.add_or_update_message_log(message, SimpleNamespace(chat_id=-100, message_id=1))
     assert manager.get_msg_log(master_msg_id="-100.1").master_message_thread_id == "42"
+
+
+def test_reply_in_an_ordinary_group_stores_no_thread(manager):
+    reply = SimpleNamespace(chat_id=-100, message_id=5, message_thread_id=3, is_topic_message=None)
+    manager.add_or_update_message_log(source("answer", "text"), reply)
+    assert manager.get_msg_log(master_msg_id="-100.5").master_message_thread_id is None
 
 
 def test_member_roundtrip_mapping_and_legacy_restoration(manager):
