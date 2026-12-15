@@ -63,14 +63,15 @@ class Transport:
         message_id = len(self.messages) + 1
         message = Message(message_id, datetime.datetime.now().astimezone(), Chat(chat_id, "supergroup"),
                           caption=caption, photo=[PhotoSize("photo-file", "photo-unique", 100, 100)],
-                          message_thread_id=kwargs.get("message_thread_id"))
+                          message_thread_id=kwargs.get("message_thread_id"),
+                          is_topic_message=kwargs.get("message_thread_id") is not None)
         self.messages[message_id] = message
         return message
 
     def _save(self, chat_id, message_id, text, topic, parse_mode="HTML", entities=None):
         message = Message(message_id, datetime.datetime.now(datetime.timezone.utc), Chat(chat_id, "supergroup"),
                           text=html.unescape(re.sub(r"<[^>]+>", "", text)) if parse_mode == "HTML" else text,
-                          entities=entities, message_thread_id=topic)
+                          entities=entities, message_thread_id=topic, is_topic_message=topic is not None)
         self.messages[message_id] = message
         return message
 

@@ -183,7 +183,7 @@ def test_a_deleted_reply_target_does_not_lose_the_message(manager):
     assert text.endswith("\nreply")
 
 
-def test_forum_topic_attaches_no_reply_for_a_native_reply_or_a_quote(manager):
+def test_forum_topic_attaches_a_reply_for_a_native_reply_or_a_quote(manager):
     h = handler(manager, thread=7)
     target = send(manager, h, "target", "topic words")
     complete(manager)
@@ -192,11 +192,11 @@ def test_forum_topic_attaches_no_reply_for_a_native_reply_or_a_quote(manager):
     quoting.chat.members.append(quoting.author)
     h.send_message(quoting)
     complete(manager)
-    assert last_send(manager)[3].get("reply_to_message_id") is None
+    assert last_send(manager)[3].get("reply_to_message_id") == 1
     send(manager, h, "quoting", quote("Alice", "topic words"), name="Bob")
     complete(manager)
     _, _, text, kwargs = last_send(manager)
-    assert kwargs.get("reply_to_message_id") is None
+    assert kwargs.get("reply_to_message_id") == 1
     assert "<blockquote expandable>" in text and "topic words</blockquote>\nreply" in text
 
 
