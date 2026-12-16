@@ -38,6 +38,8 @@ class ETMMsg(Message):
     """Telegram bot user ID that sent this message. None means the main bot."""
     file_bot_id: Optional[str] = None
     """File ID issuer override; None inherits sender_bot_id, __main__ selects main."""
+    telegram_sender_name: Optional[str] = None
+    """Full name of the Telegram user who sent this message from Telegram."""
     type_telegram: TGMsgType
     """Type of message in Telegram Bot API"""
     chat: ETMChatType

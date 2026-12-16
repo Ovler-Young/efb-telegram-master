@@ -93,6 +93,13 @@ def test_reply_in_an_ordinary_group_stores_no_thread(manager):
     assert manager.get_msg_log(master_msg_id="-100.5").master_message_thread_id is None
 
 
+def test_telegram_sender_name_is_stored_in_the_message_log(manager):
+    message = source("sent", "from telegram")
+    message.telegram_sender_name = "Bob Smith"
+    manager.add_or_update_message_log(message, receipt())
+    assert manager.get_msg_log(master_msg_id="-100.1")._misc()["telegram_sender_name"] == "Bob Smith"
+
+
 def test_member_roundtrip_mapping_and_legacy_restoration(manager):
     messages = [source("one", "same"), source("two", "same", "Bob")]
     members = [make_source_member(msg) for msg in messages]

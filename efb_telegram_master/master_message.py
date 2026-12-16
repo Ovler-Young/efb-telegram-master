@@ -383,6 +383,8 @@ class MasterMessageProcessor(LocaleMixin):
             # Chat and author related stuff
             m.chat = self.chat_manager.get_chat(channel, uid, build_dummy=True)
             m.author = m.chat.self or m.chat.add_self()
+            if message.from_user:
+                m.telegram_sender_name = message.from_user.full_name
 
             m.deliver_to = coordinator.slaves[channel]
 

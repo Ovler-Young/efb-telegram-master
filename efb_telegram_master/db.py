@@ -117,6 +117,7 @@ def observe_database_method(method: str):
 
 PickledDict = TypedDict('PickledDict', {
     "file_bot_id": str,
+    "telegram_sender_name": str,
     "target": TgChatMsgIDStr,
     "target_source": Tuple[str, str],
     "is_system": bool,
@@ -777,6 +778,7 @@ class DatabaseManager:
         attributes of an ``EFBMessage``/``ETMMsg`` object.
 
         - ``target``: ``master_msg_id`` of the target message
+        - ``telegram_sender_name``: full name of the Telegram sender, for messages sent from Telegram
         - ``is_system``
         - ``attributes``
         - ``commands``
@@ -785,6 +787,9 @@ class DatabaseManager:
         """
 
         data: PickledDict = {}
+        telegram_sender_name = getattr(message, "telegram_sender_name", None)
+        if telegram_sender_name is not None:
+            data["telegram_sender_name"] = telegram_sender_name
         file_bot_id = getattr(message, "file_bot_id", None)
         if file_bot_id is not None:
             data["file_bot_id"] = file_bot_id
