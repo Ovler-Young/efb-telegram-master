@@ -50,10 +50,11 @@ def _task(
     slave_id: str | None = None,
     chat_id: int = 100,
     priority: int = 0,
+    operation: str = 'edit_message_text',
 ) -> QueuedCall:
     return QueuedCall(
         id=1,
-        operation='edit_message_text',
+        operation=operation,
         payload=OutboundQueue.encode_payload((), {"chat_id": chat_id, "message_id": 101, "text": "test"}),
         created_at=0.0,
         log_context=None,
@@ -221,3 +222,41 @@ def test_retry_after_cooldown_leaves_another_sender_for_the_same_chat_selectable
 
     assert selection.selection is not None
     assert selection.selection.sender_bot_id == "20"
+
+
+def test_animation_retry_after_cools_down_only_animations_of_that_chat(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = _manager()
+    monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", _now)
+    main = SenderSelection(manager._bot, None)
+
+    manager.record_queued_failure(_task(operation="send_animation"), telegram.error.RetryAfter(20), main)
+
+    assert manager.select_sender(_task(operation="send_animation"), _now()).retry_at == _now() + 20
+    for operation in ("send_message", "send_photo", "edit_message_text"):
+        assert manager.select_sender(_task(operation=operation), _now()).selection is not None
+    assert manager.select_sender(_task(operation="send_animation", chat_id=200), _now()).selection is not None
+    assert manager._cooldown_snapshot() == {"main": 20.0, "auxiliary": 0.0}
+
+
+def test_other_retry_after_still_cools_down_the_whole_chat(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = _manager()
+    monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", _now)
+    main = SenderSelection(manager._bot, None)
+
+    manager.record_queued_failure(_task(operation="send_message"), telegram.error.RetryAfter(20), main)
+
+    for operation in ("send_message", "send_animation", "send_photo"):
+        assert manager.select_sender(_task(operation=operation), _now()).retry_at == _now() + 20
+
+
+def test_animation_row_with_retry_after_goes_to_a_free_auxiliary_sender(monkeypatch: pytest.MonkeyPatch) -> None:
+    auxiliary = _auxiliary(10)
+    manager = _manager(auxiliary)
+    monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", _now)
+    task = _task(operation="send_animation")
+
+    manager.record_queued_failure(task, telegram.error.RetryAfter(20), SenderSelection(manager._bot, None))
+
+    result = manager.select_sender(task, _now())
+    assert result.selection is not None
+    assert result.selection.sender_bot_id == "10"

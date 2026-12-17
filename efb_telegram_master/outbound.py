@@ -4423,7 +4423,9 @@ class OutboundQueueScheduler:
                         if self.stopping:
                             self.queue.fail_waiter(row_id, SchedulerStoppedError("Outbound scheduler stopped."))
                             continue
-                        self._row_not_before[row_id] = decision.retry_at
+                        if not isinstance(error, RetryAfter):
+                            # After a flood wait the sender's cooldown holds the row; another sender may take it now.
+                            self._row_not_before[row_id] = decision.retry_at
                         self._schedule_retry(decision.retry_at)
                         if self.queue.metrics is not None:
                             retry_reason = decision.retry_reason
