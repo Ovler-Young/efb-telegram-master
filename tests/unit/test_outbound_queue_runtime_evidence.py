@@ -1217,6 +1217,30 @@ def test_scheduler_records_attempt_failure_and_only_terminal_success_after_retry
     queue.close()
 
 
+@pytest.mark.parametrize(
+    ("error", "dispatched_again"),
+    [(RetryAfter(100), True), (NetworkError("connection failed before request"), False)],
+)
+def test_row_with_flood_wait_is_not_held_by_its_own_retry_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_queue, error: BaseException, dispatched_again: bool
+) -> None:
+    """After a flood wait the sender's cooldown holds the row, so a free sender may take it at once."""
+    queue = make_queue(tmp_path)
+    enqueue(queue, 52, "flood")
+    adapter = RecordingAdapter(failure_decision=CompletionDecision("retry_eventual", retry_at=200.0))
+    executor = ControlledExecutor()
+    scheduler = OutboundQueueScheduler(queue, adapter, executor, worker_count=1)
+    monkeypatch.setattr(outbound.time, "monotonic", lambda: 100.0)
+
+    scheduler.dispatch_once()
+    executor.submissions[0][2].set_exception(error)
+    scheduler.harvest_completed()
+    scheduler.dispatch_once()
+
+    assert len(executor.submissions) == (2 if dispatched_again else 1)
+    queue.close()
+
+
 def test_scheduler_records_transport_retry_reason(tmp_path: Path, make_queue) -> None:
     metrics = Metrics()
     queue = make_queue(tmp_path, metrics=metrics)
