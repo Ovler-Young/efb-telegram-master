@@ -105,6 +105,7 @@ class ChatBindingManager(LocaleMixin):
     MAX_LEN_CHAT_TITLE = 255
     MAX_LEN_CHAT_DESC = 255
     MAX_LEN_SYNCED_TITLE = 128  # Telegram's limit for topic names and group titles
+    CUT_NAME_MODULE = "milkice.qq"  # QQ cuts the group names it sends to 30 bytes
     MAX_LEN_CAPTION = 1023  # from 1024 on, the bot manager adds the full caption as a file
     FORUM_RELINK_THRESHOLD = 960_000
     PHOTO_CHECK_INTERVAL = 24 * 3600.0  # channels report no picture changes, so pictures are compared this often
@@ -1529,27 +1530,43 @@ class ChatBindingManager(LocaleMixin):
         slave_uid = utils.chat_id_to_str(chat=chat)
         if self._synced_titles.get(slave_uid) == chat.chat_title:
             return None
-        # With no rename seen, a name as long as the observed cuts may be shorter than the one its topic shows.
-        keep_topic = slave_uid not in self._synced_titles and 28 <= len(chat.display_name.encode()) <= 31 \
-            and chat.display_name == self.chat_manager.names_before_run.get(self.chat_manager.get_cache_key(chat))
         self._synced_titles[slave_uid] = chat.chat_title
         with suppress(RuntimeError):  # the worker is already shut down
-            return self.title_sync_worker.submit(self._push_chat_title, slave_uid, chat, keep_topic)
+            return self.title_sync_worker.submit(self._push_chat_title, slave_uid, chat)
         return None
 
-    def _push_chat_title(self, slave_uid: EFBChannelChatIDStr, chat: ETMChatType, keep_topic: bool) -> None:
+    def _may_be_cut(self, chat: ETMChatType) -> bool:
+        """Whether the name is of a kind QQ cuts: 28 to 30 bytes, or ending in a character cut in half."""
+        return isinstance(chat, ETMGroupChat) and chat.module_id.startswith(self.CUT_NAME_MODULE) \
+            and (28 <= len(chat.display_name.encode()) <= 30 or chat.display_name.endswith("\ufffd"))
+
+    def _ask_full_name(self, chat: ETMChatType) -> ETMChatType:
+        """The chat, with the name its channel gives now when the one held may be cut: a longer one is kept."""
+        if not self._may_be_cut(chat):
+            return chat
+        try:
+            return self.chat_manager.update_chat_obj(coordinator.slaves[chat.module_id].get_chat(chat.uid))
+        except Exception:
+            self.logger.debug("Failed to ask %s for the name of %s", chat.module_id, chat.uid, exc_info=True)
+            return chat
+
+    def _push_chat_title(self, slave_uid: EFBChannelChatIDStr, chat: ETMChatType) -> None:
         try:
             forum_id = self.db.get_topic_chat_id(slave_uid)
             master_uids = self.db.get_chat_assoc(slave_uid=slave_uid)
             if forum_id is None and not master_uids:
                 return
+            chat = self._ask_full_name(chat)
             # The stored name keeps a name cut short from replacing this one after a restart.
             chat.update_to_db()
+            # Still of a cut-like length and what ETM knew at start: the topic and group may show a longer name.
+            keep = self._may_be_cut(chat) \
+                and chat.display_name == self.chat_manager.names_before_run.get(self.chat_manager.get_cache_key(chat))
         except Exception:
             self.logger.warning("Failed to look up the Telegram titles of %s", slave_uid, exc_info=True)
             return
         renamed: set[str] = set()
-        if forum_id is not None and not keep_topic:
+        if forum_id is not None and not keep:
             try:
                 thread_id = self.db.get_topic_thread_id(slave_uid, forum_id)
                 name = self.truncate_ellipsis(self._topic_title(chat), self.MAX_LEN_SYNCED_TITLE)
@@ -1576,7 +1593,7 @@ class ChatBindingManager(LocaleMixin):
                 tg_chat_id, current_title = group
                 title = self.truncate_ellipsis(chat.chat_title, self.MAX_LEN_SYNCED_TITLE)
                 # A title that only goes on from the new one is kept: the new name may be cut short.
-                if not current_title.startswith(title):
+                if not keep and not current_title.startswith(title):
                     self.bot.set_chat_title(tg_chat_id, title)
                     renamed.add(str(tg_chat_id))
             except Exception:
@@ -1878,7 +1895,7 @@ class ChatBindingManager(LocaleMixin):
                     channel_id, chat_id, _ = utils.chat_id_str_to_id(slave_uid)
                     chat: ETMChatType = self.chat_manager.get_chat(channel_id, chat_id, build_dummy=True)
                     try:
-                        topic_name = self._topic_title(chat)
+                        topic_name = self._topic_title(self._ask_full_name(chat))
                         topic = self.bot.create_forum_topic(
                             chat_id=telegram_chat_id,
                             name=topic_name

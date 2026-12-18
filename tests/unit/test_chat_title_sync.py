@@ -90,7 +90,7 @@ def test_topic_name_is_not_sent_again_after_a_restart(channel, remote):
     assert edit.call_count == 2
 
 
-def test_cut_short_or_blank_name_never_replaces_a_full_one(channel, remote):
+def test_cut_short_or_blank_name_never_replaces_a_full_one(channel, remote, qq_cut_names):
     manager = channel.chat_manager
 
     def restart_and_see(name):
@@ -329,3 +329,51 @@ def test_sweep_checks_one_picture_at_a_time(channel, slave, remote):
         channel.db.remove_topic_assoc(slave_uid=utils.chat_id_to_str(chat=other))
 
     assert most_at_once == 1
+
+
+@pytest.fixture
+def qq_cut_names(channel, slave):
+    """Treat the mock channel as the one whose group names may be cut to 30 bytes."""
+    with patch.object(channel.chat_binding, "CUT_NAME_MODULE", slave.channel_id):
+        yield
+
+
+def test_name_that_may_be_cut_is_asked_for_again_before_a_topic_follows_it(channel, slave, remote, qq_cut_names):
+    chat = channel.chat_manager.update_chat_obj(remote(CUT))  # 28 bytes
+    link_topic(channel, chat)
+
+    with patch.object(slave, "get_chat", return_value=remote(FULL)), \
+            patch.object(channel.bot_manager, "edit_forum_topic") as edit:
+        sync(channel, chat)
+
+    assert chat.name == FULL
+    edit.assert_called_once_with(chat_id=FORUM, message_thread_id=THREAD, name=channel.chat_binding._topic_title(chat))
+
+
+def test_name_that_is_still_cut_renames_neither_topic_nor_group(channel, slave, remote, qq_cut_names):
+    chat = channel.chat_manager.update_chat_obj(remote(CUT))
+    link_group(channel, chat)
+    link_topic(channel, chat)
+    shown = SimpleNamespace(title=chat.chat_title.replace(CUT, FULL), is_forum=False)
+
+    with patch.object(slave, "get_chat", return_value=remote(CUT)) as ask, \
+            patch.object(channel.bot_manager, "get_chat_info", return_value=shown), \
+            patch.object(channel.bot_manager, "set_chat_title") as set_title, \
+            patch.object(channel.bot_manager, "edit_forum_topic") as edit:
+        sync(channel, chat)
+
+    ask.assert_called_once()
+    set_title.assert_not_called()
+    edit.assert_not_called()
+
+
+def test_new_topic_is_named_with_the_name_asked_for_again(channel, slave, remote, qq_cut_names):
+    chat = channel.chat_manager.update_chat_obj(remote(CUT))
+
+    with patch.object(slave, "get_chat", return_value=remote(FULL)), \
+            patch.object(channel.bot_manager, "create_forum_topic",
+                         return_value=SimpleNamespace(message_thread_id=THREAD)) as create:
+        channel.chat_binding.create_topic(utils.chat_id_to_str(chat=chat), FORUM)
+
+    assert create.call_args.kwargs["name"] == channel.chat_binding._topic_title(chat)
+    assert chat.name == FULL
