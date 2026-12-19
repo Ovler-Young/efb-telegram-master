@@ -242,6 +242,7 @@ class SlaveMessageProcessor(LocaleMixin):
                 source.type, source.text, source.mime = MsgType.Text, "(+1)", None
                 if aggregation.repeat(key, digest, make_source_member(
                         source, display_prefix=msg_template.removesuffix(":")), silent=silent):
+                    assert msg.file is not None
                     msg.file.close()
                     self._release_pending_slave_message(dedupe_key)
                     return msg
