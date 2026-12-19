@@ -35,14 +35,18 @@ class _Stream:
     closed: Optional[tuple] = None
     # The photo just sent independently, whose caption the next text may join. Memory only.
     lead: dict | None = None
+    # The hash of the image just sent independently, which an identical image joins as "(+1)". Memory only.
+    digest: bytes | None = None
 
     def close(self) -> None:
         self.closed = (self.base, self.generation)
         self.base = None
         self.lead = None
+        self.digest = None
         self.generation += 1
 
     def reopen(self) -> None:
+        self.digest = None
         if self.closed is not None:
             self.base, self.generation = self.closed
             self.closed = None
@@ -277,10 +281,20 @@ class LiveTextAggregation:
             if reserved[0]:
                 self.scheduler._lock.release()
 
-    def follow_image(self, key, member):
+    def follow_image(self, key, member, digest, *, lead):
         stream = self.streams[tuple(key)]
-        stream.lead = member
+        stream.lead = member if lead else None
+        stream.digest = digest
         stream.last_new = member["received_time"].timestamp()
+
+    def repeat(self, key, digest, member, *, silent=False):
+        """Add an image identical to the one just sent as a text member instead of sending it again."""
+        with self.scheduler._lock:
+            stream = self.streams.get(tuple(key))
+            idle = float(self.manager.channel.flag("text_aggregation_idle_seconds"))
+            return bool(stream and digest == stream.digest
+                        and member["received_time"].timestamp() - stream.last_new < idle
+                        and self.append(key, member, silent=silent))
 
     def bind_independent_requests(self, requests):
         boundary = self._independent.get()

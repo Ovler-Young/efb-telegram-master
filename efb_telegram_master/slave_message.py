@@ -1,6 +1,7 @@
 # coding=utf-8
 
 import datetime
+import hashlib
 import html
 import itertools
 import logging
@@ -220,15 +221,28 @@ class SlaveMessageProcessor(LocaleMixin):
                 return msg
             if msg.edit and self._aggregate_source_edit(aggregation, key, msg, msg_template, silent):
                 return msg
-            if (self.flag("text_aggregation")
-                    and self.flag.allows_text_aggregation(
-                        msg.chat, slave_origin_uid,
-                        self.db.get_text_aggregation_override(msg.chat.module_id, msg.chat.uid))
-                    and not msg.edit and msg.type == MsgType.Text and not msg.commands):
+            aggregated = (self.flag("text_aggregation") and not msg.edit and not msg.commands
+                          and self.flag.allows_text_aggregation(
+                              msg.chat, slave_origin_uid,
+                              self.db.get_text_aggregation_override(msg.chat.module_id, msg.chat.uid)))
+            digest = None
+            if aggregated and msg.type in (MsgType.Image, MsgType.Animation) and msg.file and not msg.text:
+                digest = hashlib.sha256(msg.file.read()).digest()
+                msg.file.seek(0)
+            if aggregated and msg.type == MsgType.Text:
                 from .aggregate import make_source_member
                 source = ETMMsg.from_efbmsg(msg, self.chat_manager)
                 key = (slave_origin_uid, int(tg_dest), str(thread_id) if thread_id is not None else None)
                 if aggregation.append(key, make_source_member(source, display_prefix=msg_template.removesuffix(":")), silent=silent):
+                    self._release_pending_slave_message(dedupe_key)
+                    return msg
+            elif digest:
+                from .aggregate import make_source_member
+                source = ETMMsg.from_efbmsg(msg, self.chat_manager)
+                source.type, source.text, source.mime = MsgType.Text, "(+1)", None
+                if aggregation.repeat(key, digest, make_source_member(
+                        source, display_prefix=msg_template.removesuffix(":")), silent=silent):
+                    msg.file.close()
                     self._release_pending_slave_message(dedupe_key)
                     return msg
 
@@ -260,11 +274,12 @@ class SlaveMessageProcessor(LocaleMixin):
                         and (self.flag("text_aggregation") or key in aggregation.streams)):
                     with aggregation.independent(key):
                         aggregation.close_source_routes(key)
-                        if msg.type == MsgType.Image and not msg.commands:
+                        if msg.type in (MsgType.Image, MsgType.Animation) and not msg.commands:
                             from .aggregate import make_source_member
                             aggregation.follow_image(key, make_source_member(
                                 ETMMsg.from_efbmsg(msg, self.chat_manager),
-                                display_prefix=msg_template.removesuffix(":")))
+                                display_prefix=msg_template.removesuffix(":")), digest,
+                                lead=msg.type == MsgType.Image)
                         self.dispatch_message(msg, msg_template, old_msg_id, tg_dest, thread_id, silent,
                                               dedupe_key=dedupe_key)
                 else:
