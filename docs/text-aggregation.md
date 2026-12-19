@@ -83,8 +83,10 @@ Whether a new text message is aggregated is decided in this order:
 Messages with commands and non-text messages are never aggregated, except that
 texts right after a photo join the photo's caption (up to 1024 characters) under
 the same conditions. After a restart, or for a photo sent as a file, they start
-a new message. Edits of a
-source that is already a member are not subject to this decision.
+a new message. An image or GIF without text whose bytes equal the image just sent
+in the same run is not sent again: it joins as a `(+1)` line under its sender's
+header. Edits of a source that is already a member are not subject to this
+decision.
 
 ### The `/aggregation` command
 

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from telegram.error import BadRequest, NetworkError
-from telegram import Document, Message, Chat, MessageEntity, PhotoSize, Sticker
+from telegram import Animation, Document, Message, Chat, MessageEntity, PhotoSize, Sticker
 from ehforwarderbot import MsgType, Channel
 from ehforwarderbot.chat import ChatMember, GroupChat, PrivateChat, SystemChat
 from ehforwarderbot.status import MessageRemoval
@@ -17,7 +17,7 @@ from efb_telegram_master.aggregate import MemberStatus, make_aggregate, make_sou
 from efb_telegram_master.db import MsgLog
 from efb_telegram_master.live_aggregate import LiveTextAggregation
 from efb_telegram_master.msg_type import TGMsgType
-from efb_telegram_master.outbound import OutboundQueueScheduler, QueueRequest
+from efb_telegram_master.outbound import MissingQueuedExternalMediaError, OutboundQueueScheduler, QueueRequest
 from efb_telegram_master.queued_log import decode_aggregation
 from efb_telegram_master.slave_message import SlaveMessageProcessor
 from efb_telegram_master.utils import chat_id_to_str
@@ -1034,3 +1034,71 @@ def test_text_after_a_photo_starts_its_own_message_when_it_cannot_join(runtime, 
     photo, message = MsgLog.select().order_by(MsgLog.master_msg_id)
     assert photo.aggregate is None and photo.media_type == "Photo"
     assert [child["source_id"] for child in message.aggregate["children"]] == ["text"]
+
+
+def send_images(manager, handler, *images, drain=True):
+    """Send ``(uid, author, file)`` images with no text and return the Telegram calls."""
+    def send_animation(chat_id, animation, caption=None, **kwargs):
+        manager.transport.calls.append(("send_animation", chat_id, caption, kwargs))
+        message = Message(len(manager.transport.messages) + 1, datetime.datetime.now().astimezone(),
+                          Chat(chat_id, "supergroup"), caption=caption,
+                          animation=Animation("gif-file", "gif-unique", 1, 1, 1))
+        manager.transport.messages[message.message_id] = message
+        return message
+
+    manager.transport.send_animation = send_animation
+    handler.get_slave_msg_dest = lambda msg: (f"{msg.author.name}:", (-100, None))
+    manager.channel._ = lambda text: text
+    for uid, author, file in images:
+        image = source(uid, "", author)
+        image.type = MsgType.Animation if file.endswith(".gif") else MsgType.Image
+        image.mime = "image/gif" if file.endswith(".gif") else "image/png"
+        image.path = Path(__file__).parent.parent / "mocks" / file
+        image.file = image.path.open("rb")
+        image.chat.members.append(image.author)
+        handler.send_message(image)
+        assert image.file.closed
+    while drain and manager._outbound_queue.has_waiting_rows():
+        complete(manager)
+    return [call[0] for call in manager.transport.calls]
+
+
+def test_a_repeated_gif_is_sent_once_with_a_line_per_repeat(runtime):
+    manager = runtime
+    manager.channel.flag.config["text_aggregation"] = True
+    handler = processor(manager)
+    calls = send_images(manager, handler, ("gif", "Alice", "animation_0.gif"), ("again", "Bob", "animation_0.gif"),
+                        ("third", "Carol", "animation_0.gif"))
+    assert calls == ["send_animation", "send_message"]
+    assert manager.transport.calls[0][2].startswith("Alice:")
+    bob, carol = manager.transport.calls[1][2].split("\n(+1)\n\n")
+    assert bob.startswith("Bob: <code>") and carol.startswith("Carol: <code>") and carol.endswith("\n(+1)")
+    remove(handler, "again")
+    complete(manager)
+    assert manager.transport.calls[2][0] == "edit_message_text"
+    assert "\n<s>(+1)</s>\n\nCarol: " in manager.transport.calls[2][2]
+
+
+def test_a_copy_of_a_gif_that_never_arrived_is_sent_as_a_gif(runtime):
+    manager = runtime
+    manager.channel.flag.config["text_aggregation"] = True
+    handler = processor(manager)
+    send_images(manager, handler, ("gif", "Alice", "animation_0.gif"), ("again", "Bob", "animation_0.gif"), drain=False)
+    with patch.object(manager, "materialize_queued_aggregation", side_effect=MissingQueuedExternalMediaError("gone")):
+        manager._outbound_scheduler.dispatch_once()  # The GIF's queued file is gone: it is dropped unsent.
+    assert send_images(manager, handler, ("third", "Carol", "animation_0.gif")) == ["send_message", "send_animation"]
+
+
+@pytest.mark.parametrize("second, flags, expected", [
+    ("A.png", {}, ["send_photo", "edit_message_caption"]),
+    ("B.png", {}, ["send_photo", "send_photo"]),
+    ("A.png", {"text_aggregation_idle_seconds": 0}, ["send_photo", "send_photo"]),
+    ("A.png", {"text_aggregation": False}, ["send_photo", "send_photo"]),
+])
+def test_a_repeated_photo_joins_the_caption_only_while_its_run_is_open(runtime, second, flags, expected):
+    manager = runtime
+    manager.channel.flag.config.update({"text_aggregation": True, **flags})
+    handler = processor(manager)
+    assert send_images(manager, handler, ("photo", "Alice", "A.png"), ("again", "Bob", second)) == expected
+    if expected[1] == "edit_message_caption":
+        assert manager.transport.calls[1][2].endswith("\n(+1)")
