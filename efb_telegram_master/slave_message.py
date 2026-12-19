@@ -226,7 +226,8 @@ class SlaveMessageProcessor(LocaleMixin):
                               msg.chat, slave_origin_uid,
                               self.db.get_text_aggregation_override(msg.chat.module_id, msg.chat.uid)))
             digest = None
-            if aggregated and msg.type in (MsgType.Image, MsgType.Animation) and msg.file and not msg.text:
+            if (aggregated and msg.type in (MsgType.Image, MsgType.Animation) and msg.file and not msg.text
+                    and not msg.target):
                 digest = hashlib.sha256(msg.file.read()).digest()
                 msg.file.seek(0)
             if aggregated and msg.type == MsgType.Text:

@@ -1037,7 +1037,7 @@ def test_text_after_a_photo_starts_its_own_message_when_it_cannot_join(runtime, 
 
 
 def send_images(manager, handler, *images, drain=True):
-    """Send ``(uid, author, file)`` images with no text and return the Telegram calls."""
+    """Send ``(uid, author, file[, reply_target])`` images with no text and return the Telegram calls."""
     def send_animation(chat_id, animation, caption=None, **kwargs):
         manager.transport.calls.append(("send_animation", chat_id, caption, kwargs))
         message = Message(len(manager.transport.messages) + 1, datetime.datetime.now().astimezone(),
@@ -1049,8 +1049,9 @@ def send_images(manager, handler, *images, drain=True):
     manager.transport.send_animation = send_animation
     handler.get_slave_msg_dest = lambda msg: (f"{msg.author.name}:", (-100, None))
     manager.channel._ = lambda text: text
-    for uid, author, file in images:
+    for uid, author, file, *target in images:
         image = source(uid, "", author)
+        image.target = target[0] if target else None
         image.type = MsgType.Animation if file.endswith(".gif") else MsgType.Image
         image.mime = "image/gif" if file.endswith(".gif") else "image/png"
         image.path = Path(__file__).parent.parent / "mocks" / file
@@ -1077,6 +1078,15 @@ def test_a_repeated_gif_is_sent_once_with_a_line_per_repeat(runtime):
     complete(manager)
     assert manager.transport.calls[2][0] == "edit_message_text"
     assert "\n<s>(+1)</s>\n\nCarol: " in manager.transport.calls[2][2]
+
+
+def test_a_repeated_image_that_replies_to_a_message_is_sent_on_its_own(runtime):
+    manager = runtime
+    manager.channel.flag.config["text_aggregation"] = True
+    handler = processor(manager)
+    calls = send_images(manager, handler, ("gif", "Alice", "animation_0.gif"),
+                        ("reply", "Bob", "animation_0.gif", source("quoted")))
+    assert calls == ["send_animation", "send_animation"]
 
 
 def test_a_copy_of_a_gif_that_never_arrived_is_sent_as_a_gif(runtime):
