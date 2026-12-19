@@ -1530,9 +1530,10 @@ class ChatBindingManager(LocaleMixin):
         slave_uid = utils.chat_id_to_str(chat=chat)
         if self._synced_titles.get(slave_uid) == chat.chat_title:
             return None
+        first = slave_uid not in self._synced_titles
         self._synced_titles[slave_uid] = chat.chat_title
         with suppress(RuntimeError):  # the worker is already shut down
-            return self.title_sync_worker.submit(self._push_chat_title, slave_uid, chat)
+            return self.title_sync_worker.submit(self._push_chat_title, slave_uid, chat, first)
         return None
 
     def _may_be_cut(self, chat: ETMChatType) -> bool:
@@ -1550,7 +1551,7 @@ class ChatBindingManager(LocaleMixin):
             self.logger.debug("Failed to ask %s for the name of %s", chat.module_id, chat.uid, exc_info=True)
             return chat
 
-    def _push_chat_title(self, slave_uid: EFBChannelChatIDStr, chat: ETMChatType) -> None:
+    def _push_chat_title(self, slave_uid: EFBChannelChatIDStr, chat: ETMChatType, first: bool) -> None:
         try:
             forum_id = self.db.get_topic_chat_id(slave_uid)
             master_uids = self.db.get_chat_assoc(slave_uid=slave_uid)
@@ -1559,8 +1560,9 @@ class ChatBindingManager(LocaleMixin):
             chat = self._ask_full_name(chat)
             # The stored name keeps a name cut short from replacing this one after a restart.
             chat.update_to_db()
-            # Still of a cut-like length and what ETM knew at start: the topic and group may show a longer name.
-            keep = self._may_be_cut(chat) \
+            # First seen this run, still of a cut-like length and what ETM knew at start:
+            # the topic and group may show a longer name.
+            keep = first and self._may_be_cut(chat) \
                 and chat.display_name == self.chat_manager.names_before_run.get(self.chat_manager.get_cache_key(chat))
         except Exception:
             self.logger.warning("Failed to look up the Telegram titles of %s", slave_uid, exc_info=True)

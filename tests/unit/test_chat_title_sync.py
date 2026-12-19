@@ -367,6 +367,26 @@ def test_name_that_is_still_cut_renames_neither_topic_nor_group(channel, slave, 
     edit.assert_not_called()
 
 
+def test_cut_like_name_given_back_in_the_same_run_renames_topic_and_group_back(channel, slave, remote, qq_cut_names):
+    chat = channel.chat_manager.update_chat_obj(remote(CUT))
+    link_group(channel, chat)
+    link_topic(channel, chat)
+    first_title, first_topic = chat.chat_title, channel.chat_binding._topic_title(chat)
+    shown = SimpleNamespace(title=first_title, is_forum=False)
+    reported = CUT
+
+    with patch.object(slave, "get_chat", side_effect=lambda uid: remote(reported)), \
+            patch.object(channel.bot_manager, "get_chat_info", return_value=shown), \
+            patch.object(channel.bot_manager, "set_chat_title", side_effect=lambda _, t: setattr(shown, "title", t)), \
+            patch.object(channel.chat_binding, "sync_chat_photo"), \
+            patch.object(channel.bot_manager, "edit_forum_topic") as edit:
+        for reported in (CUT, "新群名", CUT):
+            sync(channel, channel.chat_manager.update_chat_obj(remote(reported)))
+
+    assert shown.title == first_title
+    assert edit.call_args.kwargs["name"] == first_topic
+
+
 def test_new_topic_is_named_with_the_name_asked_for_again(channel, slave, remote, qq_cut_names):
     chat = channel.chat_manager.update_chat_obj(remote(CUT))
 
