@@ -46,7 +46,6 @@ class _Stream:
         self.generation += 1
 
     def reopen(self) -> None:
-        self.digest = None
         if self.closed is not None:
             self.base, self.generation = self.closed
             self.closed = None
@@ -166,6 +165,9 @@ class LiveTextAggregation:
         if not context:
             return
         stream = self.streams.get(tuple(context["key"]))
+        if stream is not None:
+            # Even with repeats queued behind it, the image never arrived: later copies must not join it.
+            stream.digest = None
         if stream is None or stream.tail != row.id:
             # A later row already continued the run, or there is no stream.
             logging.getLogger(__name__).debug("Discarded queue row %s is not a live aggregation tail.", row.id)

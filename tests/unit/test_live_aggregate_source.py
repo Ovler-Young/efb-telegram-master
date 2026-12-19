@@ -17,7 +17,7 @@ from efb_telegram_master.aggregate import MemberStatus, make_aggregate, make_sou
 from efb_telegram_master.db import MsgLog
 from efb_telegram_master.live_aggregate import LiveTextAggregation
 from efb_telegram_master.msg_type import TGMsgType
-from efb_telegram_master.outbound import OutboundQueueScheduler, QueueRequest
+from efb_telegram_master.outbound import MissingQueuedExternalMediaError, OutboundQueueScheduler, QueueRequest
 from efb_telegram_master.queued_log import decode_aggregation
 from efb_telegram_master.slave_message import SlaveMessageProcessor
 from efb_telegram_master.utils import chat_id_to_str
@@ -1036,7 +1036,7 @@ def test_text_after_a_photo_starts_its_own_message_when_it_cannot_join(runtime, 
     assert [child["source_id"] for child in message.aggregate["children"]] == ["text"]
 
 
-def send_images(manager, handler, *images):
+def send_images(manager, handler, *images, drain=True):
     """Send ``(uid, author, file)`` images with no text and return the Telegram calls."""
     def send_animation(chat_id, animation, caption=None, **kwargs):
         manager.transport.calls.append(("send_animation", chat_id, caption, kwargs))
@@ -1058,7 +1058,7 @@ def send_images(manager, handler, *images):
         image.chat.members.append(image.author)
         handler.send_message(image)
         assert image.file.closed
-    while manager._outbound_queue.has_waiting_rows():
+    while drain and manager._outbound_queue.has_waiting_rows():
         complete(manager)
     return [call[0] for call in manager.transport.calls]
 
@@ -1077,6 +1077,16 @@ def test_a_repeated_gif_is_sent_once_with_a_line_per_repeat(runtime):
     complete(manager)
     assert manager.transport.calls[2][0] == "edit_message_text"
     assert "\n<s>(+1)</s>\n\nCarol: " in manager.transport.calls[2][2]
+
+
+def test_a_copy_of_a_gif_that_never_arrived_is_sent_as_a_gif(runtime):
+    manager = runtime
+    manager.channel.flag.config["text_aggregation"] = True
+    handler = processor(manager)
+    send_images(manager, handler, ("gif", "Alice", "animation_0.gif"), ("again", "Bob", "animation_0.gif"), drain=False)
+    with patch.object(manager, "materialize_queued_aggregation", side_effect=MissingQueuedExternalMediaError("gone")):
+        manager._outbound_scheduler.dispatch_once()  # The GIF's queued file is gone: it is dropped unsent.
+    assert send_images(manager, handler, ("third", "Carol", "animation_0.gif")) == ["send_message", "send_animation"]
 
 
 @pytest.mark.parametrize("second, flags, expected", [
