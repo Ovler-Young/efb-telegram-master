@@ -46,6 +46,8 @@ def processor(manager):
     result.logger = manager.logger
     result._pending_slave_messages = set()
     result._pending_slave_messages_lock = threading.Lock()
+    result._sticker_waits = {}
+    result._sticker_waits_lock = threading.Lock()
     result.get_slave_msg_dest = lambda msg: ("Alice:", (-100, None))
     result.is_silent = lambda msg: False
     manager.send_chat_action = lambda *a, **kw: None
@@ -193,9 +195,9 @@ def test_uneditable_source_removal_keeps_media_and_notifies(runtime):
     member = make_source_member(original)
     manager.channel.db.finalize_source_message(original, receipt, member)
     manager.transport.messages[1] = receipt
-    def reject_caption(chat_id, message_id, **kwargs):
-        raise BadRequest("There is no caption in the message to edit")
-    manager.transport.edit_message_caption = reject_caption
+    def reject_edit(chat_id, message_id, **kwargs):
+        raise BadRequest("Message can't be edited")
+    manager.transport.edit_message_reply_markup = reject_edit
     key = (member["origin_uid"], -100, None)
     manager.live_aggregation.remove_source_member(key, (key[0], "sticker"))
     manager._outbound_scheduler.dispatch_once()

@@ -66,7 +66,7 @@ def link_text(attributes: LinkAttribute, body: str, *, as_html: bool = False) ->
 
 
 def removal_edit(media_type: str, text: str, *, prefix: str = "", link: Optional[LinkAttribute] = None):
-    """Retain the Telegram message and edit its text or media caption."""
+    """Retain the Telegram message and edit its text, its media caption, or a sticker's buttons."""
     if link is not None:
         text = link_text(link, text)
     header = prefix + "\n" if prefix else ""
@@ -83,6 +83,11 @@ def removal_edit(media_type: str, text: str, *, prefix: str = "", link: Optional
                 len(header.encode("utf-16-le")) // 2, 2, url=urllib.parse.quote(link.image, safe="?=&#:/")))
     if media_type == "Text":
         return "edit_message_text", dict(text=text or "[message removed]", entities=entities, parse_mode=None)
+    if media_type in ("Sticker", "AnimatedSticker", "VideoSticker"):
+        # A sticker has no caption: its buttons, which show the header, say that it was removed.
+        rows = [[telegram.InlineKeyboardButton(str(prefix), callback_data="void")]] if prefix else []
+        rows.append([telegram.InlineKeyboardButton("[message removed]", callback_data="void")])
+        return "edit_message_reply_markup", {"reply_markup": telegram.InlineKeyboardMarkup(rows)}
     return "edit_message_caption", dict(caption=text or "[message removed]", caption_entities=entities, parse_mode=None)
 
 
