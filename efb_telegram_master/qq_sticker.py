@@ -71,7 +71,7 @@ WAIT_SECONDS = 20.0
 QUEUE_SIZE = 50
 WRITE_INTERVAL = 1.0
 JOIN_TIMEOUT = 5.0
-MAX_SET_INDEX = 999
+MAX_SET_INDEX = 99_999
 _SET_FULL_MARKERS = ("stickers_too_much", "too many stickers")
 _SET_MISSING_MARKERS = ("stickerset_invalid",)
 _SET_TAKEN_MARKERS = ("occupied",)
@@ -332,6 +332,7 @@ class QQStickers:
                 self._set_index, self._set_exists = self._set_index + 1, None
                 continue
             self._pace()
+            count_before = self._set_count if self._set_exists else 0
             try:
                 if self._set_exists:
                     self._call(self._bot.add_sticker_to_set(user_id=self._owner, name=name, sticker=sticker))
@@ -356,8 +357,8 @@ class QQStickers:
                 self._telegram_failed(error)
                 raise _Dropped(f"Telegram error: {error}") from error
             stickers = self._look_up(name)
-            if not stickers:
-                raise _Dropped(f"sticker set {name} has no stickers after the upload")
+            if len(stickers) <= count_before:
+                raise _Dropped(f"sticker set {name} did not grow after the upload")
             return name, stickers[-1].file_id
         raise _Dropped("no sticker set could be written")
 

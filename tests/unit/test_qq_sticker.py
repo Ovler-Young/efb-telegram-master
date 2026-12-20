@@ -1,6 +1,7 @@
 import datetime
 import io
 import shutil
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -171,3 +172,49 @@ def test_a_removed_sticker_says_so_in_its_buttons(stickers, monkeypatch, caplog,
     assert operation == "edit_message_reply_markup"
     assert markup.inline_keyboard[-1][0].text == "[message removed]"
     assert "Failed to mark" not in caplog.text and "discarded" not in caplog.text
+
+
+def hold_first_upload(stickers):
+    """Keep the first sticker upload waiting; returns (entered, release) events."""
+    entered, release = threading.Event(), threading.Event()
+    original = stickers.bot.create_new_sticker_set
+
+    async def held(*args, **kwargs):
+        entered.set()
+        release.wait(10)
+        return await original(*args, **kwargs)
+
+    stickers.bot.create_new_sticker_set = held
+    return entered, release
+
+
+def send_while_held(stickers, during):
+    """Send a new marked GIF, run ``during`` while its sticker is being made, then send everything."""
+    entered, release = hold_first_upload(stickers)
+    first = threading.Thread(target=send_images, args=(stickers.manager, stickers.handler,
+                                                       ("first", "Alice", "animation_0.gif")), kwargs={"drain": False})
+    first.start()
+    assert entered.wait(10)
+    during()
+    release.set()
+    first.join(30)
+    while stickers.manager._outbound_queue.has_waiting_rows():
+        complete(stickers.manager)
+    return [call[0] for call in stickers.manager.transport.calls]
+
+
+@needs_ffmpeg
+def test_a_repeat_while_the_sticker_is_being_made_still_becomes_a_line(stickers, monkeypatch):
+    mark_images(monkeypatch)
+    calls = send_while_held(stickers, lambda: send_images(
+        stickers.manager, stickers.handler, ("second", "Bob", "animation_0.gif"), drain=False))
+    assert calls == ["send_animation", "send_message"]
+    assert stickers.manager.transport.calls[1][2].endswith("\n(+1)")
+
+
+@needs_ffmpeg
+def test_a_recall_while_the_sticker_is_being_made_withdraws_it(stickers, monkeypatch):
+    mark_images(monkeypatch)
+    stickers.manager.channel.flag.config["text_aggregation"] = False
+    calls = send_while_held(stickers, lambda: remove(stickers.handler, "first"))
+    assert calls == []

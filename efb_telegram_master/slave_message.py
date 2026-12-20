@@ -78,6 +78,18 @@ class SlaveMessageProcessor(LocaleMixin):
         self._pending_slave_messages_lock = threading.Lock()
         self._known_forum_chat_ids: dict[int, float] = {}
         self._known_forum_chat_ids_lock = threading.Lock()
+        # Sources waiting for their QQ sticker to be made; True once QQ recalled them meanwhile.
+        self._sticker_waits: dict[tuple[str, str], bool] = {}
+        self._sticker_waits_lock = threading.Lock()
+
+    def _repeat_image(self, aggregation, key, msg: Message, msg_template: str, digest: bytes,
+                      silent: bool) -> bool:
+        """Join the picture as "(+1)" to the same picture just sent in this chat, if there is one."""
+        from .aggregate import make_source_member
+        source = ETMMsg.from_efbmsg(msg, self.chat_manager)
+        source.type, source.text, source.mime = MsgType.Text, "(+1)", None
+        return aggregation.repeat(key, digest, make_source_member(
+            source, display_prefix=msg_template.removesuffix(":")), silent=silent)
 
     def _claim_pending_slave_message(self, key: Tuple[str, str]) -> bool:
         with self._pending_slave_messages_lock:
@@ -238,16 +250,11 @@ class SlaveMessageProcessor(LocaleMixin):
                 if aggregation.append(key, make_source_member(source, display_prefix=msg_template.removesuffix(":")), silent=silent):
                     self._release_pending_slave_message(dedupe_key)
                     return msg
-            elif digest:
-                from .aggregate import make_source_member
-                source = ETMMsg.from_efbmsg(msg, self.chat_manager)
-                source.type, source.text, source.mime = MsgType.Text, "(+1)", None
-                if aggregation.repeat(key, digest, make_source_member(
-                        source, display_prefix=msg_template.removesuffix(":")), silent=silent):
-                    assert msg.file is not None
-                    msg.file.close()
-                    self._release_pending_slave_message(dedupe_key)
-                    return msg
+            elif digest and self._repeat_image(aggregation, key, msg, msg_template, digest, silent):
+                assert msg.file is not None
+                msg.file.close()
+                self._release_pending_slave_message(dedupe_key)
+                return msg
 
             # When editing message
             old_msg_id: Optional[OldMsgID] = None
@@ -281,8 +288,20 @@ class SlaveMessageProcessor(LocaleMixin):
             sticker = False
             if qq_sticker.is_marked(msg):
                 assert msg.file is not None
-                with self._timed_phase(xid, "QQ sticker lookup"):
-                    sticker_file_id = self.channel.qq_stickers.file_id(msg.file)
+                identity = (slave_origin_uid, str(msg.uid))
+                with self._sticker_waits_lock:
+                    self._sticker_waits[identity] = False
+                try:
+                    with self._timed_phase(xid, "QQ sticker lookup"):
+                        sticker_file_id = self.channel.qq_stickers.file_id(msg.file)
+                finally:
+                    with self._sticker_waits_lock:
+                        recalled = self._sticker_waits.pop(identity)
+                # A copy of the same picture, or QQ's recall of this one, may have come in during the wait.
+                if recalled or (digest and self._repeat_image(aggregation, key, msg, msg_template, digest, silent)):
+                    msg.file.close()
+                    self._release_pending_slave_message(dedupe_key)
+                    return msg
                 if sticker_file_id:
                     msg.vendor_specific[qq_sticker.FILE_ID_KEY] = sticker_file_id
                     sticker = True
@@ -1697,7 +1716,14 @@ class SlaveMessageProcessor(LocaleMixin):
                 if restored is not None:
                     message = restored
                 else:
-                    self.logger.info("Source removal has no saved message: %s", identity)
+                    with self._sticker_waits_lock:
+                        waiting = identity in self._sticker_waits
+                        if waiting:
+                            self._sticker_waits[identity] = True
+                    if waiting:
+                        self.logger.info("Source removal withdraws a sticker still being made: %s", identity)
+                    else:
+                        self.logger.info("Source removal has no saved message: %s", identity)
                     return
             msg_template, (target, topic) = self.get_slave_msg_dest(message)
             key = (identity[0], int(target), str(topic) if topic is not None else None) if target is not None else None

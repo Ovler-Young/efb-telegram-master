@@ -46,6 +46,8 @@ def processor(manager):
     result.logger = manager.logger
     result._pending_slave_messages = set()
     result._pending_slave_messages_lock = threading.Lock()
+    result._sticker_waits = {}
+    result._sticker_waits_lock = threading.Lock()
     result.get_slave_msg_dest = lambda msg: ("Alice:", (-100, None))
     result.is_silent = lambda msg: False
     manager.send_chat_action = lambda *a, **kw: None
