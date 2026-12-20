@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from ehforwarderbot.chat import ChatMember, GroupChat
 from ehforwarderbot.message import Substitutions
 
+from .custom_emoji import BODY_EMOJI_VENDOR_KEY, body_custom_emoji
 from .message import ETMMsg
 
 
@@ -47,8 +48,9 @@ def _identity(chat):
 
 def snapshot(message: ETMMsg) -> LogMessage:
     # These are precisely the message inputs consumed by add_or_update_message_log
-    # and pickle_misc_msg. In particular, do not copy __dict__, file/path, vendor
-    # data, or the recursively quoted message graph.
+    # and pickle_misc_msg, plus the body's custom emoji that a combined message shows.
+    # In particular, do not copy __dict__, file/path, other vendor data, or the
+    # recursively quoted message graph.
     result = LogMessage(
         uid=message.uid, text=message.text,
         chat=_identity(message.chat), author=_identity(message.author),
@@ -68,6 +70,9 @@ def snapshot(message: ETMMsg) -> LogMessage:
         result.substitutions = Substitutions({key: _identity(chat) for key, chat in message.substitutions.items()})
     if message.reactions:
         result.reactions = {key: tuple(_identity(chat) for chat in chats) for key, chats in message.reactions.items()}
+    emoji = body_custom_emoji(message)
+    if emoji:
+        result.vendor_specific = {BODY_EMOJI_VENDOR_KEY: [(start, end, emoji_id) for (start, end), emoji_id in emoji.items()]}
     return result
 
 

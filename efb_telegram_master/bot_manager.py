@@ -1587,9 +1587,9 @@ class TelegramBotManager(LocaleMixin):
     def _without_custom_emoji(
         operation: str, args: tuple, kwargs: dict,
     ) -> tuple[tuple, dict, bool]:
-        """Return the call with the header's custom emoji tag replaced by its fallback emoji, and whether it had one.
+        """Return the call with its custom emoji tags (header and body) replaced by plain emoji, and whether it had any.
 
-        The tag is only ever written for HTML sends, so other sends are left as they are.
+        The tags are only ever written for HTML sends, so other sends are left as they are.
         """
         if str(kwargs.get("parse_mode", "")).lower() != "html":
             return args, kwargs, False

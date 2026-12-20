@@ -14,7 +14,7 @@ from telegram.constants import MessageLimit
 from typing_extensions import NotRequired, TypedDict
 
 from . import queued_log
-from .custom_emoji import AuthorEmojiHeader, UserEmoji
+from .custom_emoji import AuthorEmojiHeader, UserEmoji, body_custom_emoji, custom_emoji_tag
 from .message import ETMMsg
 from .utils import (
     DEFAULT_TIMEZONE, EFBChannelChatIDStr, chat_id_str_to_id, chat_id_to_str, format_message_time, removed_text,
@@ -193,14 +193,18 @@ def member_message(member: SourceMember) -> ETMMsg:
 
 def _body_html(message: ETMMsg, admin_id: Optional[int], self_mentions: List[Tuple[int, int]]) -> str:
     text = message.text or ""
+    substitutions = message.substitutions or {}
+    emoji = body_custom_emoji(message)
     previous = 0
     parts = []
-    for (start, end), chat in sorted((message.substitutions or {}).items()):
+    for start, end in sorted({*substitutions, *emoji}):
         if start < previous or end < start or end > len(text):
             continue
         parts.append(html.escape(text[previous:start]))
         mention = html.escape(text[start:end])
-        if admin_id is not None and (start, end) in self_mentions:
+        if (start, end) not in substitutions:
+            parts.append(custom_emoji_tag(emoji[start, end], text[start:end]))
+        elif admin_id is not None and (start, end) in self_mentions:
             parts.append(f'<a href="tg://user?id={admin_id}">{mention}</a>')
         else:
             parts.append(f"<code>{mention}</code>")
