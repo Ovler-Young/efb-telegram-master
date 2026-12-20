@@ -2545,6 +2545,9 @@ class TelegramBotManager(LocaleMixin):
     def edit_message_reply_markup(self, *args, **kwargs):
         if (args and args[0] is None) or (not args and kwargs.get("chat_id") is None):
             return self._call_direct_operation("edit_message_reply_markup", args, kwargs)
+        if kwargs.get("_sender_bot_id"):
+            # Only the bot that sent a message can edit it.
+            return self._route_queued_operation("edit_message_reply_markup", args, kwargs, eventual_capable=False)
         return self._enqueue_main_chat_mutation("edit_message_reply_markup", args, kwargs)
 
     @Decorators.retry_on_chat_migration

@@ -1054,6 +1054,16 @@ def test_public_edit_message_text_is_blocking_and_requires_its_sender(sender_bot
     )
 
 
+def test_public_edit_message_reply_markup_requires_the_bot_that_sent_the_message():
+    manager = _make_queueing_manager()
+
+    manager.edit_message_reply_markup(chat_id=123, message_id=5, reply_markup=None, _sender_bot_id="777")
+
+    blocking_args = manager._enqueue_blocking_send_and_wait.call_args.args
+    assert blocking_args[2].__name__ == "edit_message_reply_markup"
+    assert blocking_args[4]["_required_sender_bot_id"] == "777"
+
+
 def test_public_positional_edit_retries_chat_migration_without_replacing_text():
     manager = _make_queueing_manager()
     old_chat_id = 123

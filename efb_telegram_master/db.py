@@ -381,6 +381,15 @@ class UserEmojiCache(BaseModel):
     """Fingerprint of the avatar the emoji was made from; empty for emoji made by earlier releases."""
 
 
+class QQStickerCache(BaseModel):
+    """QQ sticker pictures added to the bridge's sticker sets, by the SHA-256 of the picture."""
+    digest = TextField(primary_key=True)
+    file_id = TextField(null=True)
+    """File ID of the sticker in its set; empty when the picture could not become a sticker."""
+    sticker_set_name = TextField(null=True)
+    created_at = DateTimeField(default=datetime.datetime.now)
+
+
 class SlaveChatInfo(BaseModel):
     slave_channel_id = TextField()
     slave_channel_emoji = CharField()
@@ -527,7 +536,7 @@ class DatabaseManager:
         """
         database.create_tables([
             ChatAssoc, MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, HistoryMigrationEntry, HistoryMigrationTarget,
-            UserEmojiCache,
+            UserEmojiCache, QQStickerCache,
         ])
 
     @staticmethod
@@ -535,7 +544,7 @@ class DatabaseManager:
         """Create tables introduced after the original schema without touching existing data."""
         database.create_tables([
             ChatAssoc, MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, HistoryMigrationEntry, HistoryMigrationTarget,
-            UserEmojiCache,
+            UserEmojiCache, QQStickerCache,
         ], safe=True)
 
     def _check_and_run_migrations(self):
@@ -689,6 +698,25 @@ class DatabaseManager:
                         UserEmojiCache.avatar_hash: avatar_hash,
                         UserEmojiCache.updated_at: now},
             ).execute()
+
+    def get_qq_sticker(self, digest: str) -> tuple[bool, str | None]:
+        """Whether the QQ sticker picture ``digest`` was seen, and the file ID of its sticker (``None`` if refused)."""
+        with connection_scope(self._managed_database):
+            row = QQStickerCache.get_or_none(QQStickerCache.digest == digest)
+            return (True, row.file_id) if row is not None else (False, None)
+
+    def add_qq_sticker(self, digest: str, file_id: str | None, sticker_set_name: str | None) -> None:
+        """Save the sticker made from the QQ picture ``digest``, or ``None`` when it could not be made."""
+        with connection_scope(self._managed_database):
+            QQStickerCache.insert(digest=digest, file_id=file_id, sticker_set_name=sticker_set_name,
+                                  created_at=datetime.datetime.now()).on_conflict_ignore().execute()
+
+    def qq_sticker_set_names(self) -> list[str]:
+        """Names of the sticker sets that hold saved QQ stickers."""
+        with connection_scope(self._managed_database):
+            query = (QQStickerCache.select(QQStickerCache.sticker_set_name).distinct()
+                     .where(QQStickerCache.sticker_set_name.is_null(False)))
+            return [str(row.sticker_set_name) for row in query]
 
     @observe_database_method("add_chat_assoc")
     def add_chat_assoc(self, master_uid: EFBChannelChatIDStr,

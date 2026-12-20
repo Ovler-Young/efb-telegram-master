@@ -36,7 +36,7 @@ from ehforwarderbot.message import LinkAttribute, LocationAttribute, MessageComm
     StatusAttribute
 from ehforwarderbot.status import ChatUpdates, MemberUpdates, MessageRemoval, MessageReactionsUpdate
 from ehforwarderbot.types import MessageID
-from . import utils
+from . import qq_sticker, utils
 from .aggregation_states import ContextKind
 from .bot_manager import QueuedDbLogContext
 from .chat_destination_cache import ChatDestinationCache
@@ -278,6 +278,15 @@ class SlaveMessageProcessor(LocaleMixin):
                 msg.vendor_specific = msg.vendor_specific or {}
                 msg.vendor_specific['_sender_bot_id'] = _edit_sender_bot_id
 
+            sticker = False
+            if qq_sticker.is_marked(msg):
+                assert msg.file is not None
+                with self._timed_phase(xid, "QQ sticker lookup"):
+                    sticker_file_id = self.channel.qq_stickers.file_id(msg.file)
+                if sticker_file_id:
+                    msg.vendor_specific[qq_sticker.FILE_ID_KEY] = sticker_file_id
+                    sticker = True
+
             with self._timed_phase(xid, "Dispatch"):
                 key = (slave_origin_uid, int(tg_dest), str(thread_id) if thread_id is not None else None)
                 if (not msg.edit
@@ -289,7 +298,7 @@ class SlaveMessageProcessor(LocaleMixin):
                             aggregation.follow_image(key, make_source_member(
                                 ETMMsg.from_efbmsg(msg, self.chat_manager),
                                 display_prefix=msg_template.removesuffix(":")), digest,
-                                lead=msg.type == MsgType.Image)
+                                lead=msg.type == MsgType.Image and not sticker)
                         self.dispatch_message(msg, msg_template, old_msg_id, tg_dest, thread_id, silent,
                                               dedupe_key=dedupe_key)
                 else:
@@ -433,7 +442,11 @@ class SlaveMessageProcessor(LocaleMixin):
 
         # Type dispatching
         tg_msg: telegram.Message | None
-        if msg.type == MsgType.Text:
+        sticker_file_id = (msg.vendor_specific or {}).get(qq_sticker.FILE_ID_KEY)
+        if sticker_file_id:
+            tg_msg = self.slave_message_qq_sticker(msg, sticker_file_id, tg_dest, thread_id, msg_template, reactions,
+                                                   target_msg_id, reply_markup, silent, on_db_complete=on_db_complete)
+        elif msg.type == MsgType.Text:
             tg_msg = self.slave_message_text(msg, tg_dest, thread_id, msg_template, reactions, old_msg_id, target_msg_id,
                                              reply_markup, silent, on_db_complete=on_db_complete)
         elif msg.type == MsgType.Link:
@@ -1257,6 +1270,24 @@ class SlaveMessageProcessor(LocaleMixin):
             if msg.file and not msg.file.closed:
                 msg.file.close()
             self._cleanup_pending_local_api_files()
+
+    def slave_message_qq_sticker(self, msg: Message, file_id: str, tg_dest: TelegramChatID,
+                                 thread_id: TelegramTopicID | None, msg_template: str, reactions: str,
+                                 target_msg_id: TelegramMessageID | None,
+                                 reply_markup: InlineKeyboardMarkup | None, silent: bool,
+                                 on_db_complete: Callable[[], None] | None = None) -> telegram.Message:
+        """Send a QQ sticker picture as the sticker already in a sticker set; any bot can send its file ID."""
+        try:
+            return self.bot.send_sticker(tg_dest, file_id,
+                                         reply_markup=self.build_chat_info_inline_keyboard(
+                                             msg, msg_template, reactions, reply_markup),
+                                         message_thread_id=thread_id,
+                                         reply_to_message_id=target_msg_id,
+                                         disable_notification=silent,
+                                         **self._make_send_kwargs(msg, on_complete=on_db_complete))
+        finally:
+            if msg.file is not None:
+                msg.file.close()
 
     @staticmethod
     def build_chat_info_inline_keyboard(msg: Message, msg_template: str, reactions: str,

@@ -1057,6 +1057,18 @@ Development notes (CI and tooling)
   ``msg.path``. If Telegram cannot download the URL on first send, ETM sends
   an editable placeholder media message so a later media edit can replace it
   with a reachable URL.
+- **Sticker pictures from slave channels**: a slave channel may set
+  ``msg.vendor_specific["blueset.telegram.qq_sticker"] = True`` on a
+  ``MsgType.Image`` or ``MsgType.Animation`` message without text that the
+  remote chat shows as a sticker. ETM then sends it as a Telegram sticker:
+  a still picture as a WEBP, an animated GIF as a video sticker (played up to
+  1.5 times faster to fit Telegram's 3 seconds). The first copy of a picture is
+  added to a sticker set of the main bot, owned by the first admin and named
+  ``qq_stickers[_<n>]_by_<bot username>``; every later copy is sent with the
+  file ID of that sticker, so no bot uploads the picture again. Pictures that
+  cannot become a sticker are sent as before. Each picture is saved by its
+  SHA-256 in the ``qqstickercache`` table; a deleted set must also have its
+  rows deleted there, or its stickers cannot be sent.
 
 License
 -------

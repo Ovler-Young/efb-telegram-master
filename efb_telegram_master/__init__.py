@@ -41,6 +41,7 @@ from .chat_destination_cache import ChatDestinationCache
 from .chat_object_cache import ChatObjectCacheManager
 from .commands import CommandsManager
 from .custom_emoji import CustomEmojiConfig, CustomEmojiStore, UserEmojiCreator
+from .qq_sticker import QQStickers
 from .db import DatabaseManager
 from .master_message import MasterMessageProcessor
 from .message import ETMMsg
@@ -137,6 +138,9 @@ class TelegramChannel(MasterChannel):
         self.custom_emoji_creator: UserEmojiCreator = UserEmojiCreator(
             self.custom_emoji, self.bot_manager.build_standalone_bot,
             self.bot_manager.me.username if self.bot_manager.me else None, self._("ETM user avatars"))
+        self.qq_stickers: QQStickers = QQStickers(
+            self.db, self.bot_manager.build_standalone_bot,
+            self.bot_manager.me.username if self.bot_manager.me else None, self.config['admins'][0])
         self.commands: CommandsManager = CommandsManager(self)
         self.aggregation_settings = AggregationSettings(self)
         self.chat_binding: ChatBindingManager = ChatBindingManager(self)
@@ -624,6 +628,7 @@ class TelegramChannel(MasterChannel):
         Message polling process.
         """
         self.custom_emoji_creator.start()
+        self.qq_stickers.start()
         self.chat_binding.start_chat_sweep()
         self.bot_manager.polling()
 
@@ -791,6 +796,7 @@ class TelegramChannel(MasterChannel):
         self.logger.debug("Gracefully stopping %s (%s).", self.channel_name, self.channel_id)
         self.rpc_utilities.shutdown()
         self.custom_emoji_creator.stop()
+        self.qq_stickers.stop()
         self.chat_binding.chat_sweep_stopped.set()
         self.chat_binding.title_sync_worker.shutdown(wait=False, cancel_futures=True)
         self.bot_manager.graceful_stop()
