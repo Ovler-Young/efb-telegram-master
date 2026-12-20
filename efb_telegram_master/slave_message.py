@@ -12,6 +12,7 @@ import time
 import traceback
 import urllib.parse
 from collections import defaultdict
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -670,7 +671,7 @@ class SlaveMessageProcessor(LocaleMixin):
         text = msg.text
         emoji = body_custom_emoji(msg)
         if msg.substitutions or emoji:
-            substitutions = msg.substitutions or {}
+            substitutions: Mapping[tuple[int, int], Chat | ChatMember] = msg.substitutions or {}
             ranges = sorted(key for key in {*substitutions, *emoji}
                             if key[0] >= start and (end is None or key[1] <= end))
             t = ""

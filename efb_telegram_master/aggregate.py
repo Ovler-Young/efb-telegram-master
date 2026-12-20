@@ -4,12 +4,12 @@ import copy
 import datetime
 import html
 import pickle
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 from typing import List, NamedTuple, Optional, Tuple
 
-from ehforwarderbot.chat import Chat, SelfChatMember
+from ehforwarderbot.chat import Chat, ChatMember, SelfChatMember
 from telegram.constants import MessageLimit
 from typing_extensions import NotRequired, TypedDict
 
@@ -193,7 +193,7 @@ def member_message(member: SourceMember) -> ETMMsg:
 
 def _body_html(message: ETMMsg, admin_id: Optional[int], self_mentions: List[Tuple[int, int]]) -> str:
     text = message.text or ""
-    substitutions = message.substitutions or {}
+    substitutions: Mapping[tuple[int, int], Chat | ChatMember] = message.substitutions or {}
     emoji = body_custom_emoji(message)
     previous = 0
     parts = []
