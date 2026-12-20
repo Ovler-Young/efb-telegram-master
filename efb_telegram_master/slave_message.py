@@ -12,6 +12,7 @@ import time
 import traceback
 import urllib.parse
 from collections import defaultdict
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -42,7 +43,7 @@ from .chat_destination_cache import ChatDestinationCache
 from .chat_object_cache import ChatObjectCacheManager
 from .commands import ETMCommandMsgStorage
 from .constants import Emoji
-from .custom_emoji import AuthorEmojiHeader, UserEmoji
+from .custom_emoji import AuthorEmojiHeader, UserEmoji, body_custom_emoji, custom_emoji_tag
 from .locale_mixin import LocaleMixin
 from .message import ETMMsg
 from .msg_type import get_msg_type
@@ -676,14 +677,19 @@ class SlaveMessageProcessor(LocaleMixin):
 
     def _html_span(self, msg: Message, start: int, end: int | None) -> str:
         text = msg.text
-        if msg.substitutions:
-            ranges = sorted(key for key in msg.substitutions if key[0] >= start and (end is None or key[1] <= end))
+        emoji = body_custom_emoji(msg)
+        if msg.substitutions or emoji:
+            substitutions: Mapping[tuple[int, int], Chat | ChatMember] = msg.substitutions or {}
+            ranges = sorted(key for key in {*substitutions, *emoji}
+                            if key[0] >= start and (end is None or key[1] <= end))
             t = ""
             prev = start
             for i in ranges:
                 t += html.escape(text[prev:i[0]])
-                sub_chat = msg.substitutions[i]
-                if isinstance(sub_chat, SelfChatMember) or (isinstance(sub_chat, Chat) and sub_chat.has_self):
+                sub_chat = substitutions.get(i)
+                if sub_chat is None:
+                    t += custom_emoji_tag(emoji[i], text[i[0]:i[1]])
+                elif isinstance(sub_chat, SelfChatMember) or (isinstance(sub_chat, Chat) and sub_chat.has_self):
                     t += f'<a href="tg://user?id={self.channel.config["admins"][0]}">'
                     t += html.escape(text[i[0]:i[1]])
                     t += "</a>"

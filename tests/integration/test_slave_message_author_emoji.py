@@ -1,4 +1,4 @@
-"""Author custom emoji in the header of a group message, with a bot created by a Premium account.
+"""Custom emoji in a group message's header and text, with a bot created by a Premium account.
 
 Runs only when ``ETM_TEST_PREMIUM_BOT`` is set, with ``TOKEN`` of such a bot, and ``ADMINS[0]`` having started that bot.
 It creates a sticker set owned by ``ADMINS[0]`` and deletes it afterwards.
@@ -8,8 +8,11 @@ import io
 import os
 import uuid
 
+import ehforwarderbot
 import httpx
 import pytest
+from ehforwarderbot import Message, MsgType
+from ehforwarderbot.types import MessageID
 from telethon.tl.types import MessageEntityCustomEmoji
 
 from efb_telegram_master import custom_emoji, utils
@@ -187,3 +190,51 @@ async def test_author_custom_emoji_saved_by_an_earlier_version_is_made_again_on_
         ids = sticker_set_ids(bot_token, set_name)
         assert remade.custom_emoji_id in ids
         assert created.custom_emoji_id not in ids
+
+
+def utf16_offset(text, index):
+    return len(text[:index].encode("utf-16-le")) // 2
+
+
+async def test_custom_emoji_listed_in_the_text_shows_inline_alone_and_combined(
+        helper, slave, channel, bot_group, monkeypatch):
+    chat = slave.group
+    author, other = [member for member in chat.members if member.uid != chat.self.uid][4:6]
+    uid = utils.chat_id_to_str(channel_id=author.module_id, chat_uid=author.uid)
+
+    def member_picture(_member):
+        with open("tests/mocks/A.png", "rb") as picture:
+            return io.BytesIO(picture.read())
+
+    monkeypatch.setattr(slave, "get_chat_member_picture", member_picture, raising=False)
+
+    def send_with_emoji(emoji):
+        marker = uuid.uuid4().hex
+        text = f"Body {emoji.fallback} {marker}"
+        message = Message(chat=chat, author=author, type=MsgType.Text, uid=MessageID(marker), text=text,
+                          deliver_to=ehforwarderbot.coordinator.master, vendor_specific={custom_emoji.BODY_EMOJI_VENDOR_KEY: [
+                              (5, 5 + len(emoji.fallback), emoji.custom_emoji_id)]})
+        ehforwarderbot.coordinator.send_message(message)
+        return message
+
+    def body_entities(tg_message, message):
+        start = utf16_offset(tg_message.raw_text, tg_message.raw_text.index(message.text) + 5)
+        return [entity.document_id for entity in custom_emoji_entities(tg_message) if entity.offset == start]
+
+    with link_chats(channel, (chat,), bot_group):
+        first = slave.send_text_message(chat=chat, author=author)
+        await helper.wait_for_message(in_chats(bot_group) & regex(first.text))
+        emoji = await wait_for_emoji(channel, uid)
+        assert emoji is not None, "the author's custom emoji was not created in time"
+
+        single = send_with_emoji(emoji)
+        single_tg = await helper.wait_for_message(in_chats(bot_group) & regex(single.text))
+        assert body_entities(single_tg, single) == [int(emoji.custom_emoji_id)]
+
+        monkeypatch.setitem(channel.flag.config, "text_aggregation", True)
+        lead = send_with_emoji(emoji)
+        await helper.wait_for_message(in_chats(bot_group) & regex(lead.text))
+        follower = slave.send_text_message(chat=chat, author=other)
+        combined = await helper.wait_for_message(in_chats(bot_group) & regex(follower.text))
+        assert lead.text in combined.raw_text
+        assert body_entities(combined, lead) == [int(emoji.custom_emoji_id)]

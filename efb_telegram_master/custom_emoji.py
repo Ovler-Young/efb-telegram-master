@@ -268,9 +268,42 @@ class CustomEmojiStore:
             self._index[uid] = custom_emoji_id
 
 
-_EMOJI_TAG = re.compile(
-    r'<tg-emoji emoji-id="[^"<>]*">(' + "|".join(re.escape(emoji) for emoji in FALLBACK_EMOJIS) + r")</tg-emoji>"
-)
+_EMOJI_TAG = re.compile(r'<tg-emoji emoji-id="[^"<>]*">([^<]*)</tg-emoji>')
+
+BODY_EMOJI_VENDOR_KEY = "blueset.telegram.custom_emoji"
+"""A slave may list custom emoji in a message's text under this ``vendor_specific`` key.
+
+The value is a list of ``(start, end, custom_emoji_id)``: ``start`` and ``end`` are offsets into
+``message.text`` as Python string indices, like the keys of ``substitutions``, and the text in that
+range is the emoji stored with the sticker, which is shown wherever the custom emoji cannot be.
+"""
+
+
+def custom_emoji_tag(custom_emoji_id: str, fallback: str) -> str:
+    """HTML for a custom emoji, showing ``fallback`` where custom emoji are not shown."""
+    return f'<tg-emoji emoji-id="{html.escape(custom_emoji_id)}">{html.escape(fallback)}</tg-emoji>'
+
+
+def body_custom_emoji(message: Any) -> dict[tuple[int, int], str]:
+    """The custom emoji a slave listed in a message's text, keyed by range like ``substitutions``.
+
+    Entries that are malformed, outside the text, or overlap a mention or an earlier entry are left out;
+    their text is then shown as it is.
+    """
+    listed = (getattr(message, "vendor_specific", None) or {}).get(BODY_EMOJI_VENDOR_KEY)
+    if not isinstance(listed, (list, tuple)):
+        return {}
+    length = len(message.text or "")
+    taken = list(getattr(message, "substitutions", None) or {})
+    ranges: dict[tuple[int, int], str] = {}
+    for entry in listed:
+        if (isinstance(entry, (list, tuple)) and len(entry) == 3
+                and type(entry[0]) is int and type(entry[1]) is int
+                and 0 <= entry[0] < entry[1] <= length and isinstance(entry[2], str) and entry[2]
+                and not any(entry[0] < end and start < entry[1] for start, end in taken)):
+            ranges[(entry[0], entry[1])] = entry[2]
+            taken.append((entry[0], entry[1]))
+    return ranges
 
 
 class AuthorEmojiHeader(str):
@@ -293,12 +326,12 @@ class AuthorEmojiHeader(str):
     def html_with_emoji(self) -> str:
         """The header as HTML: text escaped, the fallback emoji replaced by its custom emoji tag."""
         end = self.offset + len(self.emoji.fallback)
-        tag = f'<tg-emoji emoji-id="{html.escape(self.emoji.custom_emoji_id)}">{self.emoji.fallback}</tg-emoji>'
+        tag = custom_emoji_tag(self.emoji.custom_emoji_id, self.emoji.fallback)
         return html.escape(self[:self.offset]) + tag + html.escape(self[end:])
 
 
 def strip_custom_emoji_tag(content: str) -> str:
-    """Replace every custom emoji tag the bridge wrote with its fallback emoji.
+    """Replace every custom emoji tag the bridge wrote, in a header or a message body, with its fallback emoji.
 
     Message text is escaped when it is queued, so a tag typed by a user never
     matches and what the user wrote is never changed.
