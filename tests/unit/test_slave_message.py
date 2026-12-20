@@ -686,6 +686,49 @@ def test_refused_media_edit_in_place_sends_nothing(remote, tmp_path):
     processor.logger.warning.assert_called_once()
 
 
+def build_in_place_animation_message(tmp_path) -> SimpleNamespace:
+    path = tmp_path / "anim.gif"
+    path.write_bytes(b"GIF89a")
+    return SimpleNamespace(
+        uid=MessageID("__anim__"), type=MsgType.Animation, path=str(path), mime="image/gif", text="",
+        file=BytesIO(b"GIF89a"), filename="anim.gif", edit_media=True,
+        vendor_specific={"_edit_in_place": True},
+    )
+
+
+def test_refused_animation_edit_in_place_sends_nothing(tmp_path):
+    processor = build_slave_message_processor()
+    processor.bot.edit_message_media.side_effect = BadRequest("message to edit not found")
+    processor.process_file_obj = Mock(return_value="__file__")
+    processor._cleanup_pending_local_api_files = Mock()
+    msg = build_in_place_animation_message(tmp_path)
+
+    result = processor.slave_message_animation(msg, 123, None, "", "", old_msg_id=(-100999, 5))
+
+    assert result is None
+    processor.bot.send_animation.assert_not_called()
+    processor.bot.send_message.assert_not_called()
+    processor.logger.warning.assert_called_once()
+
+
+@pytest.mark.parametrize("method_name", ("slave_message_image", "slave_message_animation"))
+def test_oversize_media_edit_in_place_posts_no_notice(method_name, tmp_path):
+    processor = build_slave_message_processor()
+    processor.check_file_size = Mock(return_value="__file_too_large__")
+    processor.process_file_obj = Mock(return_value="__file__")
+    processor._cleanup_pending_local_api_files = Mock()
+    msg = build_in_place_animation_message(tmp_path)
+    msg.type = MsgType.Image if method_name == "slave_message_image" else MsgType.Animation
+    msg.text = "caption"
+    processor.html_substitutions = Mock(return_value="caption")
+
+    getattr(processor, method_name)(msg, 123, None, "", "", old_msg_id=(-100999, 5))
+
+    processor.bot.send_message.assert_not_called()
+    processor.bot.edit_message_media.assert_not_called()
+    assert "__file_too_large__" in processor.logger.warning.call_args.args
+
+
 def test_slave_message_file_sends_remote_image_url_as_document():
     remote_image_url = "https://example.com/images/photo;1.jpg"
     processor = build_slave_message_processor()
