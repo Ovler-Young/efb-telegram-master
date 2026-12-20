@@ -6,6 +6,7 @@ from pytest import fixture
 from telegram import InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from typing import cast
+from PIL import Image
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -604,6 +605,85 @@ def test_slave_message_image_edits_remote_image_url_media():
     assert isinstance(media, InputMediaPhoto)
     assert media.media == REMOTE_IMAGE_URL
     processor.bot.edit_message_caption.assert_not_called()
+
+
+def build_media_edit_processor() -> SlaveMessageProcessor:
+    processor = build_duplicate_test_processor()
+    processor._aggregate_source_edit = Mock(return_value=False)
+    return processor
+
+
+def build_media_edit_message(edit_media: bool = True) -> SimpleNamespace:
+    return SimpleNamespace(
+        uid="__msg_id__",
+        edit=True,
+        edit_media=edit_media,
+        type=MsgType.Image,
+        chat=SimpleNamespace(module_id="tests.mocks.slave", uid="__chat_id__"),
+        vendor_specific=None,
+    )
+
+
+def test_media_edit_lands_where_the_source_was_sent_when_the_chat_moved():
+    processor = build_media_edit_processor()
+    processor.db.resolve_source_member.return_value = None
+    processor.db.get_source_message_logs.return_value = [
+        SimpleNamespace(aggregate={"children": []}, master_msg_id="123.40"),
+        SimpleNamespace(aggregate=None, master_msg_id="-100999.5", master_msg_id_alt=None, sender_bot_id="777"),
+        SimpleNamespace(aggregate=None, master_msg_id="-100888.2", master_msg_id_alt=None, sender_bot_id=None),
+    ]
+    message = build_media_edit_message()
+
+    SlaveMessageProcessor.send_message(processor, message)
+
+    processor.db.get_source_message_logs.assert_called_once_with("tests.mocks.slave __chat_id__", "__msg_id__")
+    processor.dispatch_message.assert_called_once_with(
+        message, "__template__", (-100999, 5), 123, None, False, dedupe_key=None,
+    )
+    assert message.vendor_specific == {"_edit_in_place": True, "_sender_bot_id": "777"}
+
+
+@pytest.mark.parametrize("edit_media, resolved, old_msg_id", (
+    (True, (SimpleNamespace(master_msg_id="123.7", master_msg_id_alt=None, sender_bot_id=None), None), (123, 7)),
+    (False, None, None),
+))
+def test_edits_in_the_current_destination_or_without_media_keep_their_route(edit_media, resolved, old_msg_id):
+    processor = build_media_edit_processor()
+    processor.db.resolve_source_member.return_value = resolved
+    message = build_media_edit_message(edit_media)
+
+    SlaveMessageProcessor.send_message(processor, message)
+
+    processor.db.get_source_message_logs.assert_not_called()
+    processor.dispatch_message.assert_called_once_with(
+        message, "__template__", old_msg_id, 123, None, False, dedupe_key=None,
+    )
+    assert not (message.vendor_specific or {}).get("_edit_in_place")
+
+
+@pytest.mark.parametrize("remote", (False, True))
+def test_refused_media_edit_in_place_sends_nothing(remote, tmp_path):
+    processor = build_slave_message_processor()
+    processor.bot.edit_message_media.side_effect = BadRequest("message to edit not found")
+    processor.process_file_obj = Mock(return_value="__file__")
+    processor._cleanup_pending_local_api_files = Mock()
+    msg = build_remote_image_message()
+    msg.text = ""
+    msg.edit_media = True
+    msg.vendor_specific["_edit_in_place"] = True
+    if not remote:
+        path = tmp_path / "image.png"
+        Image.new("RGB", (8, 8)).save(path)
+        msg.vendor_specific.pop(SlaveMessageProcessor.REMOTE_IMAGE_URL_VENDOR_KEY)
+        msg.path, msg.file = str(path), BytesIO(path.read_bytes())
+
+    result = processor.slave_message_image(msg, 123, None, "", "", old_msg_id=(-100999, 5))
+
+    assert result is None
+    processor.bot.send_photo.assert_not_called()
+    processor.bot.send_document.assert_not_called()
+    processor.bot.send_message.assert_not_called()
+    processor.logger.warning.assert_called_once()
 
 
 def test_slave_message_file_sends_remote_image_url_as_document():
