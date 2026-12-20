@@ -254,6 +254,13 @@ class SlaveMessageProcessor(LocaleMixin):
             if msg.edit:
                 resolved = self.db.resolve_source_member(slave_origin_uid, str(msg.uid), str(tg_dest), key[2])
                 old_msg = resolved[0] if resolved else None
+                if old_msg is None and msg.edit_media and msg.type in (MsgType.Image, MsgType.Animation):
+                    # The chat now goes to another chat or topic: change the media where it was sent.
+                    old_msg = next((row for row in self.db.get_source_message_logs(slave_origin_uid, str(msg.uid))
+                                    if not row.aggregate), None)
+                    if old_msg:
+                        msg.vendor_specific = msg.vendor_specific or {}
+                        msg.vendor_specific['_edit_in_place'] = True
                 if old_msg:
                     _edit_sender_bot_id = old_msg.sender_bot_id
 
@@ -424,6 +431,7 @@ class SlaveMessageProcessor(LocaleMixin):
             on_db_complete = lambda: self._release_pending_slave_message(dedupe_key)
 
         # Type dispatching
+        tg_msg: telegram.Message | None
         if msg.type == MsgType.Text:
             tg_msg = self.slave_message_text(msg, tg_dest, thread_id, msg_template, reactions, old_msg_id, target_msg_id,
                                              reply_markup, silent, on_db_complete=on_db_complete)
@@ -890,7 +898,7 @@ class SlaveMessageProcessor(LocaleMixin):
                             target_msg_id: Optional[TelegramMessageID] = None,
                             reply_markup: Optional[ReplyMarkup] = None,
                             silent: bool = False,
-                            on_db_complete: Optional[Callable[[], None]] = None) -> telegram.Message:
+                            on_db_complete: Optional[Callable[[], None]] = None) -> telegram.Message | None:
         remote_image_url = self._remote_image_url(msg)
         if not remote_image_url:
             assert msg.file
@@ -925,6 +933,10 @@ class SlaveMessageProcessor(LocaleMixin):
                                                          prefix=msg_template, suffix=reactions, caption=text,
                                                          parse_mode="HTML", **edit_kwargs)
                 except telegram.error.BadRequest as e:
+                    if (msg.vendor_specific or {}).get('_edit_in_place'):
+                        self.logger.warning("[%s] Failed to edit remote image/caption in place (BadRequest: %s). "
+                                            "Nothing is sent.", msg.uid, e)
+                        return None
                     self.logger.warning("[%s] Failed to edit remote image/caption (BadRequest: %s). "
                                         "Sending new message instead.", msg.uid, e)
                     if old_msg_id[0] == tg_dest:
@@ -1023,6 +1035,10 @@ class SlaveMessageProcessor(LocaleMixin):
                                                          prefix=msg_template, suffix=reactions, caption=text, parse_mode="HTML",
                                                          **edit_kwargs)
                 except telegram.error.BadRequest as e:
+                    if (msg.vendor_specific or {}).get('_edit_in_place'):
+                        self.logger.warning("[%s] Failed to edit media/caption in place (BadRequest: %s). "
+                                            "Nothing is sent.", msg.uid, e)
+                        return None
                     self.logger.warning("[%s] Failed to edit media/caption (BadRequest: %s). Sending new message instead.", msg.uid, e)
                     if old_msg_id[0] == tg_dest:
                         target_msg_id = target_msg_id or old_msg_id[1]
