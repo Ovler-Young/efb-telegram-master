@@ -1009,7 +1009,10 @@ class SlaveMessageProcessor(LocaleMixin):
                 if old_msg_id:
                     if msg.edit_media:
                         edit_media = False
-                    self.bot.send_message(chat_id=old_msg_id[0], reply_to_message_id=old_msg_id[1], text=file_too_large)
+                    if (msg.vendor_specific or {}).get('_edit_in_place'):
+                        self.logger.warning("[%s] %s Nothing is sent to the old chat.", msg.uid, file_too_large)
+                    else:
+                        self.bot.send_message(chat_id=old_msg_id[0], reply_to_message_id=old_msg_id[1], text=file_too_large)
                 else:
                     message = self.bot.send_message(chat_id=tg_dest, reply_to_message_id=target_msg_id,
                                                     message_thread_id=thread_id, text=text,
@@ -1094,7 +1097,7 @@ class SlaveMessageProcessor(LocaleMixin):
                                 target_msg_id: Optional[TelegramMessageID] = None,
                                 reply_markup: Optional[ReplyMarkup] = None,
                                 silent: Optional[bool] = None,
-                                on_db_complete: Optional[Callable[[], None]] = None) -> telegram.Message:
+                                on_db_complete: Optional[Callable[[], None]] = None) -> telegram.Message | None:
         self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_PHOTO, message_thread_id=thread_id)
 
         self.logger.debug("[%s] Message is an Animation; Path: %s; MIME: %s", msg.uid, msg.path, msg.mime)
@@ -1113,7 +1116,10 @@ class SlaveMessageProcessor(LocaleMixin):
                 if old_msg_id:
                     if msg.edit_media:
                         edit_media = False
-                    self.bot.send_message(chat_id=old_msg_id[0], reply_to_message_id=old_msg_id[1], text=file_too_large)
+                    if (msg.vendor_specific or {}).get('_edit_in_place'):
+                        self.logger.warning("[%s] %s Nothing is sent to the old chat.", msg.uid, file_too_large)
+                    else:
+                        self.bot.send_message(chat_id=old_msg_id[0], reply_to_message_id=old_msg_id[1], text=file_too_large)
                 else:
                     message = self.bot.send_message(chat_id=tg_dest, reply_to_message_id=target_msg_id,
                                                     message_thread_id=thread_id, text=text,
@@ -1128,17 +1134,24 @@ class SlaveMessageProcessor(LocaleMixin):
 
             if old_msg_id:
                 edit_kwargs = self._get_edit_kwargs(msg)
-                if edit_media:
-                    assert msg.file and msg.path
-                    file = self.process_file_obj(msg.file, msg.path, msg.filename)
-                    res = self.bot.edit_message_media(chat_id=old_msg_id[0], message_id=old_msg_id[1], media=InputMediaAnimation(file),
-                                                reply_markup=reply_markup, **edit_kwargs)
-                    if not text:
-                        return res
-                return self.bot.edit_message_caption(chat_id=old_msg_id[0], message_id=old_msg_id[1],
-                                                     prefix=msg_template, suffix=reactions,
-                                                     reply_markup=reply_markup,
-                                                     caption=text, parse_mode="HTML", **edit_kwargs)
+                try:
+                    if edit_media:
+                        assert msg.file and msg.path
+                        file = self.process_file_obj(msg.file, msg.path, msg.filename)
+                        res = self.bot.edit_message_media(chat_id=old_msg_id[0], message_id=old_msg_id[1], media=InputMediaAnimation(file),
+                                                    reply_markup=reply_markup, **edit_kwargs)
+                        if not text:
+                            return res
+                    return self.bot.edit_message_caption(chat_id=old_msg_id[0], message_id=old_msg_id[1],
+                                                         prefix=msg_template, suffix=reactions,
+                                                         reply_markup=reply_markup,
+                                                         caption=text, parse_mode="HTML", **edit_kwargs)
+                except telegram.error.BadRequest as e:
+                    if not (msg.vendor_specific or {}).get('_edit_in_place'):
+                        raise
+                    self.logger.warning("[%s] Failed to edit animation/caption in place (BadRequest: %s). "
+                                        "Nothing is sent.", msg.uid, e)
+                    return None
             else:
                 assert msg.file and msg.path
                 file = self.process_file_obj(msg.file, msg.path, msg.filename)
