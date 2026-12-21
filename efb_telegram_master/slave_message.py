@@ -293,7 +293,8 @@ class SlaveMessageProcessor(LocaleMixin):
                     self._sticker_waits[identity] = False
                 try:
                     with self._timed_phase(xid, "QQ sticker lookup"):
-                        sticker_file_id = self.channel.qq_stickers.file_id(msg.file)
+                        sticker_file = self.channel.qq_stickers.sticker(
+                            msg.file, f"chat {slave_origin_uid}, message {msg.uid}")
                 finally:
                     with self._sticker_waits_lock:
                         recalled = self._sticker_waits.pop(identity)
@@ -302,8 +303,8 @@ class SlaveMessageProcessor(LocaleMixin):
                     msg.file.close()
                     self._release_pending_slave_message(dedupe_key)
                     return msg
-                if sticker_file_id:
-                    msg.vendor_specific[qq_sticker.FILE_ID_KEY] = sticker_file_id
+                if sticker_file:
+                    msg.vendor_specific[qq_sticker.STICKER_KEY] = sticker_file
                     sticker = True
 
             with self._timed_phase(xid, "Dispatch"):
@@ -461,9 +462,9 @@ class SlaveMessageProcessor(LocaleMixin):
 
         # Type dispatching
         tg_msg: telegram.Message | None
-        sticker_file_id = (msg.vendor_specific or {}).get(qq_sticker.FILE_ID_KEY)
-        if sticker_file_id:
-            tg_msg = self.slave_message_qq_sticker(msg, sticker_file_id, tg_dest, thread_id, msg_template, reactions,
+        sticker_file = (msg.vendor_specific or {}).get(qq_sticker.STICKER_KEY)
+        if sticker_file:
+            tg_msg = self.slave_message_qq_sticker(msg, sticker_file, tg_dest, thread_id, msg_template, reactions,
                                                    target_msg_id, reply_markup, silent, on_db_complete=on_db_complete)
         elif msg.type == MsgType.Text:
             tg_msg = self.slave_message_text(msg, tg_dest, thread_id, msg_template, reactions, old_msg_id, target_msg_id,
@@ -1290,14 +1291,15 @@ class SlaveMessageProcessor(LocaleMixin):
                 msg.file.close()
             self._cleanup_pending_local_api_files()
 
-    def slave_message_qq_sticker(self, msg: Message, file_id: str, tg_dest: TelegramChatID,
+    def slave_message_qq_sticker(self, msg: Message, sticker: str | InputFile, tg_dest: TelegramChatID,
                                  thread_id: TelegramTopicID | None, msg_template: str, reactions: str,
                                  target_msg_id: TelegramMessageID | None,
                                  reply_markup: InlineKeyboardMarkup | None, silent: bool,
                                  on_db_complete: Callable[[], None] | None = None) -> telegram.Message:
-        """Send a QQ sticker picture as the sticker already in a sticker set; any bot can send its file ID."""
+        """Send a QQ sticker picture as a sticker: by the file ID of its sticker in a set, which any bot
+        can send, or as a sticker file that the sending bot uploads."""
         try:
-            return self.bot.send_sticker(tg_dest, file_id,
+            return self.bot.send_sticker(tg_dest, sticker,
                                          reply_markup=self.build_chat_info_inline_keyboard(
                                              msg, msg_template, reactions, reply_markup),
                                          message_thread_id=thread_id,

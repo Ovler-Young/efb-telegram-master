@@ -1,15 +1,19 @@
-"""QQ sticker images sent as Telegram stickers, each uploaded once and reused by every bot.
+"""QQ sticker images sent as Telegram stickers; a sticker that comes again is reused by every bot.
 
 The QQ slave marks a picture that QQ calls a sticker with ``VENDOR_KEY``. The first
-time a picture arrives, it is converted and added to one of the main bot's sticker
-sets, owned by the first admin; the file ID of the sticker in the set is saved under
-the SHA-256 of the picture and sent for every later copy. A sticker in a set can be
-sent by every bot with that file ID, so no bot uploads the picture again.
+time a picture arrives, it is converted and the bot that sends the message uploads it
+as a sticker of its own. When the same picture comes again, its sticker is added to
+one of the main bot's sticker sets, owned by the first admin; the file ID of the
+sticker in the set is saved under the SHA-256 of the picture and sent for every later
+copy. A sticker in a set can be sent by every bot with that file ID, so no bot uploads
+the picture again. While no set can be written (for example after a flood limit), the
+sticker is sent without a set and a later copy tries again.
 
 Pictures that cannot become a sticker (too long or too large after conversion,
 unreadable, or refused by Telegram) are saved as refused and keep being sent as
 photos or GIFs. Conversion and uploads run on one background thread; a message waits
-for its sticker only for a bounded time, and only when that thread is idle.
+for its sticker only for a bounded time, and only when no other new picture is queued
+ahead of it.
 """
 
 import asyncio
@@ -51,8 +55,8 @@ T = TypeVar("T")
 
 VENDOR_KEY = "blueset.telegram.qq_sticker"
 """A slave sets this ``vendor_specific`` key to ``True`` on an image message that QQ marks as a sticker."""
-FILE_ID_KEY = "_qq_sticker_file_id"
-"""The sticker's file ID, stored on the message while it is sent."""
+STICKER_KEY = "_qq_sticker"
+"""The sticker to send, stored on the message while it is sent: a file ID, or a sticker file to upload."""
 
 SET_BASE_NAME = "qq_stickers"
 SET_TITLE = "QQ stickers"
@@ -71,10 +75,13 @@ WAIT_SECONDS = 20.0
 QUEUE_SIZE = 50
 WRITE_INTERVAL = 1.0
 JOIN_TIMEOUT = 5.0
+SET_RETRY_SECONDS = 600.0
+"""How long stickers are sent without a set after a failed set write that names no wait."""
 MAX_SET_INDEX = 99_999
 _SET_FULL_MARKERS = ("stickers_too_much", "too many stickers")
 _SET_MISSING_MARKERS = ("stickerset_invalid",)
 _SET_TAKEN_MARKERS = ("occupied",)
+_PICTURE_MARKERS = ("sticker_",)  # STICKER_FILE_INVALID, STICKER_VIDEO_LONG, ...: the file is refused
 # Errors that mean this bot cannot make stickers for the owner at all.
 _REFUSAL_MARKERS = ("peer_id_invalid", "user_id_invalid", "user_is_bot", "not enough rights")
 
@@ -170,16 +177,27 @@ class _Dropped(Exception):
     """This picture gets no sticker now; nothing is saved, so a later copy tries again."""
 
 
+class _SetFailed(Exception):
+    """No sticker set can be written now; the sticker is sent without one and a later copy tries again."""
+
+    def __init__(self, reason: object, seconds: float = SET_RETRY_SECONDS):
+        super().__init__(reason)
+        self.seconds = seconds
+
+
 @dataclass
 class _Job:
     digest: str
     data: bytes
+    source: str
+    repeat: bool
+    """The picture was sent before without a set; its sticker now goes into one."""
     done: threading.Event = field(default_factory=threading.Event)
-    file_id: str | None = None
+    sticker: str | InputFile | None = None
 
 
 class QQStickers:
-    """Turns QQ sticker pictures into stickers of the main bot's sets on one background thread."""
+    """Makes stickers of QQ sticker pictures on one background thread; repeated ones go into the main bot's sets."""
 
     def __init__(self, db: 'DatabaseManager', bot_factory: Callable[[], telegram.Bot],
                  bot_username: str | None, owner_user_id: int):
@@ -193,8 +211,7 @@ class QQStickers:
         self._set_count = 0
         self._queue: deque[_Job] = deque()
         self._pending: set[str] = set()
-        self._busy = False
-        self._paused_until = 0.0
+        self._sets_paused_until = 0.0  # worker thread only
         self._lock = threading.Lock()
         self._wakeup = threading.Condition(self._lock)
         self._stopping = threading.Event()
@@ -205,33 +222,34 @@ class QQStickers:
 
     # -- send path ---------------------------------------------------------
 
-    def file_id(self, file: IO[bytes]) -> str | None:
-        """The file ID of the sticker made from this picture, or ``None`` to send the picture as before.
+    def sticker(self, file: IO[bytes], source: str) -> str | InputFile | None:
+        """What to send for this picture: the file ID of its sticker in a set, a sticker file
+        for the sending bot to upload, or ``None`` to send the picture as before.
 
-        A picture seen for the first time waits up to ``WAIT_SECONDS`` for its sticker when the
-        worker is idle; otherwise it is queued for later copies and sent as before.
+        A picture not in a set yet waits up to ``WAIT_SECONDS`` for its sticker when no other
+        new picture is queued ahead of it; otherwise it is queued for later copies and sent as
+        before. ``source`` names the QQ chat and message in the log.
         """
         if not self._available or self._thread is None or self._stopping.is_set():
             return None
         digest, data = sticker_digest(file)
         try:
-            known, file_id = self._db.get_qq_sticker(digest)
+            row = self._db.get_qq_sticker(digest)
         except peewee.PeeweeException:
             logger.debug("QQ sticker lookup failed; sending the picture as before.", exc_info=True)
             return None
-        if known:
-            return file_id
+        if row is not None and not row.sent_without_set:
+            return row.file_id
         with self._lock:
-            if (digest in self._pending or len(self._queue) >= QUEUE_SIZE
-                    or time.monotonic() < self._paused_until or not self._available):
+            if digest in self._pending or len(self._queue) >= QUEUE_SIZE or not self._available:
                 return None
-            idle = not self._queue and not self._busy
-            job = _Job(digest, data)
+            wait = not self._queue
+            job = _Job(digest, data, source, repeat=row is not None)
             self._queue.append(job)
             self._pending.add(digest)
             self._wakeup.notify()
-        if idle and job.done.wait(WAIT_SECONDS):
-            return job.file_id
+        if wait and job.done.wait(WAIT_SECONDS):
+            return job.sticker
         return None
 
     # -- lifecycle ---------------------------------------------------------
@@ -277,9 +295,8 @@ class QQStickers:
                     if self._stopping.is_set():
                         return
                     job = self._queue.popleft()
-                    self._busy = True
                 try:
-                    job.file_id = self._make(job)
+                    job.sticker = self._make(job)
                 except _Dropped as reason:
                     logger.info("No QQ sticker for %s now: %s", job.digest[:16], reason)
                 except Exception:
@@ -287,7 +304,6 @@ class QQStickers:
                 finally:
                     with self._lock:
                         self._pending.discard(job.digest)
-                        self._busy = False
                     job.done.set()
         except Exception:
             logger.warning("QQ sticker worker stopped after an unexpected error.", exc_info=True)
@@ -297,29 +313,40 @@ class QQStickers:
                     self._loop.run_until_complete(self._bot.request.shutdown())
             self._loop.close()
 
-    def _make(self, job: _Job) -> str | None:
+    def _make(self, job: _Job) -> str | InputFile | None:
         try:
             sticker_format, content, filename = make_sticker(job.data)
+            if not job.repeat:
+                self._save(job.digest, None, None, sent_without_set=True)
+            elif time.monotonic() >= self._sets_paused_until:
+                name, file_id = self._add(InputSticker(InputFile(content, filename=filename, attach=True),
+                                                       [STICKER_EMOJI], sticker_format))
+                self._save(job.digest, file_id, name)
+                logger.info("Added QQ sticker %s to sticker set %s.", job.digest[:16], name)
+                return file_id
         except NotConvertible as reason:
-            logger.info("QQ picture %s stays a picture: %s", job.digest[:16], reason)
+            logger.warning("QQ sticker picture in %s stays a picture: %s", job.source, reason)
             self._save(job.digest, None, None)
             return None
-        added = self._add(InputSticker(InputFile(content, filename=filename, attach=True), [STICKER_EMOJI], sticker_format))
-        if added is None:
-            self._save(job.digest, None, None)
-            return None
-        name, file_id = added
-        self._save(job.digest, file_id, name)
-        logger.info("Added QQ sticker %s to sticker set %s.", job.digest[:16], name)
-        return file_id
+        except _SetFailed as error:
+            self._sets_paused_until = time.monotonic() + error.seconds
+            logger.warning("Could not add a QQ sticker to a sticker set; stickers are sent without a set "
+                           "for %.0f s: %s", error.seconds, error)
+        return InputFile(content, filename=filename)  # the sending bot uploads it as a sticker of its own
 
     def _call(self, coroutine: Coroutine[Any, Any, T]) -> T:
         assert self._loop is not None
         return self._loop.run_until_complete(coroutine)
 
-    def _add(self, sticker: InputSticker) -> tuple[str, str] | None:
-        """Add the sticker to the current set and return ``(set name, file ID)``; ``None`` if Telegram refuses it."""
+    def _add(self, sticker: InputSticker) -> tuple[str, str]:
+        """Add the sticker to the current set and return ``(set name, file ID)``.
+
+        Raises:
+            NotConvertible: Telegram refused the sticker file.
+            _SetFailed: no set could be written now.
+        """
         assert self._bot is not None
+        last_error = ""
         for _ in range(6):
             name = user_emoji_set_name(SET_BASE_NAME, self._set_index, self._bot_username)
             if self._set_exists is None:
@@ -342,39 +369,36 @@ class QQStickers:
                         user_id=self._owner, name=name, title=title, stickers=[sticker],
                         sticker_type=Sticker.REGULAR))
             except BadRequest as error:
-                text = error.message.lower()
+                text, last_error = error.message.lower(), f": {error}"
                 if any(marker in text for marker in _SET_FULL_MARKERS):
                     self._set_count = SET_LIMIT
                     continue
                 if any(marker in text for marker in _SET_MISSING_MARKERS + _SET_TAKEN_MARKERS):
                     self._set_exists = None
                     continue
-                self._telegram_failed(error)
-                logger.info("Telegram refused a QQ sticker: %s", error)
-                return None
+                if any(marker in text for marker in _PICTURE_MARKERS):
+                    raise NotConvertible(f"Telegram refused it: {error}") from error
+                raise self._set_failed(error) from error
             except TelegramError as error:
                 self._set_exists = None  # a lost reply may hide a write that happened
-                self._telegram_failed(error)
-                raise _Dropped(f"Telegram error: {error}") from error
+                raise self._set_failed(error) from error
             stickers = self._look_up(name)
             if len(stickers) <= count_before:
-                raise _Dropped(f"sticker set {name} did not grow after the upload")
+                raise _SetFailed(f"sticker set {name} did not grow after the upload")
             return name, stickers[-1].file_id
-        raise _Dropped("no sticker set could be written")
+        raise _SetFailed(f"no sticker set could be written{last_error}")
 
     def _look_up(self, name: str) -> tuple[Sticker, ...]:
         """Read the set and note whether it exists and how full it is."""
         assert self._bot is not None
         try:
             stickers = self._call(self._bot.get_sticker_set(name)).stickers
-        except BadRequest as error:
-            if not any(marker in error.message.lower() for marker in _SET_MISSING_MARKERS):
-                raise _Dropped(f"reading sticker set {name} failed: {error}") from error
+        except TelegramError as error:
+            if not (isinstance(error, BadRequest)
+                    and any(marker in error.message.lower() for marker in _SET_MISSING_MARKERS)):
+                raise self._set_failed(error) from error
             self._set_exists, self._set_count = False, 0
             return ()
-        except TelegramError as error:
-            self._telegram_failed(error)
-            raise _Dropped(f"reading sticker set {name} failed: {error}") from error
         self._set_exists, self._set_count = True, len(stickers)
         return stickers
 
@@ -384,22 +408,21 @@ class QQStickers:
             raise _Dropped("stopping")
         self._next_write_at = time.monotonic() + WRITE_INTERVAL
 
-    def _telegram_failed(self, error: TelegramError) -> None:
+    def _set_failed(self, error: TelegramError) -> Exception:
+        """What a failed set call raises: the bot may make no stickers at all, or no set can be written now."""
         if isinstance(error, (Forbidden, InvalidToken)) or (
                 isinstance(error, BadRequest) and any(marker in error.message.lower() for marker in _REFUSAL_MARKERS)):
             self._make_unavailable(f"Telegram refused to make stickers: {error}")
-            raise _Dropped(str(error))
+            return _Dropped(str(error))
         if isinstance(error, RetryAfter):
             value = error.retry_after
-            seconds = value.total_seconds() if isinstance(value, datetime.timedelta) else float(value)
-            with self._lock:
-                self._paused_until = time.monotonic() + seconds
-            self._next_write_at = max(self._next_write_at, time.monotonic() + seconds)
+            return _SetFailed(error, value.total_seconds() if isinstance(value, datetime.timedelta) else float(value))
+        return _SetFailed(error)
 
-    def _save(self, digest: str, file_id: str | None, set_name: str | None) -> None:
+    def _save(self, digest: str, file_id: str | None, set_name: str | None, sent_without_set: bool | None = None) -> None:
         if self._stopping.is_set():
             raise _Dropped("stopping")  # the database may be closed
-        self._db.add_qq_sticker(digest, file_id, set_name)
+        self._db.add_qq_sticker(digest, file_id, set_name, sent_without_set)
 
     def _make_unavailable(self, reason: str) -> None:
         with self._lock:

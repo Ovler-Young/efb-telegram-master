@@ -382,12 +382,15 @@ class UserEmojiCache(BaseModel):
 
 
 class QQStickerCache(BaseModel):
-    """QQ sticker pictures added to the bridge's sticker sets, by the SHA-256 of the picture."""
+    """QQ sticker pictures seen by the bridge, by the SHA-256 of the picture."""
     digest = TextField(primary_key=True)
     file_id = TextField(null=True)
-    """File ID of the sticker in its set; empty when the picture could not become a sticker."""
+    """File ID of the sticker in its set; empty while it is in no set."""
     sticker_set_name = TextField(null=True)
     created_at = DateTimeField(default=datetime.datetime.now)
+    sent_without_set = BooleanField(null=True)
+    """True while the sticker was only sent without a set; the next copy adds it to one. A row with
+    neither this nor a file ID is a picture that could not become a sticker."""
 
 
 class SlaveChatInfo(BaseModel):
@@ -555,7 +558,7 @@ class DatabaseManager:
         """
         migrator = self._migrator_cls(database.obj)
         schema = current_schema(database.obj)
-        for model in (MsgLog, SlaveChatInfo, HistoryMigrationEntry, UserEmojiCache):
+        for model in (MsgLog, SlaveChatInfo, HistoryMigrationEntry, UserEmojiCache, QQStickerCache):
             columns = {column.name for column in database.get_columns(model._meta.table_name, schema=schema)}
             for field in model._meta.sorted_fields:
                 if field.null and field.column_name not in columns:
@@ -699,17 +702,22 @@ class DatabaseManager:
                         UserEmojiCache.updated_at: now},
             ).execute()
 
-    def get_qq_sticker(self, digest: str) -> tuple[bool, str | None]:
-        """Whether the QQ sticker picture ``digest`` was seen, and the file ID of its sticker (``None`` if refused)."""
+    def get_qq_sticker(self, digest: str) -> QQStickerCache | None:
+        """The saved row of the QQ sticker picture ``digest``, or ``None`` if it was never seen."""
         with connection_scope(self._managed_database):
-            row = QQStickerCache.get_or_none(QQStickerCache.digest == digest)
-            return (True, row.file_id) if row is not None else (False, None)
+            return QQStickerCache.get_or_none(QQStickerCache.digest == digest)
 
-    def add_qq_sticker(self, digest: str, file_id: str | None, sticker_set_name: str | None) -> None:
-        """Save the sticker made from the QQ picture ``digest``, or ``None`` when it could not be made."""
+    def add_qq_sticker(self, digest: str, file_id: str | None, sticker_set_name: str | None,
+                       sent_without_set: bool | None = None) -> None:
+        """Save the sticker made from the QQ picture ``digest``: in a set, sent without a set, or
+        ``None`` when it could not be made."""
         with connection_scope(self._managed_database):
             QQStickerCache.insert(digest=digest, file_id=file_id, sticker_set_name=sticker_set_name,
-                                  created_at=datetime.datetime.now()).on_conflict_ignore().execute()
+                                  sent_without_set=sent_without_set, created_at=datetime.datetime.now(),
+                                  ).on_conflict(conflict_target=[QQStickerCache.digest], update={
+                                      QQStickerCache.file_id: file_id,
+                                      QQStickerCache.sticker_set_name: sticker_set_name,
+                                      QQStickerCache.sent_without_set: sent_without_set}).execute()
 
     def qq_sticker_set_names(self) -> list[str]:
         """Names of the sticker sets that hold saved QQ stickers."""
