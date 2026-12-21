@@ -1,17 +1,21 @@
 import datetime
 import io
+import logging
 import shutil
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from PIL import Image
 from telegram import Chat, Message, Sticker, StickerSet
-from telegram.error import BadRequest
+from telegram.error import BadRequest, RetryAfter
 
+from efb_telegram_master import qq_sticker
 from efb_telegram_master.db import MsgLog
 from efb_telegram_master.qq_sticker import (
+    SET_RETRY_SECONDS,
     VENDOR_KEY,
     NotConvertible,
     QQStickers,
@@ -56,20 +60,28 @@ class FakeStickerBot:
 
     def __init__(self):
         self.sets: dict[str, list[str]] = {}
-        self.uploads = 0
+        self.calls: list[str] = []
+        self.errors: list[Exception] = []
+        """Raised by the next set writes, in order."""
+
+    def _write(self, call):
+        self.calls.append(call)
+        if self.errors:
+            raise self.errors.pop(0)
 
     async def get_sticker_set(self, name):
+        self.calls.append("get_sticker_set")
         if name not in self.sets:
             raise BadRequest("STICKERSET_INVALID")
         return StickerSet(name, name, [Sticker(file_id, file_id + "-unique", 512, 512, False, True, "regular")
                                        for file_id in self.sets[name]], "regular")
 
     async def create_new_sticker_set(self, user_id, name, title, stickers, sticker_type):
-        self.uploads += 1
+        self._write("create_new_sticker_set")
         self.sets[name] = [f"{name}-{len(stickers) - 1}"]
 
     async def add_sticker_to_set(self, user_id, name, sticker):
-        self.uploads += 1
+        self._write("add_sticker_to_set")
         self.sets[name].append(f"{name}-{len(self.sets[name])}")
 
 
@@ -84,11 +96,12 @@ def stickers(runtime):  # noqa: F811
     sent = []
 
     def send_sticker(chat_id, sticker, **kwargs):
-        sent.append(sticker)
+        sent.append(sticker if isinstance(sticker, str) else "upload")  # else a sticker file of its own
         manager.transport.calls.append(("send_sticker", chat_id, sticker, kwargs))
+        file_id = sticker if isinstance(sticker, str) else f"upload-{len(sent)}"
         message = Message(len(manager.transport.messages) + 1, datetime.datetime.now().astimezone(),
                           Chat(chat_id, "supergroup"),
-                          sticker=Sticker(sticker, sticker + "-unique", 512, 512, False, True, "regular"))
+                          sticker=Sticker(file_id, file_id + "-unique", 512, 512, False, True, "regular"))
         manager.transport.messages[message.message_id] = message
         return message
 
@@ -99,7 +112,7 @@ def stickers(runtime):  # noqa: F811
     manager.transport.send_sticker = send_sticker
     manager.transport.edit_message_reply_markup = edit_message_reply_markup
     try:
-        yield SimpleNamespace(manager=manager, handler=processor(manager), bot=bot, sent=sent)
+        yield SimpleNamespace(manager=manager, handler=processor(manager), bot=bot, sent=sent, qq=qq)
     finally:
         qq.stop()
 
@@ -125,28 +138,58 @@ def test_marked_pictures_are_sent_as_stickers_and_a_repeat_in_the_run_becomes_a_
                         ("again", "Bob", "A.png"), ("gif", "Carol", "animation_0.gif"))
     assert calls == ["send_sticker", "send_message", "send_sticker"]
     assert stickers.manager.transport.calls[1][2].endswith("\n(+1)")
-    assert stickers.sent == ["qq_stickers_by_etm_bot-0", "qq_stickers_by_etm_bot-1"]
+    assert stickers.sent == ["upload", "upload"]
+    assert stickers.bot.calls == []  # a picture seen once goes into no set
     assert [row.media_type for row in MsgLog.select().where(MsgLog.media_type.is_null(False))
             .order_by(MsgLog.master_msg_id)] == ["VideoSticker", "Text", "VideoSticker"]
 
 
-@needs_ffmpeg
-def test_a_sticker_seen_before_is_sent_by_its_file_id_without_an_upload(stickers, monkeypatch):
+def test_a_sticker_joins_a_set_when_it_comes_again_and_is_then_sent_by_its_file_id(stickers, monkeypatch):
     mark_images(monkeypatch)
     stickers.manager.channel.flag.config["text_aggregation"] = False
-    send_images(stickers.manager, stickers.handler, ("gif", "Alice", "animation_0.gif"))
-    send_images(stickers.manager, stickers.handler, ("later", "Bob", "animation_0.gif"))
-    assert stickers.sent == ["qq_stickers_by_etm_bot-0"] * 2
-    assert stickers.bot.uploads == 1
+    for uid, author in (("first", "Alice"), ("second", "Bob"), ("third", "Carol")):
+        send_images(stickers.manager, stickers.handler, (uid, author, "A.png"))
+    assert stickers.sent == ["upload", "qq_stickers_by_etm_bot-0", "qq_stickers_by_etm_bot-0"]
+    assert stickers.bot.sets == {"qq_stickers_by_etm_bot": ["qq_stickers_by_etm_bot-0"]}
 
 
-def test_a_marked_picture_that_cannot_be_a_sticker_is_sent_as_today(stickers, monkeypatch, tmp_path):
+def qq_warnings(caplog):
+    return [record.getMessage() for record in caplog.records
+            if record.name == qq_sticker.__name__ and record.levelno == logging.WARNING]
+
+
+@pytest.mark.parametrize("error, failures, seconds", [
+    (RetryAfter(30), 1, 30),
+    (BadRequest("Stickersets_too_much"), 1, SET_RETRY_SECONDS),
+    (BadRequest("Stickerset_invalid"), 3, SET_RETRY_SECONDS),  # every try in the set write fails
+])
+def test_a_failed_set_write_is_logged_and_tried_again_after_a_pause(
+        stickers, monkeypatch, caplog, error, failures, seconds):
     mark_images(monkeypatch)
+    stickers.manager.channel.flag.config["text_aggregation"] = False
+    now = [1000.0]
+    monkeypatch.setattr(qq_sticker, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    stickers.bot.errors.extend([error] * failures)
+    for uid, later in (("first", 0), ("fails", 0), ("paused", seconds - 1), ("tried again", 2)):
+        now[0] += later
+        send_images(stickers.manager, stickers.handler, (uid, "Alice", "A.png"))
+    assert stickers.sent == ["upload"] * 3 + ["qq_stickers_by_etm_bot-0"]
+    assert stickers.bot.calls.count("create_new_sticker_set") == failures + 1
+    warnings = qq_warnings(caplog)
+    assert len(warnings) == 1 and str(error) in warnings[0]
+
+
+def test_a_marked_picture_that_cannot_be_a_sticker_is_sent_as_today_and_logged_once(
+        stickers, monkeypatch, tmp_path, caplog):
+    mark_images(monkeypatch)
+    stickers.manager.channel.flag.config["text_aggregation"] = False
     path = tmp_path / "long.gif"
     path.write_bytes(gif(50, 100))
-    calls = send_images(stickers.manager, stickers.handler, ("long", "Alice", str(path)))
-    assert calls == ["send_animation"]
-    assert stickers.bot.uploads == 0
+    calls = send_images(stickers.manager, stickers.handler, ("long", "Alice", str(path)), ("again", "Bob", str(path)))
+    assert calls == ["send_animation", "send_animation"]
+    assert stickers.bot.calls == []
+    [warning] = qq_warnings(caplog)
+    assert "message long " in warning and warning.endswith("animation of 5.00 s is too long")
 
 
 @pytest.mark.parametrize("file, expected", [("A.png", "send_photo"), ("animation_0.gif", "send_animation")])
@@ -155,7 +198,7 @@ def test_a_marked_picture_with_text_is_sent_with_its_caption_as_today(stickers, 
     calls = send_images(stickers.manager, stickers.handler, ("mixed", "Alice", file))
     assert calls == [expected]
     assert stickers.manager.transport.calls[0][2].endswith("look at this")
-    assert stickers.bot.uploads == 0
+    assert stickers.bot.calls == []
 
 
 @needs_ffmpeg
@@ -174,30 +217,30 @@ def test_a_removed_sticker_says_so_in_its_buttons(stickers, monkeypatch, caplog,
     assert "Failed to mark" not in caplog.text and "discarded" not in caplog.text
 
 
-def hold_first_upload(stickers):
-    """Keep the first sticker upload waiting; returns (entered, release) events."""
+def send_while_held(stickers, monkeypatch, during, image=("first", "Alice", "animation_0.gif")):
+    """Send a new marked picture, run ``during`` while its sticker is being made, then send everything.
+
+    ``during`` may return a thread that sends too; it is waited for before the sends go out.
+    """
     entered, release = threading.Event(), threading.Event()
-    original = stickers.bot.create_new_sticker_set
+    make = qq_sticker.make_sticker
 
-    async def held(*args, **kwargs):
-        entered.set()
-        release.wait(10)
-        return await original(*args, **kwargs)
+    def held(data):
+        if not entered.is_set():
+            entered.set()
+            release.wait(10)
+        return make(data)
 
-    stickers.bot.create_new_sticker_set = held
-    return entered, release
-
-
-def send_while_held(stickers, during):
-    """Send a new marked GIF, run ``during`` while its sticker is being made, then send everything."""
-    entered, release = hold_first_upload(stickers)
-    first = threading.Thread(target=send_images, args=(stickers.manager, stickers.handler,
-                                                       ("first", "Alice", "animation_0.gif")), kwargs={"drain": False})
+    monkeypatch.setattr(qq_sticker, "make_sticker", held)
+    first = threading.Thread(target=send_images, args=(stickers.manager, stickers.handler, image),
+                             kwargs={"drain": False})
     first.start()
     assert entered.wait(10)
-    during()
+    other = during()
     release.set()
     first.join(30)
+    if other is not None:
+        other.join(30)
     while stickers.manager._outbound_queue.has_waiting_rows():
         complete(stickers.manager)
     return [call[0] for call in stickers.manager.transport.calls]
@@ -206,8 +249,11 @@ def send_while_held(stickers, during):
 @needs_ffmpeg
 def test_a_repeat_while_the_sticker_is_being_made_still_becomes_a_line(stickers, monkeypatch):
     mark_images(monkeypatch)
-    calls = send_while_held(stickers, lambda: send_images(
-        stickers.manager, stickers.handler, ("second", "Bob", "animation_0.gif"), drain=False))
+
+    def during():
+        send_images(stickers.manager, stickers.handler, ("second", "Bob", "animation_0.gif"), drain=False)
+
+    calls = send_while_held(stickers, monkeypatch, during)
     assert calls == ["send_animation", "send_message"]
     assert stickers.manager.transport.calls[1][2].endswith("\n(+1)")
 
@@ -216,5 +262,22 @@ def test_a_repeat_while_the_sticker_is_being_made_still_becomes_a_line(stickers,
 def test_a_recall_while_the_sticker_is_being_made_withdraws_it(stickers, monkeypatch):
     mark_images(monkeypatch)
     stickers.manager.channel.flag.config["text_aggregation"] = False
-    calls = send_while_held(stickers, lambda: remove(stickers.handler, "first"))
+    calls = send_while_held(stickers, monkeypatch, lambda: remove(stickers.handler, "first"))
     assert calls == []
+
+
+def test_a_new_picture_waits_for_its_sticker_while_another_is_being_made(stickers, monkeypatch):
+    mark_images(monkeypatch)
+    stickers.manager.channel.flag.config["text_aggregation"] = False
+    second = threading.Thread(target=send_images, args=(stickers.manager, stickers.handler, ("second", "Bob", "B.png")),
+                              kwargs={"drain": False})
+
+    def during():
+        second.start()
+        deadline = time.monotonic() + 10
+        while not stickers.qq._queue and time.monotonic() < deadline:  # until it is queued behind the first
+            time.sleep(0.01)
+        return second
+
+    calls = send_while_held(stickers, monkeypatch, during, image=("first", "Alice", "A.png"))
+    assert calls == ["send_sticker", "send_sticker"]

@@ -148,6 +148,26 @@ def test_startup_observes_raw_legacy_rows_without_mutating_them(tmp_path, monkey
         assert f"{state}=1" in warnings[0]
 
 
+def test_startup_adds_the_sent_without_set_column_and_keeps_saved_qq_stickers(tmp_path, monkeypatch):
+    from peewee import SqliteDatabase
+
+    raw_db = SqliteDatabase(tmp_path / "tgdata.db")
+    raw_db.execute_sql("CREATE TABLE qqstickercache (digest TEXT NOT NULL PRIMARY KEY, file_id TEXT, "
+                       "sticker_set_name TEXT, created_at DATETIME NOT NULL)")
+    raw_db.execute_sql("INSERT INTO qqstickercache VALUES ('refused', NULL, NULL, '2026-12-20 12:00:00'), "
+                       "('in set', 'file', 'qq_stickers_by_bot', '2026-12-20 12:00:00')")
+    raw_db.close()
+    original_database = database.obj
+    monkeypatch.setattr(db_module.utils, "get_data_path", lambda _channel_id: tmp_path)
+    manager = DatabaseManager(SimpleNamespace(channel_id="tests.qq_stickers", config={}))
+    try:
+        rows = [manager.get_qq_sticker(digest) for digest in ("refused", "in set")]
+        assert [(row.file_id, row.sent_without_set) for row in rows] == [(None, None), ("file", None)]
+    finally:
+        manager.stop_worker()
+        database.initialize(original_database)
+
+
 @pytest.fixture(params=["sqlite", "postgresql"] if os.getenv("TEST_POSTGRES_HOST") else ["sqlite"])
 def startup_channel(request, tmp_path, monkeypatch):
     """A channel to start ``DatabaseManager`` on, once per backend."""
