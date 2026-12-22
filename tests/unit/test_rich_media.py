@@ -1,7 +1,7 @@
-"""A queued text with several pictures in it: a refused picture, a lost answer, the limits."""
+"""A queued text with several pictures in it: a refused picture or message, a lost answer, the limits."""
 
 import pytest
-from telegram import InputFile, InputMediaPhoto
+from telegram import InputFile, InputMediaDocument, InputMediaPhoto
 from telegram.error import BadRequest
 
 from efb_telegram_master.outbound import (
@@ -22,13 +22,17 @@ from tests.unit.test_unconfirmed_edits import CHAT, OPERATIONS, _edit, _row, _ru
 class Telegram:
     """Answers as Telegram does: a bad file first, then a shown file it does not have, then an unchanged text."""
 
-    def __init__(self, lost_answers=0):
+    def __init__(self, lost_answers=0, lost_search_answers=0):
         self.posted, self.timeouts, self.lost_answers = [], [], lost_answers
+        self.lost_search_answers = lost_search_answers
         self.send_message = self.edit_message_text = None
 
     def do_api_request(self, method, api_kwargs, **timeouts):
         self.timeouts.append(timeouts)
         message, files = api_kwargs["rich_message"], []
+        if "id=none" in message["html"] and self.lost_search_answers:
+            self.lost_search_answers -= 1
+            accepted_then_lost_response([])()
         for entry in message["media"]:
             source = entry["media"]["media"]
             upload = next((value for value in api_kwargs.values()
@@ -39,6 +43,11 @@ class Telegram:
             files.append(content.removeprefix("id of "))
         if "id=none" in message["html"]:
             raise BadRequest("RICH_MESSAGE_PHOTO_INVALID")
+        if len(message["html"]) > 32768:
+            raise BadRequest("RICH_MESSAGE_TEXT_TOO_LONG")
+        if any(entry["media"]["type"] == "document" and not entry["media"].get("disable_content_type_detection")
+               for entry in message["media"]):
+            raise BadRequest("RICH_MESSAGE_DOCUMENT_INVALID")  # It took the file for a song or a video.
         if (message["html"], files) in self.posted:
             raise BadRequest("message is not modified")
         self.posted.append((message["html"], files))
@@ -73,6 +82,41 @@ def test_a_refused_picture_is_left_out_and_the_others_arrive_in_one_message(tmp_
     assert waiter.result(timeout=1).api_kwargs[RICH_MEDIA_KEY] == ["id of one", None, "id of old", "id of four"]
     assert "file 2 of 4 discarded: error=IMAGE_PROCESS_FAILED" in caplog.text
     assert _row(queue, row_id) is None and not list(queue.media_dir.iterdir())
+
+
+@pytest.mark.parametrize("operation, target", [
+    ("send_message", {}), ("edit_message_text", {"message_id": 100, "_required_sender_bot_id": "__main__"})])
+def test_a_message_refused_for_its_text_is_held_with_its_files(tmp_path, make_queue, operation, target):
+    queue, telegram = make_queue(tmp_path), Telegram()
+    row_id, waiter = _queue(queue, operation, "x" * 32769, b"one", b"two", **target)
+    _run(_manager(queue, telegram))
+    assert _row(queue, row_id)[:2] == ("supplement_failed:BadRequest", "RICH_MESSAGE_TEXT_TOO_LONG")
+    assert not telegram.posted and len(list(queue.media_dir.iterdir())) == 2
+    with pytest.raises(BadRequest):
+        waiter.result(timeout=1)
+
+
+def test_an_edit_that_changes_nothing_is_not_held(tmp_path, make_queue):
+    queue, telegram = make_queue(tmp_path), Telegram()
+    rows = [_queue(queue, "edit_message_text", "text", "id of one", message_id=100,
+                   _required_sender_bot_id="__main__")[0] for _ in range(2)]
+    _run(_manager(queue, telegram))
+    assert len(telegram.posted) == 1 and [_row(queue, row_id) for row_id in rows] == [None, None]
+
+
+def test_lost_answers_in_the_search_for_a_refused_picture_do_not_hold_the_message(tmp_path, make_queue):
+    queue, telegram = make_queue(tmp_path), Telegram(lost_search_answers=2)
+    row_id, waiter = _queue(queue, "send_message", "text", b"one", b"bad")
+    _run(_manager(queue, telegram))
+    assert waiter.result(timeout=1).api_kwargs[RICH_MEDIA_KEY] == ["id of one", None]
+    assert len(telegram.posted) == 1 and _row(queue, row_id) is None
+
+
+def test_a_song_sent_as_a_file_stays_a_file(tmp_path, make_queue):
+    queue, telegram = make_queue(tmp_path), Telegram()
+    _queue(queue, "send_message", "text", **{RICH_MEDIA_KEY: [InputMediaDocument(b"song")]})
+    _run(_manager(queue, telegram))
+    assert telegram.posted == [('text<tg-document src="tg://document?id=0"></tg-document>', ["song"])]
 
 
 def test_an_applied_edit_whose_answer_was_lost_still_returns_the_file_ids(tmp_path, make_queue):

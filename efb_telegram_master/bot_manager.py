@@ -44,6 +44,7 @@ from .locale_mixin import LocaleMixin
 from .msg_type import get_msg_type
 from .outbound import (
     HISTORY_REPLAY_KEY,
+    NothingPostedError,
     RICH_MEDIA_KEY,
     RICH_MEDIA_SLOT,
     RICH_MEDIA_TAGS,
@@ -1726,7 +1727,11 @@ class TelegramBotManager(LocaleMixin):
                 if isinstance(source, InputFile):
                     request[f"file{index}"] = source
                     source = source.attach_uri or f"attach://file{index}"
-                entries.append({"id": str(index), "media": {"type": item.type, "media": source}})
+                entry = {"type": item.type, "media": source}
+                if item.type == "document":
+                    # Otherwise Telegram takes a song, video or GIF for one and then refuses it as a document.
+                    entry["disable_content_type_detection"] = True
+                entries.append({"id": str(index), "media": entry})
             text = text.replace(RICH_MEDIA_SLOT, tag, 1) if RICH_MEDIA_SLOT in text else text + tag
         for key in ("self", "parse_mode"):
             request.pop(key, None)
@@ -1754,6 +1759,8 @@ class TelegramBotManager(LocaleMixin):
                      '<img src="tg://photo?id=none"/>')
             except telegram.error.BadRequest as error:
                 return error.message
+            except telegram.error.NetworkError as error:
+                raise NothingPostedError(error.message) from error
             raise InvalidTelegramResponseError("Telegram accepted a text that shows a file it does not have.")
 
         def search(part: list[int]) -> dict[int, str]:

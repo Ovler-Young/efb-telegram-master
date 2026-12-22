@@ -97,9 +97,13 @@ def telegram_error_text(error: BaseException) -> str | None:
     return None
 
 
+class NothingPostedError(NetworkError):
+    """No answer to a call that Telegram could never have posted."""
+
+
 def transport_definitely_not_sent(error: BaseException) -> bool:
     """Only connection establishment/pool failures prove no request was sent."""
-    return (
+    return isinstance(error, NothingPostedError) or (
         isinstance(error, NetworkError)
         and isinstance(error.__cause__, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
     )
@@ -112,6 +116,8 @@ STICKER_PICTURE_KEY = "_sticker_picture"
 # Pictures, GIFs, videos and files shown inside the HTML text of a ``send_message`` or ``edit_message_text``: a list of
 # ``InputMedia``. Each RICH_MEDIA_SLOT in the text takes the next one; the rest go below the text. The delivered
 # message has the file ids in the same order under this key in ``api_kwargs``, None for a file Telegram refused.
+# Only the file and its kind are used: a caption, spoiler, thumbnail, size or duration is ignored. Telegram refuses the
+# whole message for a document named .webp or .tgs.
 RICH_MEDIA_KEY = "_rich_media"
 RICH_MEDIA_SLOT = "<tg-media/>"
 RICH_MEDIA_LIMIT = 50
@@ -3170,7 +3176,7 @@ class OutboundQueue:
         self._hold(row_id, Event.HOLD_INVALID_PAYLOAD, format_hold(HoldKind.INVALID_PAYLOAD))
 
     def hold_failed_history(self, row_id: int, error: BaseException, *, supplement: bool = False) -> None:
-        """Keep rejected history or supplemental work available for repair."""
+        """Keep rejected history, supplemental work or a text with files in it available for repair."""
         if supplement:
             self._hold(row_id, Event.HOLD_FAILED_SUPPLEMENT,
                        format_hold(HoldKind.SUPPLEMENT_FAILED, error_detail(error)), telegram_error_text(error))
@@ -3704,10 +3710,12 @@ class OutboundQueueScheduler:
                 _args, kwargs = self.queue.decode_payload_raw(payload)
             except InvalidQueuedPayloadError:
                 return False
-            if not kwargs.get(SUPPLEMENTAL_KEY):
+            # An edit that changes nothing has no file the message does not show already.
+            if not kwargs.get(SUPPLEMENTAL_KEY) and (
+                    RICH_MEDIA_KEY not in kwargs or "message is not modified" in str(error).lower()):
                 return False
         self.queue.hold_failed_history(row.id, error, supplement=not history)
-        self.queue.fail_waiter(row.id, _fresh_exception(error))
+        self.queue.fail_waiter(row.id, error)
         self._row_not_before.pop(row.id, None)
         self.wake_event.set()
         return True
