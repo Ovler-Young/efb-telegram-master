@@ -37,7 +37,7 @@ from telegram.request import HTTPXRequest
 from .auxiliary_bot import AuxiliaryBot
 from .aggregation_states import ContextKind
 from .bot_pool import BotPool
-from .custom_emoji import AuthorEmojiHeader, strip_custom_emoji_tag
+from .custom_emoji import AuthorEmojiHeader, DatedHeader, strip_custom_emoji_tag
 from .delivery_states import OPERATOR_HOLD, Event, classify, next_state
 from .locale_mixin import LocaleMixin
 from .msg_type import get_msg_type
@@ -932,7 +932,7 @@ class TelegramBotManager(LocaleMixin):
         prefix_text = f"{prefix}\n" if prefix else ""
         suffix_text = f"\n{suffix}" if suffix else ""
         if str(parse_mode).lower() == "html":
-            if isinstance(prefix, AuthorEmojiHeader):
+            if isinstance(prefix, (AuthorEmojiHeader, DatedHeader)):
                 prefix_text = prefix.html_with_emoji() + "\n"
             else:
                 prefix_text = html.escape(prefix_text)

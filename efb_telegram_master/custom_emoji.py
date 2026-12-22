@@ -330,6 +330,25 @@ class AuthorEmojiHeader(str):
         return html.escape(self[:self.offset]) + tag + html.escape(self[end:])
 
 
+class DatedHeader(str):
+    """A message header followed by the time its message was first sent, which an HTML send shows in monospace."""
+
+    header: str
+    timestamp: str
+
+    def __new__(cls, header: str, timestamp: str):
+        dated = super().__new__(cls, f"{header} {timestamp}".lstrip())
+        dated.header = header
+        dated.timestamp = timestamp
+        return dated
+
+    def html_with_emoji(self) -> str:
+        """The header as HTML, with the author's custom emoji if the header has one."""
+        header = self.header
+        header_html = header.html_with_emoji() if isinstance(header, AuthorEmojiHeader) else html.escape(header)
+        return f"{header_html} <code>{self.timestamp}</code>".lstrip()
+
+
 def strip_custom_emoji_tag(content: str) -> str:
     """Replace every custom emoji tag the bridge wrote, in a header or a message body, with its fallback emoji.
 
