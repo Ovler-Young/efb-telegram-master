@@ -17,6 +17,12 @@ contexts until its receipt is confirmed.
 | `removed` | The source was removed remotely; its content is kept. | The text struck through, or `[message removed]` / `[removed]` for older containers and empty text. |
 | `redirected` | The member left its container for its own independent output (it no longer fits, or it carries media or commands). | `[message moved]`, or `[moved]` when the container is long. The member's `replacement_master_msg_id` names the new output. |
 
+When a slave channel sets `msg.vendor_specific["blueset.telegram.source_time"]`
+to the Unix time a message was first sent, the chat shows that date and time
+(`2026-12-16 17:37:51`) instead of the arrival time, also in the header of media
+and on a button of its own under a sticker, while `msglog.time` stays the
+delivery time.
+
 `source_revision` starts at 1 and grows with every new version of the source.
 A newer revision always wins over an older one; an older snapshot confirmed
 late never reverses a removal or a redirect.
