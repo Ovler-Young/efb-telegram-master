@@ -699,6 +699,22 @@ def test_refused_animation_edit_in_place_sends_nothing(tmp_path):
     processor.logger.warning.assert_called_once()
 
 
+@pytest.mark.parametrize("header, reactions", (("Alice:", ""), ("", "[+1]"), ("", "")))
+def test_animation_without_text_keeps_its_header_and_reactions_when_its_media_is_edited(header, reactions, tmp_path):
+    processor = build_slave_message_processor()
+    msg = build_in_place_animation_message(tmp_path)
+
+    result = processor.slave_message_animation(msg, 123, None, header, reactions, old_msg_id=(-100999, 5))
+
+    if header or reactions:
+        assert result is processor.bot.edit_message_caption.return_value
+        caption = processor.bot.edit_message_caption.call_args.kwargs
+        assert (caption["prefix"], caption["caption"], caption["suffix"]) == (header, "", reactions)
+    else:  # Telegram refuses to set an empty caption on a message that has none.
+        assert result is processor.bot.edit_message_media.return_value
+        processor.bot.edit_message_caption.assert_not_called()
+
+
 @pytest.mark.parametrize("method_name", ("slave_message_image", "slave_message_animation"))
 @pytest.mark.parametrize("first_refusal", (
     BadRequest("Message to edit not found"), RequiredSenderUnavailableError("required_sender_unavailable"),

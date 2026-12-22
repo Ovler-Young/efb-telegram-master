@@ -1345,7 +1345,7 @@ class SlaveMessageProcessor(LocaleMixin):
                             return InputMediaAnimation(self.process_file_obj(msg.file, msg.path, msg.filename))
 
                         res = self._edit_media(msg, old_msg_id, get_media, reply_markup, edit_kwargs)
-                        if not text:
+                        if not (text or msg_template or reactions):
                             return res
                     return self.bot.edit_message_caption(chat_id=old_msg_id[0], message_id=old_msg_id[1],
                                                          prefix=msg_template, suffix=reactions,
