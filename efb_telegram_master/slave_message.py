@@ -47,6 +47,7 @@ from .custom_emoji import AuthorEmojiHeader, DatedHeader, UserEmoji, body_custom
 from .locale_mixin import LocaleMixin
 from .message import ETMMsg
 from .msg_type import get_msg_type
+from .outbound import RequiredSenderUnavailableError
 from .ptb_compat import sync_reply_text
 from .utils import TelegramChatID, TelegramTopicID, TelegramMessageID, OldMsgID, link_text, removal_edit
 
@@ -64,6 +65,9 @@ class SlaveMessageProcessor(LocaleMixin):
     REMOTE_IMAGE_URL_VENDOR_KEY = "blueset.telegram.image_url"
     SOURCE_TIME_VENDOR_KEY = "blueset.telegram.source_time"
     FORUM_CHAT_CACHE_TTL = 3600
+    NOT_OWN_MEDIA_ERRORS = ("Message to edit not found", "Message media can't be edited")
+    """Telegram's answers to a bot that edits the media of another bot's message: the second one is
+    given when the bot has seen the message, for example in a reply to it."""
     _NO_DB_CALLBACK = object()
     _database_log_target: ContextVar[Optional[OldMsgID]] = ContextVar("etm_database_log_target", default=None)
 
@@ -167,6 +171,35 @@ class SlaveMessageProcessor(LocaleMixin):
         if _sender_bot_id:
             return {'_sender_bot_id': _sender_bot_id}
         return {}
+
+    def _edit_media(self, msg: Message, old_msg_id: OldMsgID, get_media: Callable[[], InputMedia],
+                    reply_markup: ReplyMarkup | None, edit_kwargs: dict):
+        """Replace the media of a sent message.
+
+        A log row without a sender stands for the main bot, but some old rows lack the auxiliary bot
+        that sent the message. If the main bot cannot reach a message edited in place, the auxiliary
+        bots are tried; the one that can stays in ``edit_kwargs``.
+        """
+        def edit():
+            return self.bot.edit_message_media(chat_id=old_msg_id[0], message_id=old_msg_id[1], media=get_media(),
+                                               reply_markup=reply_markup, **edit_kwargs)
+
+        try:
+            return edit()
+        except telegram.error.BadRequest as e:
+            if (edit_kwargs or not (msg.vendor_specific or {}).get('_edit_in_place')
+                    or e.message not in self.NOT_OWN_MEDIA_ERRORS):
+                raise
+            for auxiliary in self.bot.bot_pool.bots if self.bot.bot_pool else ():
+                edit_kwargs['_sender_bot_id'] = str(auxiliary.bot_id)
+                try:
+                    return edit()
+                except RequiredSenderUnavailableError:
+                    continue
+                except telegram.error.BadRequest as refusal:
+                    if refusal.message not in self.NOT_OWN_MEDIA_ERRORS:
+                        raise
+            raise
 
     def is_silent(self, msg: Message) -> Optional[bool]:
         """Determine if a message shall be sent silently.
@@ -971,13 +1004,8 @@ class SlaveMessageProcessor(LocaleMixin):
                 try:
                     edit_kwargs = self._get_edit_kwargs(msg)
                     if msg.edit_media:
-                        res = self.bot.edit_message_media(
-                            chat_id=old_msg_id[0],
-                            message_id=old_msg_id[1],
-                            media=InputMediaPhoto(remote_image_url),
-                            reply_markup=reply_markup,
-                            **edit_kwargs
-                        )
+                        res = self._edit_media(msg, old_msg_id, lambda: InputMediaPhoto(remote_image_url),
+                                               reply_markup, edit_kwargs)
                         if not text:
                             return res
                     return self.bot.edit_message_caption(chat_id=old_msg_id[0], message_id=old_msg_id[1],
@@ -1074,15 +1102,13 @@ class SlaveMessageProcessor(LocaleMixin):
                 try:
                     edit_kwargs = self._get_edit_kwargs(msg)
                     if edit_media:
-                        assert msg.path
-                        media: InputMedia
-                        file = self.process_file_obj(msg_file, msg.path, msg.filename)
-                        if send_as_file:
-                            media = InputMediaDocument(file)
-                        else:
-                            media = InputMediaPhoto(file)
-                        res = self.bot.edit_message_media(chat_id=old_msg_id[0], message_id=old_msg_id[1], media=media,
-                                                    reply_markup=reply_markup, **edit_kwargs)
+                        def get_media() -> InputMedia:
+                            assert msg.path
+                            msg_file.seek(0)
+                            file = self.process_file_obj(msg_file, msg.path, msg.filename)
+                            return InputMediaDocument(file) if send_as_file else InputMediaPhoto(file)
+
+                        res = self._edit_media(msg, old_msg_id, get_media, reply_markup, edit_kwargs)
                         if not text:
                             return res
                     return self.bot.edit_message_caption(chat_id=old_msg_id[0], message_id=old_msg_id[1],
@@ -1182,10 +1208,12 @@ class SlaveMessageProcessor(LocaleMixin):
                 edit_kwargs = self._get_edit_kwargs(msg)
                 try:
                     if edit_media:
-                        assert msg.file and msg.path
-                        file = self.process_file_obj(msg.file, msg.path, msg.filename)
-                        res = self.bot.edit_message_media(chat_id=old_msg_id[0], message_id=old_msg_id[1], media=InputMediaAnimation(file),
-                                                    reply_markup=reply_markup, **edit_kwargs)
+                        def get_media() -> InputMedia:
+                            assert msg.file and msg.path
+                            msg.file.seek(0)
+                            return InputMediaAnimation(self.process_file_obj(msg.file, msg.path, msg.filename))
+
+                        res = self._edit_media(msg, old_msg_id, get_media, reply_markup, edit_kwargs)
                         if not text:
                             return res
                     return self.bot.edit_message_caption(chat_id=old_msg_id[0], message_id=old_msg_id[1],
