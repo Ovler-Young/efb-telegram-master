@@ -1142,6 +1142,23 @@ def send_sticker(manager, handler, uid):
     send_picture(manager, handler, uid, vendor_specific={VENDOR_KEY: True})
 
 
+def start_join_request(manager, handler, flag):
+    """Send a message with buttons; send_message returns only once it is delivered."""
+    manager.channel.commands = SimpleNamespace(register_command=lambda *args: None)
+    message = source("group_1_notification", "Bob wants to join the group")
+    message.commands = MessageCommands([MessageCommand("Accept", "process_group_request", kwargs={"flag": flag})])
+    message.chat.members.append(message.author)
+    sending = threading.Thread(target=handler.send_message, args=(message,), daemon=True)
+    sending.start()
+    return sending
+
+
+def finish(manager, sending):
+    while sending.is_alive():
+        drain(manager)
+        sending.join(0.02)
+
+
 @pytest.mark.parametrize("aggregation", [True, False])
 @pytest.mark.parametrize("state", ["sent", "queued"])
 @pytest.mark.parametrize("send", [send_picture, send_sticker, send_private_text])
@@ -1241,15 +1258,17 @@ def test_other_messages_with_the_id_of_a_sent_one_go_through(runtime):
         article.chat.members.append(article.author)
         handler.send_message(article)
         drain(manager)
-    manager.channel.commands = SimpleNamespace(register_command=lambda *args: None)
     for flag in ("first request", "second request"):
-        join_request = source("group_1_notification", "Bob wants to join the group")
-        join_request.commands = MessageCommands([MessageCommand("Accept", "process_group_request", kwargs={"flag": flag})])
-        join_request.chat.members.append(join_request.author)
-        # A message with buttons is sent before send_message returns.
-        sending = threading.Thread(target=handler.send_message, args=(join_request,), daemon=True)
-        sending.start()
-        while sending.is_alive():
-            drain(manager)
-            sending.join(0.02)
+        finish(manager, start_join_request(manager, handler, flag))
     assert [call[0] for call in manager.transport.calls] == ["send_message"] * 6
+
+
+def test_a_join_request_queued_before_a_restart_does_not_stop_the_next_one(runtime, make_queue):
+    manager = runtime
+    sending = start_join_request(manager, processor(manager), "first request")
+    while not manager._queued_completion_callbacks:
+        sending.join(0.02)
+    restart(manager, make_queue=make_queue)
+    finish(manager, start_join_request(manager, processor(manager), "second request"))
+    drain(manager)
+    assert [call[0] for call in manager.transport.calls] == ["send_message"] * 2

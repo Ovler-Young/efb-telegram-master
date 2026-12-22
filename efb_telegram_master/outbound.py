@@ -2081,7 +2081,10 @@ class OutboundQueue:
         return decode_aggregation(row[0]) if row else None
 
     def single_sources(self) -> dict[int, tuple[str, str]]:
-        """Chat and message ID of each stored row that is going to deliver one slave message on its own."""
+        """Chat and message ID of each stored row that is going to deliver one slave message on its own.
+
+        Messages with buttons are left out: different requests to join a QQ group share an ID.
+        """
         from .queued_log import decode, decode_aggregation
         from .utils import chat_id_to_str
         with self._lock:
@@ -2098,6 +2101,8 @@ class OutboundQueue:
                     payload = context.get("legacy_context")
                 if payload:
                     message, _ = decode(payload)
+                    if message.commands:
+                        continue
                     sources[row_id] = (str(chat_id_to_str(chat=message.chat)), str(message.uid))
             except Exception as error:  # noqa: BLE001 - an unreadable row must not keep the bot from starting
                 logging.getLogger(__name__).warning("Queue row %s does not say which message it is: %s", row_id, error)
