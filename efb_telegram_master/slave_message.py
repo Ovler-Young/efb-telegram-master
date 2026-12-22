@@ -157,11 +157,13 @@ class SlaveMessageProcessor(LocaleMixin):
         def content(msg_type: str, text: str | None, attributes) -> tuple:
             return msg_type, text or "", getattr(attributes, "url", None)
 
+        own_part = message_part(msg) and isinstance(msg.chat, PrivateChat) and isinstance(msg.author, SelfChatMember)
+        digest = self._file_digest(msg) if own_part else None
+
         def in_container(row) -> bool:
-            if not (message_part(msg) and isinstance(msg.chat, PrivateChat) and isinstance(msg.author, SelfChatMember)):
-                return True
-            return any(member_identity(child) == key and member_message(child).text == msg.text
-                       for child in row.aggregate["children"])
+            return not own_part or any(
+                member_identity(child) == key and member_message(child).text == msg.text and child.get("digest") == digest
+                for child in row.aggregate["children"])
 
         return not msg.commands and any(
             in_container(row) if row.aggregate else (row.sent_to == msg.deliver_to.channel_id
@@ -332,8 +334,7 @@ class SlaveMessageProcessor(LocaleMixin):
             digest = None
             if (aggregated and msg.type in (MsgType.Image, MsgType.Animation) and msg.file and not msg.text
                     and not msg.target):
-                digest = hashlib.sha256(msg.file.read()).digest()
-                msg.file.seek(0)
+                digest = self._file_digest(msg)
             if aggregated and msg.type == MsgType.Text:
                 source = ETMMsg.from_efbmsg(msg, self.chat_manager)
                 key = (slave_origin_uid, int(tg_dest), str(thread_id) if thread_id is not None else None)
@@ -453,10 +454,6 @@ class SlaveMessageProcessor(LocaleMixin):
                       msg_template: str, silent: bool):
         """Keep a part until the last one of its source message comes, to send them as one Telegram message."""
         identity = key[0], str(msg.uid)
-        digest = None
-        if msg.type in (MsgType.Image, MsgType.Animation):
-            assert msg.file is not None
-            digest = hashlib.sha256(msg.file.read()).digest()
         # QQ reuses the IDs of the user's own private messages.
         resolved = self.db.resolve_source_member(*identity, str(key[1]), key[2])
         revision = resolved[1]["source_revision"] + 1 if resolved and resolved[1] else 1
@@ -472,7 +469,7 @@ class SlaveMessageProcessor(LocaleMixin):
                 timer.start()
             collected.parts.append((msg, msg_template, member))
             collected.silent = collected.silent and silent
-            collected.digest = digest
+            collected.digest = member.get("digest")
 
     def _part_member(self, msg: Message, msg_template: str, **saved) -> SourceMember:
         """The source member for a part, with its file stored for the queue."""
@@ -485,11 +482,21 @@ class SlaveMessageProcessor(LocaleMixin):
                 source.type, source.text = MsgType.Text, too_large
             else:
                 media = self._store_part_file(msg)
-            msg.file.seek(0)
         member = make_source_member(source, display_prefix=msg_template.removesuffix(":"), **saved)
         if media:
-            member["media"] = media
+            member["media"], member["digest"] = media, self._file_digest(msg)
         return member
+
+    @staticmethod
+    def _file_digest(msg: Message) -> bytes | None:
+        if not msg.file:
+            return None
+        digest = hashlib.sha256()
+        msg.file.seek(0)
+        for block in iter(partial(msg.file.read, 1 << 20), b""):
+            digest.update(block)
+        msg.file.seek(0)
+        return digest.digest()
 
     def _store_part_file(self, msg: Message) -> tuple[TGMsgType, object]:
         """Store the file of a part, and say as what Telegram takes it inside a text."""

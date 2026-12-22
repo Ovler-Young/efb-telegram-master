@@ -49,6 +49,7 @@ class SourceMember(TypedDict):
     status: str
     replacement_master_msg_id: Optional[str]
     media: NotRequired[Tuple[TGMsgType, object]]  # The kind and stored file of a part Telegram does not have yet.
+    digest: NotRequired[bytes | None]  # The hash of a part's file.
 
 
 class MemberRange(TypedDict):

@@ -231,7 +231,7 @@ def test_a_new_private_message_with_the_id_of_an_old_one_is_sent(runtime, shown)
     for text in ("one", "two", "two"):
         send(slave_messages, "m", text, f"{text}.png", adapt=from_the_user)
         drain(runtime)
-    assert len(shown) == 2
+    assert [body(message) for message in shown.values()] == ["photo one.png: one", "photo two.png: two"]
 
 
 def test_a_reply_goes_to_the_first_part_and_rm_removes_all(runtime, handler, shown, monkeypatch):  # noqa: F811
