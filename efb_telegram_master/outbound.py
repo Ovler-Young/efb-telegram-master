@@ -97,9 +97,13 @@ def telegram_error_text(error: BaseException) -> str | None:
     return None
 
 
+class NothingPostedError(NetworkError):
+    """No answer to a call that Telegram could never have posted."""
+
+
 def transport_definitely_not_sent(error: BaseException) -> bool:
     """Only connection establishment/pool failures prove no request was sent."""
-    return (
+    return isinstance(error, NothingPostedError) or (
         isinstance(error, NetworkError)
         and isinstance(error.__cause__, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
     )
@@ -109,6 +113,20 @@ HISTORY_REPLAY_KEY = "_history_replay"
 SUPPLEMENTAL_KEY = "_full_content_attachment"
 # The picture a queued sticker was made from, as ``(operation, args, kwargs)``: sent if Telegram refuses the sticker.
 STICKER_PICTURE_KEY = "_sticker_picture"
+# Pictures, GIFs, videos and files shown inside the HTML text of a ``send_message`` or ``edit_message_text``: a list of
+# ``InputMedia``. Each RICH_MEDIA_SLOT in the text takes the next one; the rest go below the text. The delivered
+# message has the file ids in the same order under this key in ``api_kwargs``, None for a file Telegram refused.
+# Only the file and its kind are used: a caption, spoiler, thumbnail, size or duration is ignored. Telegram refuses the
+# whole message for a document named .webp or .tgs.
+RICH_MEDIA_KEY = "_rich_media"
+RICH_MEDIA_SLOT = "<tg-media/>"
+RICH_MEDIA_LIMIT = 50
+RICH_MEDIA_TAGS = {
+    InputMediaAnimation: '<video src="tg://video?id={}"></video>',
+    InputMediaDocument: '<tg-document src="tg://document?id={}"></tg-document>',
+    InputMediaPhoto: '<img src="tg://photo?id={}"/>',
+    InputMediaVideo: '<video src="tg://video?id={}"></video>',
+}
 HISTORY_SOURCE_PREFIX = "__history__:"
 
 
@@ -1897,6 +1915,7 @@ class OutboundQueue:
             )
             supplement = telegram_kwargs.pop(SUPPLEMENTAL_KEY, False)
             picture = telegram_kwargs.pop(STICKER_PICTURE_KEY, None)
+            rich_media = telegram_kwargs.pop(RICH_MEDIA_KEY, None)
             history_replay = telegram_kwargs.pop(HISTORY_REPLAY_KEY, None)
             if history_replay is not None and not isinstance(history_replay, dict):
                 raise QueueEnqueueError("History replay metadata must be a mapping.")
@@ -1921,6 +1940,12 @@ class OutboundQueue:
                 picture_operation, picture_args, picture_kwargs = picture
                 telegram_kwargs[STICKER_PICTURE_KEY] = (picture_operation, *self._normalize_direct_media(
                     picture_operation, picture_args, picture_kwargs, cleanup_files, created_media))
+            if rich_media is not None:
+                if (request.operation not in {"send_message", "edit_message_text"} or len(rich_media) > RICH_MEDIA_LIMIT
+                        or not all(type(item) in RICH_MEDIA_TAGS for item in rich_media)):
+                    raise QueueEnqueueError("Unsupported files in the text of a queued Telegram call.")
+                telegram_kwargs[RICH_MEDIA_KEY] = [
+                    self._normalize_input_media(item, cleanup_files, created_media) for item in rich_media]
             payload = self.encode_payload(telegram_args, telegram_kwargs)
             if request.log_context is not None and not isinstance(request.log_context, bytes):
                 raise QueueEnqueueError("Queued log context must be bytes when supplied.")
@@ -3094,6 +3119,14 @@ class OutboundQueue:
             message_id = args[index]
         return message_id if isinstance(message_id, int) else None
 
+    @classmethod
+    def carries_rich_media(cls, payload) -> bool:
+        """Whether the call has files in its text; an edit that has may be the only copy of a picture."""
+        try:
+            return RICH_MEDIA_KEY in cls.decode_payload_raw(bytes(payload))[1]
+        except InvalidQueuedPayloadError:
+            return False
+
     def earlier_try_unconfirmed(self, row_id: int) -> bool:
         """Whether Telegram did not confirm an earlier try of this row."""
         with self._lock:
@@ -3110,6 +3143,7 @@ class OutboundQueue:
         replaying the old edit after that would put old text over new. A later
         combined-message update is not such an edit; it is rendered from the
         confirmed combined message and would not carry this edit's content.
+        An edit with files in its text is never dropped.
         """
         from .queued_log import decode_aggregation
         with self._lock:
@@ -3117,7 +3151,7 @@ class OutboundQueue:
                 "SELECT telegram_chat_id, operation, payload, unconfirmed_at FROM outbound_queue WHERE id=?",
                 (row_id,),
             ).fetchone()
-            if row is None or row[1] not in EDIT_OPERATIONS:
+            if row is None or row[1] not in EDIT_OPERATIONS or self.carries_rich_media(row[2]):
                 return None
             if row[3] is not None:
                 return "Telegram did not confirm its earlier try either"
@@ -3142,7 +3176,7 @@ class OutboundQueue:
         self._hold(row_id, Event.HOLD_INVALID_PAYLOAD, format_hold(HoldKind.INVALID_PAYLOAD))
 
     def hold_failed_history(self, row_id: int, error: BaseException, *, supplement: bool = False) -> None:
-        """Keep rejected history or supplemental work available for repair."""
+        """Keep rejected history, supplemental work or a text with files in it available for repair."""
         if supplement:
             self._hold(row_id, Event.HOLD_FAILED_SUPPLEMENT,
                        format_hold(HoldKind.SUPPLEMENT_FAILED, error_detail(error)), telegram_error_text(error))
@@ -3676,10 +3710,12 @@ class OutboundQueueScheduler:
                 _args, kwargs = self.queue.decode_payload_raw(payload)
             except InvalidQueuedPayloadError:
                 return False
-            if not kwargs.get(SUPPLEMENTAL_KEY):
+            # An edit that changes nothing has no file the message does not show already.
+            if not kwargs.get(SUPPLEMENTAL_KEY) and (
+                    RICH_MEDIA_KEY not in kwargs or "message is not modified" in str(error).lower()):
                 return False
         self.queue.hold_failed_history(row.id, error, supplement=not history)
-        self.queue.fail_waiter(row.id, _fresh_exception(error))
+        self.queue.fail_waiter(row.id, error)
         self._row_not_before.pop(row.id, None)
         self.wake_event.set()
         return True

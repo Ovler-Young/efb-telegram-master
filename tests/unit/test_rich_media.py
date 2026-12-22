@@ -1,0 +1,166 @@
+"""A queued text with several pictures in it: a refused picture or message, a lost answer, the limits."""
+
+import pytest
+from telegram import InputFile, InputMediaDocument, InputMediaPhoto
+from telegram.error import BadRequest
+
+from efb_telegram_master.outbound import (
+    RICH_MEDIA_KEY,
+    RICH_MEDIA_SLOT,
+    DeliveryUncertainError,
+    QueueEnqueueError,
+    QueueRequest,
+    SenderSelection,
+)
+from tests.unit.test_delivery_uncertainty import (
+    accepted_then_lost_response,
+    setup_manager,
+)
+from tests.unit.test_unconfirmed_edits import CHAT, OPERATIONS, _edit, _row, _run
+
+
+class Telegram:
+    """Answers as Telegram does: a bad file first, then a shown file it does not have, then an unchanged text."""
+
+    def __init__(self, lost_answers=0, lost_search_answers=0):
+        self.posted, self.timeouts, self.lost_answers = [], [], lost_answers
+        self.lost_search_answers = lost_search_answers
+        self.send_message = self.edit_message_text = None
+
+    def do_api_request(self, method, api_kwargs, **timeouts):
+        self.timeouts.append(timeouts)
+        message, files = api_kwargs["rich_message"], []
+        if "id=none" in message["html"] and self.lost_search_answers:
+            self.lost_search_answers -= 1
+            accepted_then_lost_response([])()
+        for entry in message["media"]:
+            source = entry["media"]["media"]
+            upload = next((value for value in api_kwargs.values()
+                           if isinstance(value, InputFile) and value.attach_uri == source), None)
+            content = upload.input_file_content.read().decode() if upload else source
+            if content.startswith("bad"):
+                raise BadRequest("IMAGE_PROCESS_FAILED")
+            files.append(content.removeprefix("id of "))
+        if "id=none" in message["html"]:
+            raise BadRequest("RICH_MESSAGE_PHOTO_INVALID")
+        if len(message["html"]) > 32768:
+            raise BadRequest("RICH_MESSAGE_TEXT_TOO_LONG")
+        if any(entry["media"]["type"] == "document" and not entry["media"].get("disable_content_type_detection")
+               for entry in message["media"]):
+            raise BadRequest("RICH_MESSAGE_DOCUMENT_INVALID")  # It took the file for a song or a video.
+        if (message["html"], files) in self.posted:
+            raise BadRequest("message is not modified")
+        self.posted.append((message["html"], files))
+        if self.lost_answers:
+            self.lost_answers -= 1
+            accepted_then_lost_response([])()
+        return {"message_id": 100, "date": 1, "chat": {"id": CHAT, "type": "supergroup"}, "rich_message": {"blocks": [
+            {"type": "photo", "photo": [{"file_id": "small"}, {"file_id": f"id of {file}"}]} for file in files]}}
+
+
+def _queue(queue, operation, text, *contents, **kwargs):
+    return queue.enqueue_many([QueueRequest(operation, (), {
+        "chat_id": CHAT, "text": text, "parse_mode": "HTML", "_send_mode": "eventual",
+        RICH_MEDIA_KEY: [InputMediaPhoto(content) for content in contents], **kwargs,
+    })], OPERATIONS.__getitem__)
+
+
+def _manager(queue, telegram):
+    manager = setup_manager(queue)
+    manager.TRANSPORT_RETRY_SECONDS = 0
+    manager._bot = telegram
+    return manager
+
+
+def test_a_refused_picture_is_left_out_and_the_others_arrive_in_one_message(tmp_path, make_queue, caplog):
+    queue, telegram = make_queue(tmp_path), Telegram()
+    row_id, waiter = _queue(queue, "send_message", f"a\n{RICH_MEDIA_SLOT}b{RICH_MEDIA_SLOT}c",
+                            b"one", b"bad", "id of old", b"four")
+    _run(_manager(queue, telegram))
+    shown = [f'<img src="tg://photo?id={index}"/>' for index in (0, 2, 3)]
+    assert telegram.posted == [(f"a<br/>{shown[0]}bc{shown[1]}{shown[2]}", ["one", "old", "four"])]
+    assert waiter.result(timeout=1).api_kwargs[RICH_MEDIA_KEY] == ["id of one", None, "id of old", "id of four"]
+    assert "file 2 of 4 discarded: error=IMAGE_PROCESS_FAILED" in caplog.text
+    assert _row(queue, row_id) is None and not list(queue.media_dir.iterdir())
+
+
+@pytest.mark.parametrize("operation, target", [
+    ("send_message", {}), ("edit_message_text", {"message_id": 100, "_required_sender_bot_id": "__main__"})])
+def test_a_message_refused_for_its_text_is_held_with_its_files(tmp_path, make_queue, operation, target):
+    queue, telegram = make_queue(tmp_path), Telegram()
+    row_id, waiter = _queue(queue, operation, "x" * 32769, b"one", b"two", **target)
+    _run(_manager(queue, telegram))
+    assert _row(queue, row_id)[:2] == ("supplement_failed:BadRequest", "RICH_MESSAGE_TEXT_TOO_LONG")
+    assert not telegram.posted and len(list(queue.media_dir.iterdir())) == 2
+    with pytest.raises(BadRequest):
+        waiter.result(timeout=1)
+
+
+def test_an_edit_that_changes_nothing_is_not_held(tmp_path, make_queue):
+    queue, telegram = make_queue(tmp_path), Telegram()
+    rows = [_queue(queue, "edit_message_text", "text", "id of one", message_id=100,
+                   _required_sender_bot_id="__main__")[0] for _ in range(2)]
+    _run(_manager(queue, telegram))
+    assert len(telegram.posted) == 1 and [_row(queue, row_id) for row_id in rows] == [None, None]
+
+
+def test_lost_answers_in_the_search_for_a_refused_picture_do_not_hold_the_message(tmp_path, make_queue):
+    queue, telegram = make_queue(tmp_path), Telegram(lost_search_answers=2)
+    row_id, waiter = _queue(queue, "send_message", "text", b"one", b"bad")
+    _run(_manager(queue, telegram))
+    assert waiter.result(timeout=1).api_kwargs[RICH_MEDIA_KEY] == ["id of one", None]
+    assert len(telegram.posted) == 1 and _row(queue, row_id) is None
+
+
+def test_a_song_sent_as_a_file_stays_a_file(tmp_path, make_queue):
+    queue, telegram = make_queue(tmp_path), Telegram()
+    _queue(queue, "send_message", "text", **{RICH_MEDIA_KEY: [InputMediaDocument(b"song")]})
+    _run(_manager(queue, telegram))
+    assert telegram.posted == [('text<tg-document src="tg://document?id=0"></tg-document>', ["song"])]
+
+
+def test_an_applied_edit_whose_answer_was_lost_still_returns_the_file_ids(tmp_path, make_queue):
+    queue, telegram = make_queue(tmp_path), Telegram(lost_answers=1)
+    row_id, waiter = _queue(queue, "edit_message_text", "text", b"one", b"two", message_id=100,
+                            _required_sender_bot_id="__main__")
+    _run(_manager(queue, telegram))
+    assert waiter.result(timeout=1).api_kwargs[RICH_MEDIA_KEY] == ["id of one", "id of two"]
+    assert _row(queue, row_id) is None and not list(queue.media_dir.iterdir())
+
+
+def test_an_edit_that_adds_pictures_is_held_with_its_files_even_when_a_newer_edit_is_queued(tmp_path, make_queue):
+    queue = make_queue(tmp_path)
+    row_id, waiter = _queue(queue, "edit_message_text", "text", b"one", b"two", message_id=100,
+                            _required_sender_bot_id="__main__")
+    _edit(queue, "newer text")
+    telegram = Telegram()
+    telegram.do_api_request = accepted_then_lost_response(attempts := [])
+    _run(_manager(queue, telegram))
+    assert len(attempts) == 2
+    assert _row(queue, row_id)[0].startswith("uncertain:") and len(list(queue.media_dir.iterdir())) == 2
+    with pytest.raises(DeliveryUncertainError):
+        waiter.result(timeout=1)
+
+
+def test_more_files_than_telegram_takes_are_refused_and_leave_nothing_behind(tmp_path, make_queue):
+    queue = make_queue(tmp_path)
+    with pytest.raises(QueueEnqueueError):
+        _queue(queue, "send_message", "text", *[b"one"] * 51)
+    assert not queue.heads() and not list(queue.media_dir.iterdir())
+
+
+def test_the_time_limits_count_every_file_and_an_incapable_bot_sends_plain_emoji(tmp_path, make_queue):
+    queue, telegram = make_queue(tmp_path, transfer_min_mbps=2.5), Telegram()
+    manager = _manager(queue, telegram)
+    manager._transfer_min_mbps, manager._request_kwargs = 2.5, {"read_timeout": 15, "media_write_timeout": 20}
+    manager._custom_emoji_auxiliary_ids = frozenset()
+    _queue(queue, "send_message", '<tg-emoji emoji-id="1">🙂</tg-emoji>', *[b"x" * 312500] * 3)
+    row = queue.heads()[0]
+    args, kwargs = queue.decode_payload(row.payload)
+    try:
+        manager.execute_queued_call(row, args, kwargs, SenderSelection(telegram, "17"))
+    finally:
+        queue.close_payload_resources(queue.payload_closeables(args, kwargs))
+    assert telegram.timeouts == [{"read_timeout": 18, "write_timeout": 23}]
+    assert queue.blocking_timeout(row.payload) == 303
+    assert telegram.posted[0][0].startswith("🙂<img")

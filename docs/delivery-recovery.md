@@ -50,6 +50,18 @@ trying it once more` or `... dropped because ...`. A blocking caller of a droppe
 edit gets the transport error. An edit interrupted by a restart is
 sent again when the queue opens (see below).
 
+An edit with pictures or files in its text may be the only copy of them, so an
+ambiguous result never drops it, not even for a newer edit: after a second one it
+is held like a send. If its second try answers "message is not modified", Telegram
+gets the same content once more with an invisible character in front, because only
+an accepted edit returns the file IDs. If Telegram refuses a message with files in
+its text, nothing is posted. The files it refuses are then found and left out; the
+log shows `file 2 of 3 discarded: error=...`. If no single file is the cause, for
+example with more than 32,768 characters of text, the send or edit is held with
+its files as `supplement_failed:BadRequest` (`aggregation_failed:BadRequest` when
+later rows are ordered behind it). An edit that would change
+nothing is not held for its files.
+
 This is not an exactly-once transport guarantee: after loss of the response,
 remote success requires evidence. No increasing retry count, arbitrary file-size
 limit, or longer timeout can supply that missing evidence.
@@ -230,7 +242,7 @@ Stored spellings never change between versions.
 | uncertain (operator) | `queued` / `uncertain:operator_observed_delivery` | Held offline by `hold_send` for a send already seen on Telegram. | `/confirm_send`; any configured bot is accepted. |
 | invalid_payload | `queued` / `invalid_payload` | The stored request cannot be decoded. Not evidence of delivery. | Investigate the row. |
 | history_failed | `queued` / `history_failed:<Class>` | History replay was rejected. Startup re-queues `RequiredSenderUnavailableError` rows that never started an attempt. | Investigate, or `/confirm_send` if it was delivered. |
-| supplement_failed | `queued` / `supplement_failed:<Class>` | The full-content attachment of a long message was rejected; the primary message is unaffected. | Investigate the row. |
+| supplement_failed | `queued` / `supplement_failed:<Class>` | The full-content attachment of a long message was rejected; the primary message is unaffected. Or a whole message with files in its text was rejected, and nothing was posted. | Investigate the row. |
 | aggregation_failed | `queued` / `aggregation_failed:<Class>` | An aggregated text batch, or a row others are ordered behind, failed for good. A batch that was never sent as one Telegram message cannot be confirmed with `/confirm_send`. A queued edit or removal that cannot be built from its own stored state (for example, its target message never came into being) is held as `aggregation_failed:IllegalAggregationTransitionError`. | Investigate the row. |
 | unrecognized hold | `queued` / any other text | A hold written by another version. Kept and never sent. | Use the version that wrote it, or `/confirm_send`. |
 | sent_pending | `sent_pending` / NULL | Telegram receipt saved; the MsgLog write is retried with backoff. | None. |
