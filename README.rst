@@ -1062,15 +1062,18 @@ Development notes (CI and tooling)
   ``MsgType.Image`` or ``MsgType.Animation`` message without text that the
   remote chat shows as a sticker. ETM then sends it as a Telegram sticker:
   a still picture as a WEBP, an animated GIF as a video sticker (played up to
-  1.5 times faster to fit Telegram's 3 seconds). The first copy of a picture is
+  1.5 times faster to fit Telegram's 3 seconds). While a GIF is being converted,
+  its message and the later ones of the same Telegram chat or topic wait in the
+  queue, for up to a minute; other chats go on. The first copy of a picture is
   uploaded as a sticker by the bot that sends it. The second copy is sent the
   same way and also added to a sticker set of the main bot, owned by the first
   admin and named ``qq_stickers[_<n>]_by_<bot username>``; every later copy is
   sent with the file ID of that sticker, so no bot uploads the picture again.
   While no set can be written, a later copy tries again. Pictures that cannot
-  become a sticker, or whose sticker Telegram refuses, are sent as before. Each
-  picture is saved by its SHA-256 in the ``qqstickercache`` table; a deleted set
-  must also have its rows deleted there, or its stickers are sent as pictures.
+  become a sticker, or whose sticker Telegram refuses, are sent as photos or
+  GIFs, and a warning in the log says why. Each picture is saved by its SHA-256
+  in the ``qqstickercache`` table; a deleted set must also have its rows deleted
+  there, or its stickers are sent as pictures.
 
 License
 -------
