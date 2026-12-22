@@ -6,6 +6,7 @@ import html
 import itertools
 import logging
 import os
+import re
 import threading
 import tempfile
 import time
@@ -459,13 +460,20 @@ class SlaveMessageProcessor(LocaleMixin):
             reply_markup = None
             if aggregate:
                 live = self.bot.live_aggregation
-                rendered = render_members(aggregate["children"], admin_id=live.admin_id,
-                                          display_timezone=live.display_timezone, confirmed=aggregate,
-                                          author_emoji=self.channel.custom_emoji.lookup)
-                # A message rendered by an earlier version may read differently now: keep what it says.
-                caption = (rendered.html if rendered.text == aggregate["confirmed_text"]
-                           else html.escape(aggregate["confirmed_text"]))
+                # A message in the oldest layout, which had no formatting, matches neither time format.
+                caption = html.escape(aggregate["confirmed_text"])
+                for hour12 in (False, True):
+                    rendered = render_members(aggregate["children"], admin_id=live.admin_id,
+                                              display_timezone=live.display_timezone, confirmed=aggregate,
+                                              author_emoji=self.channel.custom_emoji.lookup, hour12=hour12)
+                    if rendered.text == aggregate["confirmed_text"]:
+                        # The renderer leaves the time beside an old removal marker without its monospace.
+                        caption = re.sub(r"(\d\d:\d\d:\d\d)(?=\n\[message removed])", r"<code>\1</code>", rendered.html)
+                        break
             else:
+                if isinstance(msg_template, AuthorEmojiHeader):
+                    # The texts to fill were posted before headers showed the author's emoji.
+                    msg_template = msg_template.replace(f"{msg_template.emoji.fallback} ", "", 1)
                 source = log.build_etm_msg(self.chat_manager, recur=False)
                 caption = self.bot._affix_queued_content(
                     self.html_substitutions(source, wechat_quote=self.flag("wechat_quote_reply")),

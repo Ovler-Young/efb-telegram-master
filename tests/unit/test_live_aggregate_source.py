@@ -16,6 +16,7 @@ from ehforwarderbot.message import LinkAttribute, MessageCommand, MessageCommand
 
 from efb_telegram_master.aggregate import MemberStatus, make_aggregate, make_source_member, member_message, utf16_length
 from efb_telegram_master.bot_manager import SendReceipt
+from efb_telegram_master.custom_emoji import AuthorEmojiHeader, UserEmoji
 from efb_telegram_master.db import MsgLog
 from efb_telegram_master.live_aggregate import LiveTextAggregation
 from efb_telegram_master.msg_type import TGMsgType
@@ -1071,23 +1072,36 @@ def test_fill_turns_a_merged_text_into_a_picture_that_edits_and_removal_still_fo
     assert manager.transport.calls[2][2].endswith("[picture missing]")
 
 
-def test_fill_keeps_what_a_merged_text_said_when_it_would_be_rendered_differently_now(runtime):
+@pytest.mark.parametrize("posted, caption", [
+    ("Alice: 01:00:00\na < b\n\nAlice: 01:00:01\n[message removed]",
+     "Alice: <code>01:00:00</code>\na &lt; b\n\nAlice: <code>01:00:01</code>\n[message removed]"),
+    ("Alice 1970-01-01 05:00:00:\na < b\n\nAlice 1970-01-01 05:00:01:\n[message removed]",
+     "Alice 1970-01-01 05:00:00:\na &lt; b\n\nAlice 1970-01-01 05:00:01:\n[message removed]"),
+])
+def test_fill_keeps_the_time_layout_a_merged_text_was_posted_with(runtime, posted, caption):
     manager = runtime
-    append(manager, "one", 1, "a < b")
+    append(manager, "one", 5 * 3600, "a < b")
+    append(manager, "two", 5 * 3600 + 1, "recalled")
     complete(manager)
+    assert manager.transport.calls[-1][2].startswith("Alice: <code>13:00:00</code>\na &lt; b")
     row = MsgLog.get()
     aggregate = row.aggregate
-    aggregate["confirmed_text"] = "Alice 08:00 AM:\na < b"
+    aggregate["confirmed_text"] = posted
+    aggregate["children"][1]["status"] = MemberStatus.REMOVED
+    aggregate["confirmed_ranges"][1].update(start=posted.index("\n\n") + 2, end=len(posted))
     row.pickle = pickle.dumps({"aggregate": aggregate})
     row.save()
     accept_media_edits(manager)
     fill(processor(manager), "one")
-    assert manager.transport.calls[-1][:3] == ("edit_message_media", -100, "Alice 08:00 AM:\na &lt; b")
+    assert manager.transport.calls[-1][:3] == ("edit_message_media", -100, caption)
 
 
 def test_fill_of_a_single_text_finds_its_bot_and_keeps_text_and_buttons(runtime):
     manager = runtime
     handler = processor(manager)
+    # The header the author has now; the text was posted without the emoji.
+    header = AuthorEmojiHeader("👥 😀 Alice [Group]:", UserEmoji("5", "😀"), 2)
+    handler.get_slave_msg_dest = lambda msg: (header, (-100, None))
     original = source("single", "saved <body>")
     original.commands = MessageCommands([MessageCommand("Retry", "retry")])
     receipt = Message(88, datetime.datetime.now(datetime.timezone.utc), Chat(-100, "supergroup"), text="saved")
@@ -1109,7 +1123,7 @@ def test_fill_of_a_single_text_finds_its_bot_and_keeps_text_and_buttons(runtime)
     manager.edit_message_media = edit_message_media
     fill(handler, "single", MsgType.Animation)
     fill(handler, "single", MsgType.Animation)
-    assert attempts == [(sender, "Alice:\nsaved &lt;body&gt;", "Retry") for sender in (None, "1", "2")]
+    assert attempts == [(sender, "👥 Alice [Group]:\nsaved &lt;body&gt;", "Retry") for sender in (None, "1", "2")]
     row = MsgLog.get()
     assert (row.msg_type, row.media_type, row.file_id, row.sender_bot_id, row.text) == (
         "Animation", "Animation", "gif-file", "2", "saved <body>")

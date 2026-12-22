@@ -237,11 +237,12 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
                    history: bool = False, display_timezone: ZoneInfo = DEFAULT_TIMEZONE,
                    confirmed: Optional[AggregatePayload] = None,
                    author_emoji: Callable[[str], UserEmoji | None] | None = None,
-                   _compact_status: bool = False) -> RenderedAggregate:
+                   hour12: bool = False, _compact_status: bool = False) -> RenderedAggregate:
     """Render every real source separately; ranges refer to parsed UTF-16 text.
 
     ``author_emoji`` looks up an author's custom emoji in memory; the HTML then carries it in that
-    author's header. The text and ranges are the same either way.
+    author's header. The text and ranges are the same either way. ``hour12`` shows the times as
+    messages posted before the 24-hour format did.
     """
     html_parts: List[str] = []
     text_parts: List[str] = []
@@ -290,7 +291,8 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
             prefix_html = html.escape(prefix)
         else:
             display_time = member["source_time"] or member["received_time"]
-            timestamp = format_message_time(display_time, display_timezone, date=bool(member["source_time"]))
+            timestamp = format_message_time(display_time, display_timezone, date=bool(member["source_time"]),
+                                            hour12=hour12)
             if _compact_status and member["status"] == MemberStatus.REDIRECTED:
                 prefix = timestamp + " "
                 prefix_html = f"<code>{timestamp}</code> "
@@ -318,7 +320,7 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
             len("\n\n".join(text_parts)) > _length_limit(confirmed) and
             any(member["status"] == MemberStatus.REDIRECTED for member in members)):
         return render_members(members, admin_id=admin_id, display_timezone=display_timezone,
-                              confirmed=confirmed, author_emoji=author_emoji, _compact_status=True)
+                              confirmed=confirmed, author_emoji=author_emoji, hour12=hour12, _compact_status=True)
     return RenderedAggregate("\n\n".join(html_parts), "\n\n".join(text_parts), ranges)
 
 
