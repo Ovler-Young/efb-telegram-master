@@ -56,7 +56,9 @@ is held like a send. If its second try answers "message is not modified", Telegr
 gets the same content once more with an invisible character in front, because only
 an accepted edit returns the file IDs. If Telegram refuses a message with files in
 its text, nothing is posted. The files it refuses are then found and left out; the
-log shows `file 2 of 3 discarded: error=...`. If no single file is the cause, for
+log shows `file 2 of 3 discarded: error=...`. A flood wait does not start that
+search again. A temporary file that is gone when the message is sent is left out and
+logged in the same way. If no single file is the cause, for
 example with more than 32,768 characters of text, the send or edit is held with
 its files as `supplement_failed:BadRequest` (`aggregation_failed:BadRequest` when
 later rows are ordered behind it). An edit that would change
@@ -276,6 +278,10 @@ from the rows and files present when it runs. These rows are removed:
 | `invalid_payload` | Held as `invalid_payload`. |
 | `rejected_batch` | Held as `aggregation_failed:BadRequest`: Telegram rejected the batch. It is removed even when listed, never sent again. |
 | `needs_removed_row` | Held or waiting edit of a container that does not exist yet (a `member_update` without `container_id`, see [Ordering links](#ordering-links)): the removed row would have created it. Repeated for edits that wait on such an edit in turn. |
+
+A message with files in its text is not removed as `missing_media` or
+`rejected_batch`: it may hold the only copy of its other files. If it is listed after
+a timeout (below), it is sent again without an external file that is gone.
 
 `--not-delivered` names a text file of queue row ids, one per line: the held
 rows found not delivered, checked against the chat just before the clear. The

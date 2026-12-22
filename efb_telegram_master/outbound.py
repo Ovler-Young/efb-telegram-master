@@ -115,7 +115,8 @@ SUPPLEMENTAL_KEY = "_full_content_attachment"
 STICKER_PICTURE_KEY = "_sticker_picture"
 # Pictures, GIFs, videos and files shown inside the HTML text of a ``send_message`` or ``edit_message_text``: a list of
 # ``InputMedia``. Each RICH_MEDIA_SLOT in the text takes the next one; the rest go below the text. The delivered
-# message has the file ids in the same order under this key in ``api_kwargs``, None for a file Telegram refused.
+# message has the file ids in the same order under this key in ``api_kwargs``, None for a file Telegram refused or a
+# temporary file that was gone.
 # Only the file and its kind are used: a caption, spoiler, thumbnail, size or duration is ignored. Telegram refuses the
 # whole message for a document named .webp or .tgs.
 RICH_MEDIA_KEY = "_rich_media"
@@ -980,6 +981,8 @@ class OutboundQueue:
         self._ownership_file: Optional[IO[bytes]] = None
         self.metrics = metrics
         self.waiters: dict[int, Future] = {}
+        # What Telegram refused of each queued text with files in it, so that a retry does not ask again.
+        self.rich_media_refusals: dict[int, dict[tuple, str]] = {}
         # Every mutation that can move a destination's head records it here, so a
         # dispatch pass can re-elect that destination alone instead of the queue.
         self._dirty_destinations: set[tuple[int, Optional[int]]] = set()
@@ -1639,7 +1642,8 @@ class OutboundQueue:
         if isinstance(value, list):
             return [self._restore_media_references(item, opened) for item in value]
         if isinstance(value, dict):
-            return {key: self._restore_media_references(item, opened) for key, item in value.items()}
+            return {key: [self._restore_rich_media(file, opened) for file in item] if key == RICH_MEDIA_KEY
+                    else self._restore_media_references(item, opened) for key, item in value.items()}
         if isinstance(value, InputMedia):
             restored_media = copy.copy(value)
             object.__setattr__(restored_media, "media", self._restore_media_references(value.media, opened))
@@ -1651,6 +1655,13 @@ class OutboundQueue:
                     )
             return restored_media
         return value
+
+    def _restore_rich_media(self, value: object, opened: list[object]) -> object:
+        """A file in a text, None if its temporary file is gone: the text goes out with the other files."""
+        try:
+            return self._restore_media_references(value, opened)
+        except MissingQueuedExternalMediaError:
+            return None
 
     @staticmethod
     def decode_payload_raw(payload: bytes) -> tuple[tuple, dict]:
@@ -3459,6 +3470,7 @@ class OutboundQueue:
                 except self._database_errors:
                     pass
                 raise
+        self.rich_media_refusals.pop(row_id, None)
         if payload is not None:
             self.cleanup_payload_media(payload)
 
