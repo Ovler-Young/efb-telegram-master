@@ -40,11 +40,12 @@ TOPIC_GROUP_CHAT_TYPES = tuple(chat_type for chat_type in AGGREGATION_CHAT_TYPES
 
 
 def format_message_time(value: datetime.datetime, display_timezone: ZoneInfo = DEFAULT_TIMEZONE, *,
-                        date: bool = False) -> str:
+                        date: bool = False, hour12: bool = False) -> str:
     """Display saved timestamps, interpreting naive values in the host local zone."""
     if value.tzinfo is None or value.utcoffset() is None:
         value = value.astimezone()
-    return value.astimezone(display_timezone).strftime("%Y-%m-%d %H:%M:%S" if date else "%H:%M:%S")
+    return value.astimezone(display_timezone).strftime(
+        "%Y-%m-%d %H:%M:%S" if date else "%I:%M:%S" if hour12 else "%H:%M:%S")
 
 
 def removed_text(text: str) -> str:
