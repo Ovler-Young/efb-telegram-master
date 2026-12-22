@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from telegram import Update
+from telegram.error import BadRequest
 
 from ehforwarderbot import Message
 from ehforwarderbot.types import ChatID
@@ -69,6 +70,29 @@ def test_get_slave_msg_dest_uses_topic_group(channel, slave):
         slave_uid=utils.chat_id_to_str(chat=slave.chat_with_alias),
         telegram_chat_id=topic_group,
     )
+
+
+@pytest.mark.parametrize("reason,logged", [("Chat not found", ["first"]), ("Not enough rights", ["first", "second"])])
+def test_refused_messages_are_logged_once_for_a_missing_chat_and_keep_the_link(channel, slave, caplog, reason, logged):
+    slave_uid = utils.chat_id_to_str(chat=slave.chat_with_alias)
+    master_uid = utils.chat_id_to_str(channel.channel_id, ChatID("-100500005"))
+    channel.db.add_chat_assoc(master_uid, slave_uid)
+
+    try:
+        with patch.object(channel.bot_manager, "get_chat_info", side_effect=BadRequest(reason)), \
+             patch.object(channel, "topic_group", TelegramChatID(30003)):
+            for uid in ("first", "second"):
+                msg = _build_slave_message(slave)
+                msg.uid = uid
+                channel.slave_messages.send_message(msg)
+        assert channel.db.get_chat_assoc(slave_uid=slave_uid) == [master_uid]
+    finally:
+        channel.db.remove_chat_assoc(slave_uid=slave_uid)
+
+    lines = [record.getMessage() for record in caplog.records
+             if record.name == "efb_telegram_master.slave_message" and record.levelname == "ERROR"]
+    assert lines == [f"[{uid}] Message from {slave_uid} was not delivered to Telegram chat {master_uid}: {reason}"
+                     for uid in logged]
 
 
 def test_flag_manager_reads_top_level_topic_group(channel):
