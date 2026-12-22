@@ -304,9 +304,7 @@ class SlaveMessageProcessor(LocaleMixin):
                     self._release_pending_slave_message(dedupe_key)
                     return msg
                 if sticker_file:
-                    msg.vendor_specific[qq_sticker.STICKER_KEY] = {
-                        "sticker": sticker_file, "reply_markup": self.build_chat_info_inline_keyboard(
-                            msg, msg_template, self.build_reactions_footer(msg.reactions), None)}
+                    msg.vendor_specific[qq_sticker.STICKER_KEY] = {"sticker": sticker_file}
                     sticker = True
 
             with self._timed_phase(xid, "Dispatch"):
@@ -461,6 +459,10 @@ class SlaveMessageProcessor(LocaleMixin):
         on_db_complete = None
         if dedupe_key is not None:
             on_db_complete = lambda: self._release_pending_slave_message(dedupe_key)
+
+        sticker = (msg.vendor_specific or {}).get(qq_sticker.STICKER_KEY)
+        if sticker:
+            sticker["reply_markup"] = self.build_chat_info_inline_keyboard(msg, msg_template, reactions, reply_markup)
 
         # Type dispatching
         tg_msg: telegram.Message | None
