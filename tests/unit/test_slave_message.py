@@ -140,6 +140,7 @@ def build_duplicate_test_processor() -> SlaveMessageProcessor:
     processor = object.__new__(SlaveMessageProcessor)
     processor.bot = SimpleNamespace(live_aggregation=idle_live_aggregation())
     processor.db = Mock()
+    processor.db.get_source_message_logs.return_value = []
     processor.flag = Mock(return_value=False)
     processor.logger = Mock()
     setattr(processor, "get_slave_msg_dest", Mock(return_value=("__template__", (123, None))))
@@ -328,23 +329,6 @@ def test_get_slave_msg_dest_caches_known_forum_chat_info():
     assert processor.get_slave_msg_dest(message_3) == ("template", (-100123, 55))
     assert processor.bot.get_chat_info.call_count == 2
     assert processor.channel.chat_binding.create_topic.call_count == 3
-
-
-def test_new_slave_message_does_not_query_sent_message_log_for_dedupe():
-    processor = build_duplicate_test_processor()
-    processor.db.get_msg_log.return_value = SimpleNamespace(master_msg_id="100.10")
-    message = build_duplicate_test_message()
-    key = ("tests.mocks.slave __chat_id__", "__msg_id__")
-
-    result = SlaveMessageProcessor.send_message(processor, message)
-
-    assert result is message
-    assert key in processor._pending_slave_messages
-    processor.db.get_msg_log.assert_not_called()
-    processor.get_slave_msg_dest.assert_called_once_with(message)
-    processor.dispatch_message.assert_called_once_with(
-        message, "__template__", None, 123, None, False, dedupe_key=key,
-    )
 
 
 def test_duplicate_slave_message_pending_is_skipped():

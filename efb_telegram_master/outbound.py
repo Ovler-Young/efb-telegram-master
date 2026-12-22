@@ -2066,6 +2066,26 @@ class OutboundQueue:
             ).fetchone()
         return decode_aggregation(row[0]) if row else None
 
+    def single_sources(self) -> dict[int, tuple[str, str]]:
+        """Chat and message ID of each stored row that delivers one slave message on its own."""
+        from .queued_log import decode, decode_aggregation
+        from .utils import chat_id_to_str
+        with self._lock:
+            rows = self.connection.execute(
+                "SELECT id, log_context FROM outbound_queue WHERE log_context IS NOT NULL").fetchall()
+        sources = {}
+        for row_id, payload in rows:
+            try:
+                context = decode_aggregation(payload)
+                if context:
+                    payload = context.get("legacy_context")
+                if payload:
+                    message, _ = decode(payload)
+                    sources[row_id] = (str(chat_id_to_str(chat=message.chat)), str(message.uid))
+            except Exception as error:  # noqa: BLE001 - an unreadable row must not keep the bot from starting
+                logging.getLogger(__name__).warning("Queue row %s does not say which message it is: %s", row_id, error)
+        return sources
+
     def _record_source_cancellation(self, key: tuple, member: SourceMember) -> None:
         from .queued_log import encode_aggregation
         context = encode_aggregation(dict(format_version=1, kind=ContextKind.CANCELLATION, key=tuple(key), member=member))
