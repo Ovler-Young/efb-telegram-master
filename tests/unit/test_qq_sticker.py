@@ -4,6 +4,7 @@ import logging
 import shutil
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -212,18 +213,25 @@ def test_a_marked_picture_with_text_is_sent_with_its_caption_as_today(stickers, 
 
 
 @needs_ffmpeg
+@pytest.mark.parametrize("sender", [None, "700"])
 @pytest.mark.parametrize("aggregation", [False, True])
-def test_a_removed_sticker_says_so_in_its_buttons(stickers, monkeypatch, caplog, aggregation):
+def test_a_removed_sticker_says_so_in_its_buttons(stickers, monkeypatch, caplog, aggregation, sender):
     mark_images(monkeypatch)
-    stickers.manager.channel.flag.config["text_aggregation"] = aggregation
-    send_images(stickers.manager, stickers.handler, ("gif", "Alice", "animation_0.gif"))
-    stickers.manager.edit_message_reply_markup = stickers.manager.transport.edit_message_reply_markup
-    remove(stickers.handler, "gif")
-    while stickers.manager._outbound_queue.has_waiting_rows():
-        complete(stickers.manager)
-    operation, _, markup, _ = stickers.manager.transport.calls[-1]
+    manager, senders = stickers.manager, []
+    manager.channel.flag.config["text_aggregation"] = aggregation
+    manager.sender_id = sender
+    manager.record_queued_success = lambda row, result, selection: senders.append(selection.sender_bot_id)
+    send_images(manager, stickers.handler, ("gif", "Alice", "animation_0.gif"))
+    with ThreadPoolExecutor(1) as executor:  # the edit waits until the queue has sent it
+        removal = executor.submit(remove, stickers.handler, "gif")
+        while not removal.done() or manager._outbound_queue.has_waiting_rows():
+            if manager._outbound_queue.has_waiting_rows():
+                complete(manager)
+        removal.result()
+    operation, _, markup, _ = manager.transport.calls[-1]
     assert operation == "edit_message_reply_markup"
     assert markup.inline_keyboard[-1][0].text == "[message removed]"
+    assert senders == [sender, sender]  # only the bot that sent the sticker can edit it
     assert "Failed to mark" not in caplog.text and "discarded" not in caplog.text
 
 

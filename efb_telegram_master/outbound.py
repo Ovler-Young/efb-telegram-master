@@ -144,7 +144,8 @@ def queued_thread_id(
 
 
 REQUIRED_SENDER_OPERATIONS = frozenset({
-    "edit_message_text", "edit_message_caption", "edit_message_media", "delete_message",
+    "edit_message_text", "edit_message_caption", "edit_message_media", "edit_message_reply_markup",
+    "delete_message",
 })
 SCHEDULER_KEYS = frozenset({"_send_mode", "_slave_id", "_required_sender_bot_id"})
 _DIRECT_MEDIA_ARGUMENTS = {
