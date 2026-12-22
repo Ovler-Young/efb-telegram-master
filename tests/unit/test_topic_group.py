@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from telegram import Update
+from telegram.error import BadRequest
 
 from ehforwarderbot import Message
 from ehforwarderbot.types import ChatID
@@ -69,6 +70,25 @@ def test_get_slave_msg_dest_uses_topic_group(channel, slave):
         slave_uid=utils.chat_id_to_str(chat=slave.chat_with_alias),
         telegram_chat_id=topic_group,
     )
+
+
+def test_message_to_a_missing_linked_chat_is_logged_and_keeps_the_link(channel, slave, caplog):
+    slave_uid = utils.chat_id_to_str(chat=slave.chat_with_alias)
+    master_uid = utils.chat_id_to_str(channel.channel_id, ChatID("-100500005"))
+    channel.db.add_chat_assoc(master_uid, slave_uid)
+
+    try:
+        with patch.object(channel.bot_manager, "get_chat_info", side_effect=BadRequest("Chat not found")), \
+             patch.object(channel, "topic_group", TelegramChatID(30003)):
+            channel.slave_messages.send_message(_build_slave_message(slave))
+        assert channel.db.get_chat_assoc(slave_uid=slave_uid) == [master_uid]
+    finally:
+        channel.db.remove_chat_assoc(slave_uid=slave_uid)
+
+    [line] = [record.getMessage() for record in caplog.records
+              if record.name == "efb_telegram_master.slave_message" and record.levelname == "ERROR"]
+    assert line == (f"[topic-group-test] Message from {slave_uid} was not delivered "
+                    f"to Telegram chat {master_uid}: Chat not found")
 
 
 def test_flag_manager_reads_top_level_topic_group(channel):

@@ -382,6 +382,12 @@ class SlaveMessageProcessor(LocaleMixin):
                             topic_chat_id=tg_dest,
                             message_thread_id=thread_id,
                         )
+                else:
+                    # No tg_dest yet: looking up the linked chat, or else the topic group, failed.
+                    tg_chat = tg_dest or (self.db.get_chat_assoc(slave_uid=slave_origin_uid)
+                                          or [self.channel.topic_group])[0]
+                    self.logger.error("[%s] Message from %s was not delivered to Telegram chat %s: %s",
+                                      xid, slave_origin_uid, tg_chat, e.message)
             else:
                 self.logger.error("Error occurred while processing message from slave channel.\nMessage: %s\n%s\n%s",
                               repr(msg), repr(e), traceback.format_exc())
