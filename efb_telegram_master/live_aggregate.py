@@ -485,7 +485,7 @@ class LiveTextAggregation:
                         "Deferred source update requires its confirmed container.")
                 context["container_id"] = resolved[0].master_msg_id
             log = self.manager.channel.db.get_msg_log(master_msg_id=context["container_id"])
-            children = copy.deepcopy(log.aggregate["children"])
+            children, apart = copy.deepcopy(log.aggregate["children"]), None
             updates = {member_identity(member): member for member in context["updates"]}
             for index, previous in enumerate(children):
                 update = updates.get(member_identity(previous))
@@ -494,6 +494,12 @@ class LiveTextAggregation:
                     if update["status"] == MemberStatus.REMOVED and shown_media(previous, member_message(previous)):
                         # Only the delivered member has the file ID.
                         children[index]["snapshot"] = previous["snapshot"]
+                    if (update["status"] == MemberStatus.ACTIVE and log.aggregate.get("caption")
+                            and not self.fits(children, updating=True, confirmed=log.aggregate)):
+                        # The message took this change before it became a photo, which has no room for it.
+                        children[index], apart = previous, update
+            if apart:
+                return self._send_apart(row, context, log.master_msg_id, apart, selection)
             if not self.fits(children, updating=True, confirmed=log.aggregate):
                 raise IllegalAggregationTransitionError(
                     row.id, context["kind"], "materialize",
@@ -554,6 +560,27 @@ class LiveTextAggregation:
         if can_edit:
             self.container_tails[f"{context['key'][1]}.{base['message_id']}"] = row.id
         return result
+
+    def _send_apart(self, row, context, container_id, member, selection):
+        """Send a changed member as a message of its own, and queue the other changes of the row behind it."""
+        key = context["key"]
+        others = [update for update in context["updates"] if update is not member]
+        if others:
+            self.queue.enqueue_many([QueueRequest("edit_message_text", (), {
+                "chat_id": key[1], "message_id": int(container_id.rsplit(".", 1)[1]), "text": "",
+                "_required_sender_bot_id": selection.sender_bot_id or "__main__",
+            }, encode_aggregation({**context, "updates": others}), predecessor_id=row.id)], self.manager._queue_operation)
+        self.close(key, CloseReason.INDEPENDENT_DELIVERY)
+        rendered = render_members([member], admin_id=self.admin_id, history=True)
+        member.pop("media", None)
+        kwargs = dict(chat_id=key[1], text=rendered.html, parse_mode="HTML", disable_notification=True)
+        if key[2] is not None:
+            kwargs["message_thread_id"] = int(key[2])
+        if rendered.media:
+            kwargs[RICH_MEDIA_KEY] = [_INPUT_MEDIA[kind](file) for kind, file in rendered.media]
+        frozen = dict(format_version=1, kind=ContextKind.REDIRECT, key=key, member=member, message=member_message(member),
+                      old_container_id=container_id, generation=context["generation"], members=[], handoff=False, frozen=True)
+        return self.queue.materialize_aggregation(row.id, "send_message", kwargs, encode_aggregation(frozen), selection)
 
     def _image_base(self, context):
         lead = context["lead"]

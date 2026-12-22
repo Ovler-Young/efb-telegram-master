@@ -207,6 +207,30 @@ def test_a_second_picture_for_a_photo_with_a_caption_is_a_message_of_its_own(run
     assert MsgLog.get(MsgLog.master_msg_id == "-100.9").file_id == "b"
 
 
+@pytest.mark.parametrize("contents, first_change, later_changes, expected", [
+    (("one", "a.png", "missing"), None, {"m_2": "b.png"}, ["photo a.png: one\n[message moved]", "photo b.png: Alice:"]),
+    (("missing", "missing"), None, {"m": "a.png", "m_1": "b.png"},
+     ["photo a.png: [message moved]", "photo b.png: Alice:"]),
+    (("missing", "missing", "two"), ("m", "a.png"), {"m_1": "b.png", "m_2": "three"},
+     ["photo a.png: [message moved]\nthree", "photo b.png: Alice:"]),
+    (("one", "a.png"), None, {"m": "x" * 1500}, ["photo a.png: [message moved]", "Alice:\n" + "x" * 1500]),
+])
+def test_a_change_is_not_lost_while_the_message_becomes_a_photo(
+        runtime, shown, contents, first_change, later_changes, expected):  # noqa: F811
+    slave_messages, scheduler = processor(runtime), runtime._outbound_scheduler
+    send(slave_messages, "m", *contents)
+    if first_change:
+        drain(runtime)
+        change(slave_messages, *first_change)
+    scheduler.dispatch_once()
+    next(iter(scheduler.in_flight.values())).future.result(timeout=2)
+    for uid, content in later_changes.items():
+        change(slave_messages, uid, content)
+    scheduler.harvest_completed()
+    drain(runtime)
+    assert [body(message) for message in shown.values()] == expected
+
+
 def test_a_text_and_a_repeated_picture_join_the_message(runtime, shown):  # noqa: F811
     runtime.channel.flag.config["text_aggregation"] = True
     slave_messages = processor(runtime)
