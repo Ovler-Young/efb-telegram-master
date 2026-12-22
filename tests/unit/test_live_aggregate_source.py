@@ -1194,11 +1194,13 @@ def test_a_repeated_picture_delivered_again_after_a_restart_stays_one_line(runti
 
 
 @pytest.mark.parametrize("restarted", [False, True])
-@pytest.mark.parametrize("send, failure", [
-    (send_picture, "refused"), (send_picture, "no answer"), (send_picture, "unreadable"),
-    (send_private_text, "refused"), (send_private_text, "no answer"),
+@pytest.mark.parametrize("send, failure, text_after", [
+    (send_picture, "refused", False), (send_picture, "no answer", False), (send_picture, "unreadable", False),
+    (send_picture, "refused", True),
+    (send_private_text, "refused", False), (send_private_text, "no answer", False),
 ])
-def test_a_message_held_in_the_queue_is_sent_when_delivered_again(runtime, make_queue, send, failure, restarted):
+def test_a_message_held_in_the_queue_is_sent_when_delivered_again(
+        runtime, make_queue, send, failure, text_after, restarted):
     manager = runtime
     manager.channel.flag.config["text_aggregation"] = True
     handler = processor(manager)
@@ -1216,13 +1218,19 @@ def test_a_message_held_in_the_queue_is_sent_when_delivered_again(runtime, make_
         scheduler.harvest_completed()
     (held,), = queue.connection.execute("SELECT delivery_hold FROM outbound_queue").fetchall()
     assert held
+    if text_after:
+        text = source("text", "nice")
+        text.chat.members.append(text.author)
+        handler.send_message(text)
+        drain(manager)
     if restarted:
         restart(manager, make_queue=make_queue)
         handler = processor(manager)
     for _ in range(2):
         send(manager, handler, "one")
         drain(manager)
-    assert [call[0] for call in manager.transport.calls] == ["send_photo" if send is send_picture else "send_message"]
+    expected = ["send_photo" if send is send_picture else "send_message"]
+    assert [call[0] for call in manager.transport.calls] == ["send_message"] * text_after + expected
 
 
 def test_an_edit_of_a_message_sent_before_a_restart_goes_through(runtime, make_queue):
