@@ -346,7 +346,7 @@ class SlaveMessageProcessor(LocaleMixin):
                     self._release_pending_slave_message(dedupe_key)
                     return msg
                 if sticker_file:
-                    msg.vendor_specific[qq_sticker.STICKER_KEY] = sticker_file
+                    msg.vendor_specific[qq_sticker.STICKER_KEY] = {"sticker": sticker_file}
                     sticker = True
 
             with self._timed_phase(xid, "Dispatch"):
@@ -506,13 +506,13 @@ class SlaveMessageProcessor(LocaleMixin):
         if dedupe_key is not None:
             on_db_complete = lambda: self._release_pending_slave_message(dedupe_key)
 
+        sticker = (msg.vendor_specific or {}).get(qq_sticker.STICKER_KEY)
+        if sticker:
+            sticker["reply_markup"] = self.build_chat_info_inline_keyboard(msg, msg_template, reactions, reply_markup)
+
         # Type dispatching
         tg_msg: telegram.Message | None
-        sticker_file = (msg.vendor_specific or {}).get(qq_sticker.STICKER_KEY)
-        if sticker_file:
-            tg_msg = self.slave_message_qq_sticker(msg, sticker_file, tg_dest, thread_id, msg_template, reactions,
-                                                   target_msg_id, reply_markup, silent, on_db_complete=on_db_complete)
-        elif msg.type == MsgType.Text:
+        if msg.type == MsgType.Text:
             tg_msg = self.slave_message_text(msg, tg_dest, thread_id, msg_template, reactions, old_msg_id, target_msg_id,
                                              reply_markup, silent, on_db_complete=on_db_complete)
         elif msg.type == MsgType.Link:
@@ -802,6 +802,10 @@ class SlaveMessageProcessor(LocaleMixin):
             '_send_mode': send_mode,
             '_slave_id': utils.chat_id_to_str(chat=msg.chat),
         }
+        # A send with a fixed mode is a notice in place of the picture, not the picture.
+        sticker = (msg.vendor_specific or {}).get(qq_sticker.STICKER_KEY) if mode is None else None
+        if sticker is not None:
+            kwargs[qq_sticker.STICKER_KEY] = sticker
         if on_complete is not self._NO_DB_CALLBACK:
             db_on_complete = cast(Optional[Callable[[], None]], on_complete)
             kwargs['_queued_db_log_context'] = QueuedDbLogContext(
@@ -1331,25 +1335,6 @@ class SlaveMessageProcessor(LocaleMixin):
             if msg.file and not msg.file.closed:
                 msg.file.close()
             self._cleanup_pending_local_api_files()
-
-    def slave_message_qq_sticker(self, msg: Message, sticker: str | InputFile, tg_dest: TelegramChatID,
-                                 thread_id: TelegramTopicID | None, msg_template: str, reactions: str,
-                                 target_msg_id: TelegramMessageID | None,
-                                 reply_markup: InlineKeyboardMarkup | None, silent: bool,
-                                 on_db_complete: Callable[[], None] | None = None) -> telegram.Message:
-        """Send a QQ sticker picture as a sticker: by the file ID of its sticker in a set, which any bot
-        can send, or as a sticker file that the sending bot uploads."""
-        try:
-            return self.bot.send_sticker(tg_dest, sticker,
-                                         reply_markup=self.build_chat_info_inline_keyboard(
-                                             msg, msg_template, reactions, reply_markup),
-                                         message_thread_id=thread_id,
-                                         reply_to_message_id=target_msg_id,
-                                         disable_notification=silent,
-                                         **self._make_send_kwargs(msg, on_complete=on_db_complete))
-        finally:
-            if msg.file is not None:
-                msg.file.close()
 
     @staticmethod
     def build_chat_info_inline_keyboard(msg: Message, msg_template: str, reactions: str,

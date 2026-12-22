@@ -1063,14 +1063,14 @@ Development notes (CI and tooling)
   remote chat shows as a sticker. ETM then sends it as a Telegram sticker:
   a still picture as a WEBP, an animated GIF as a video sticker (played up to
   1.5 times faster to fit Telegram's 3 seconds). The first copy of a picture is
-  uploaded as a sticker by the bot that sends it. The second copy is added to a
-  sticker set of the main bot, owned by the first admin and named
-  ``qq_stickers[_<n>]_by_<bot username>``; every later copy is sent with the
-  file ID of that sticker, so no bot uploads the picture again. While no set
-  can be written, stickers are sent without a set and a later copy tries
-  again. Pictures that cannot become a sticker are sent as before. Each
-  picture is saved by its SHA-256 in the ``qqstickercache`` table; a deleted
-  set must also have its rows deleted there, or its stickers cannot be sent.
+  uploaded as a sticker by the bot that sends it. The second copy is sent the
+  same way and also added to a sticker set of the main bot, owned by the first
+  admin and named ``qq_stickers[_<n>]_by_<bot username>``; every later copy is
+  sent with the file ID of that sticker, so no bot uploads the picture again.
+  While no set can be written, a later copy tries again. Pictures that cannot
+  become a sticker, or whose sticker Telegram refuses, are sent as before. Each
+  picture is saved by its SHA-256 in the ``qqstickercache`` table; a deleted set
+  must also have its rows deleted there, or its stickers are sent as pictures.
 
 License
 -------

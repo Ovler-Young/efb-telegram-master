@@ -107,6 +107,8 @@ def transport_definitely_not_sent(error: BaseException) -> bool:
 
 HISTORY_REPLAY_KEY = "_history_replay"
 SUPPLEMENTAL_KEY = "_full_content_attachment"
+# The picture a queued sticker was made from, as ``(operation, args, kwargs)``: sent if Telegram refuses the sticker.
+STICKER_PICTURE_KEY = "_sticker_picture"
 HISTORY_SOURCE_PREFIX = "__history__:"
 
 
@@ -1890,6 +1892,7 @@ class OutboundQueue:
                 request.operation, request.kwargs
             )
             supplement = telegram_kwargs.pop(SUPPLEMENTAL_KEY, False)
+            picture = telegram_kwargs.pop(STICKER_PICTURE_KEY, None)
             history_replay = telegram_kwargs.pop(HISTORY_REPLAY_KEY, None)
             if history_replay is not None and not isinstance(history_replay, dict):
                 raise QueueEnqueueError("History replay metadata must be a mapping.")
@@ -1910,6 +1913,10 @@ class OutboundQueue:
                 telegram_kwargs[HISTORY_REPLAY_KEY] = history_replay
             if supplement:
                 telegram_kwargs[SUPPLEMENTAL_KEY] = True
+            if picture is not None:
+                picture_operation, picture_args, picture_kwargs = picture
+                telegram_kwargs[STICKER_PICTURE_KEY] = (picture_operation, *self._normalize_direct_media(
+                    picture_operation, picture_args, picture_kwargs, cleanup_files, created_media))
             payload = self.encode_payload(telegram_args, telegram_kwargs)
             if request.log_context is not None and not isinstance(request.log_context, bytes):
                 raise QueueEnqueueError("Queued log context must be bytes when supplied.")
