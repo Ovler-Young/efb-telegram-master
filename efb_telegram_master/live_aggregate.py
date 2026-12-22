@@ -196,6 +196,11 @@ class LiveTextAggregation:
                 self.close(old_key, CloseReason.ROUTE_CHANGED)
         return prior_tail
 
+    def is_queued(self, identity) -> bool:
+        """Whether a queued row is going to deliver this source; a held row is not."""
+        row_id = self.pending_sources.get(identity)
+        return row_id is not None and not self.queue.held(row_id)
+
     def append(self, key, member, *, silent=False):
         """Return False only when this single source needs independent delivery."""
         key = tuple(key)
@@ -206,7 +211,7 @@ class LiveTextAggregation:
                 raise SchedulerStoppedError("Outbound scheduler stopped.")
             if self.queue.cancelled_source(identity):
                 return True
-            if identity in self.pending_sources:
+            if self.is_queued(identity):
                 pending = self.queue.aggregation_context(self.pending_sources[identity])
                 if pending and tuple(decode_aggregation(pending)["key"]) == key:
                     return True
@@ -294,7 +299,7 @@ class LiveTextAggregation:
         with self.scheduler._lock:
             stream = self.streams.get(tuple(key))
             idle = float(self.manager.channel.flag("text_aggregation_idle_seconds"))
-            return bool(stream and digest == stream.digest
+            return bool(stream and digest == stream.digest and not self.queue.held(stream.tail)
                         and member["received_time"].timestamp() - stream.last_new < idle
                         and self.append(key, member, silent=silent))
 

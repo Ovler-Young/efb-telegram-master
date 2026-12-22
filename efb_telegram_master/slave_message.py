@@ -318,7 +318,7 @@ class SlaveMessageProcessor(LocaleMixin):
                 self._release_pending_slave_message(dedupe_key)
                 return msg
 
-            if dedupe_key is not None and (dedupe_key in aggregation.pending_sources
+            if dedupe_key is not None and (aggregation.is_queued(dedupe_key)
                                            or self._already_delivered(msg, dedupe_key)):
                 self.logger.info("[%s] Slave message was delivered before; skipping.", xid)
                 self._release_pending_slave_message(dedupe_key)

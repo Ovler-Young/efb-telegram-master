@@ -6,7 +6,7 @@ import datetime
 from pathlib import Path
 
 import pytest
-from telegram.error import BadRequest, NetworkError
+from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram import Animation, Document, Message, Chat, MessageEntity, PhotoSize, Sticker
 from ehforwarderbot import MsgType, Channel
 from ehforwarderbot.chat import ChatMember, GroupChat, PrivateChat, SystemChat
@@ -1174,6 +1174,38 @@ def test_a_repeated_picture_delivered_again_after_a_restart_stays_one_line(runti
     send_picture(manager, processor(manager), "again", "Bob")
     drain(manager)
     assert [call[0] for call in manager.transport.calls].count("send_photo") == 1
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("send, failure", [
+    (send_picture, "refused"), (send_picture, "no answer"), (send_picture, "unreadable"),
+    (send_private_text, "refused"), (send_private_text, "no answer"),
+])
+def test_a_message_held_in_the_queue_is_sent_when_delivered_again(runtime, make_queue, send, failure, restarted):
+    manager = runtime
+    manager.channel.flag.config["text_aggregation"] = True
+    handler = processor(manager)
+    send(manager, handler, "one")
+    queue, scheduler = manager._outbound_queue, manager._outbound_scheduler
+    tried_once(queue)
+    if failure == "unreadable":
+        with queue.connection:
+            queue.connection.execute("UPDATE outbound_queue SET payload=?", (b"unreadable",))
+    fail = Mock(side_effect=BadRequest("refused") if failure == "refused" else TimedOut())
+    with patch.multiple(manager.transport, send_photo=fail, send_message=fail):
+        scheduler.dispatch_once()
+        for submitted in scheduler.in_flight.values():
+            submitted.future.exception(timeout=2)
+        scheduler.harvest_completed()
+    (held,), = queue.connection.execute("SELECT delivery_hold FROM outbound_queue").fetchall()
+    assert held
+    if restarted:
+        restart(manager, make_queue=make_queue)
+        handler = processor(manager)
+    for _ in range(2):
+        send(manager, handler, "one")
+        drain(manager)
+    assert [call[0] for call in manager.transport.calls] == ["send_photo" if send is send_picture else "send_message"]
 
 
 def test_an_edit_of_a_message_sent_before_a_restart_goes_through(runtime, make_queue):
