@@ -1,4 +1,5 @@
 import copy
+import pickle
 import threading
 from types import SimpleNamespace
 from unittest.mock import patch, Mock
@@ -14,10 +15,13 @@ from ehforwarderbot.status import MessageRemoval
 from ehforwarderbot.message import LinkAttribute, MessageCommand, MessageCommands
 
 from efb_telegram_master.aggregate import MemberStatus, make_aggregate, make_source_member, member_message, utf16_length
+from efb_telegram_master.bot_manager import SendReceipt
 from efb_telegram_master.db import MsgLog
 from efb_telegram_master.live_aggregate import LiveTextAggregation
 from efb_telegram_master.msg_type import TGMsgType
-from efb_telegram_master.outbound import MissingQueuedExternalMediaError, OutboundQueueScheduler, QueueRequest
+from efb_telegram_master.outbound import (
+    MissingQueuedExternalMediaError, OutboundQueueScheduler, QueueRequest, RequiredSenderUnavailableError,
+)
 from efb_telegram_master.qq_sticker import VENDOR_KEY
 from efb_telegram_master.queued_log import decode_aggregation
 from efb_telegram_master.slave_message import SlaveMessageProcessor
@@ -1013,6 +1017,117 @@ def test_text_after_a_photo_joins_its_caption_and_follows_edits_and_removal(runt
     assert manager.transport.calls[2][2].endswith("\nedited text")
     assert manager.transport.calls[3][2].endswith("\n<s>edited text</s>")
     assert MsgLog.select().count() == 1
+
+
+def fill(handler, uid, kind=MsgType.Image):
+    message = source(uid, "")
+    message.chat.members.append(message.author)
+    message.type, message.edit, message.edit_media = kind, True, True
+    message.path = Path(__file__).parent.parent / "mocks" / "A.png"
+    message.file, message.filename = message.path.open("rb"), "picture.gif"
+    message.vendor_specific = {SlaveMessageProcessor.PICTURE_FILL_VENDOR_KEY: True}
+    handler.send_message(message)
+    assert message.file.closed
+
+
+def accept_media_edits(manager, error=None):
+    """Let Telegram replace a text with a picture, or refuse it with ``error``."""
+    transport = manager.transport
+
+    def edit_message_media(media, chat_id, message_id, reply_markup, _sender_bot_id):
+        transport.calls.append(("edit_message_media", chat_id, media.caption, _sender_bot_id))
+        if error:
+            raise error
+        old = transport.messages[message_id]
+        transport.messages[message_id] = Message(
+            message_id, old.date, old.chat, photo=[PhotoSize("photo-file", "photo-unique", 100, 100)])
+        return SendReceipt(transport.messages[message_id], sender_bot_id=_sender_bot_id)
+
+    manager.edit_message_media = edit_message_media
+
+
+def test_fill_turns_a_merged_text_into_a_picture_that_edits_and_removal_still_follow(runtime):
+    manager = runtime
+    handler = processor(manager)
+    append(manager, "one", 1, "first <body>")
+    append(manager, "two", 1.1, "[picture missing]")
+    complete(manager)
+    accept_media_edits(manager)
+    before = MsgLog.get()
+    fill(handler, "two")
+    assert [call[0] for call in manager.transport.calls] == ["send_message", "edit_message_media"]
+    assert manager.transport.calls[1][2] == manager.transport.calls[0][2]
+    row = MsgLog.get()
+    assert (row.msg_type, row.media_type, row.file_id, row.file_unique_id, row.mime) == (
+        "Image", "Photo", "photo-file", "photo-unique", "image/jpeg")
+    assert row.text == before.text and row.aggregate["children"] == before.aggregate["children"]
+    # A second fill finds a picture and changes nothing.
+    fill(handler, "two")
+    assert len(manager.transport.calls) == 2
+    remove(handler, "one")
+    complete(manager)
+    assert manager.transport.calls[2][0] == "edit_message_caption"
+    assert "<s>first &lt;body&gt;</s>" in manager.transport.calls[2][2]
+    assert manager.transport.calls[2][2].endswith("[picture missing]")
+
+
+def test_fill_keeps_what_a_merged_text_said_when_it_would_be_rendered_differently_now(runtime):
+    manager = runtime
+    append(manager, "one", 1, "a < b")
+    complete(manager)
+    row = MsgLog.get()
+    aggregate = row.aggregate
+    aggregate["confirmed_text"] = "Alice 08:00 AM:\na < b"
+    row.pickle = pickle.dumps({"aggregate": aggregate})
+    row.save()
+    accept_media_edits(manager)
+    fill(processor(manager), "one")
+    assert manager.transport.calls[-1][:3] == ("edit_message_media", -100, "Alice 08:00 AM:\na &lt; b")
+
+
+def test_fill_of_a_single_text_finds_its_bot_and_keeps_text_and_buttons(runtime):
+    manager = runtime
+    handler = processor(manager)
+    original = source("single", "saved <body>")
+    original.commands = MessageCommands([MessageCommand("Retry", "retry")])
+    receipt = Message(88, datetime.datetime.now(datetime.timezone.utc), Chat(-100, "supergroup"), text="saved")
+    manager.channel.db.add_or_update_message_log(original, receipt)
+    manager.bot_pool = SimpleNamespace(bots=[SimpleNamespace(bot_id=1), SimpleNamespace(bot_id=2)])
+    attempts = []
+
+    def edit_message_media(media, _sender_bot_id=None, **kwargs):
+        # Telegram shows a GIF as an animation only if its name says so.
+        assert media.media.filename == "picture.gif"
+        attempts.append((_sender_bot_id, media.caption, kwargs["reply_markup"].inline_keyboard[0][0].text))
+        if _sender_bot_id == "1":
+            raise RequiredSenderUnavailableError("required_sender_unavailable")
+        if _sender_bot_id is None:
+            raise BadRequest("Message to edit not found")
+        animation = Animation("gif-file", "gif-unique", 10, 10, 1, mime_type="video/mp4")
+        return SendReceipt(Message(88, receipt.date, receipt.chat, animation=animation), sender_bot_id="2")
+
+    manager.edit_message_media = edit_message_media
+    fill(handler, "single", MsgType.Animation)
+    fill(handler, "single", MsgType.Animation)
+    assert attempts == [(sender, "Alice:\nsaved &lt;body&gt;", "Retry") for sender in (None, "1", "2")]
+    row = MsgLog.get()
+    assert (row.msg_type, row.media_type, row.file_id, row.sender_bot_id, row.text) == (
+        "Animation", "Animation", "gif-file", "2", "saved <body>")
+    assert row.build_etm_msg(manager.channel.chat_manager).commands[0].name == "Retry"
+    assert not manager.transport.calls
+
+
+def test_refused_fill_leaves_the_text_message_and_sends_nothing(runtime, caplog):
+    manager = runtime
+    append(manager, "one", 1)
+    complete(manager)
+    before = MsgLog.get()
+    accept_media_edits(manager, BadRequest("Message caption is too long"))
+    fill(processor(manager), "one")
+    assert [call[0] for call in manager.transport.calls] == ["send_message", "edit_message_media"]
+    row = MsgLog.get()
+    assert (row.msg_type, row.file_id, bytes(row.pickle)) == ("Text", None, bytes(before.pickle))
+    assert "stays as it is: Message caption is too long" in caplog.text
 
 
 @pytest.mark.parametrize("case", ["idle", "restart"])

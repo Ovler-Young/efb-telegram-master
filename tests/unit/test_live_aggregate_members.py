@@ -120,6 +120,10 @@ def test_confirmed_utf16_quote_is_unique_and_ambiguities_choose(handler):
         handler.msg(incoming(target, quote=quote), SimpleNamespace())
         assert len(handler.sent) == sent_count
         assert handler.notices[-1].reply_markup
+    # The same text as a picture's caption can be quoted too.
+    captioned = Message(target.message_id, target.date, target.chat, caption=target.text)
+    handler.msg(incoming(captioned, quote=TextQuote('uniquely', position)), SimpleNamespace())
+    assert handler.sent.pop().target.uid == 'source-1'
     # A quote still present in an older Telegram snapshot must use selection.
     old = Message(target.message_id, target.date, target.chat, text=target.text + '\nolder snapshot')
     handler.msg(incoming(old, quote=TextQuote('uniquely', position)), SimpleNamespace())

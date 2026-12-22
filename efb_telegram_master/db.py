@@ -223,6 +223,11 @@ class MsgLog(BaseModel):
     def source_member(self) -> Optional[SourceMember]:
         return self._misc().get("source_member")
 
+    @property
+    def filled(self) -> bool:
+        """Whether this was a text message until its missing picture was put into it."""
+        return self._misc().get("filled", False)
+
     def build_source_member(self, member: SourceMember, chat_manager: ChatObjectCacheManager) -> ETMMsg:
         """Restore a selected real source without treating the container as a source."""
         def restore_chat(identity):
@@ -1213,6 +1218,23 @@ class DatabaseManager:
             old.pickle = pickle.dumps(misc, protocol=5)
             old.save(only=[MsgLog.pickle])
             return replacement
+
+    @observe_database_method("fill_text_message")
+    def fill_text_message(self, master_msg_id: str, picture: ETMMsg, sender_bot_id: str | None) -> None:
+        """Record the picture a text message was turned into; its text, members and other saved data stay."""
+        with database.atomic(*(() if isinstance(database.obj, PostgresqlDatabase) else ("IMMEDIATE",))):
+            row = self._locked_message_log(master_msg_id)
+            assert row is not None
+            misc = {**row._misc(), "filled": True}
+            misc.pop("file_bot_id", None)
+            if row.aggregate:
+                misc["aggregate"] = {**row.aggregate, "caption": True, "revision": row.aggregate["revision"] + 1}
+            row.pickle = pickle.dumps(misc, protocol=5)
+            row.msg_type, row.media_type = picture.type.name, picture.type_telegram.value
+            row.file_id, row.file_unique_id, row.mime = picture.file_id, picture.file_unique_id, picture.mime
+            row.sender_bot_id = sender_bot_id
+            row.save(only=[MsgLog.pickle, MsgLog.msg_type, MsgLog.media_type, MsgLog.file_id, MsgLog.file_unique_id,
+                           MsgLog.mime, MsgLog.sender_bot_id])
 
     @observe_database_method("get_container_members")
     def get_container_members(self, master_msg_id: str) -> List[SourceMember]:

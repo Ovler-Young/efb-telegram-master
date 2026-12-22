@@ -44,11 +44,12 @@ from .chat_destination_cache import ChatDestinationCache
 from .chat_object_cache import ChatObjectCacheManager
 from .commands import ETMCommandMsgStorage
 from .constants import Emoji
-from .custom_emoji import AuthorEmojiHeader, DatedHeader, UserEmoji, body_custom_emoji, custom_emoji_tag
+from .custom_emoji import AuthorEmojiHeader, DatedHeader, UserEmoji, body_custom_emoji, custom_emoji_tag, \
+    strip_custom_emoji_tag
 from .locale_mixin import LocaleMixin
 from .message import ETMMsg
 from .msg_type import get_msg_type
-from .outbound import RequiredSenderUnavailableError
+from .outbound import RequiredSenderUnavailableError, SenderSelection
 from .ptb_compat import sync_reply_text
 from .utils import TelegramChatID, TelegramTopicID, TelegramMessageID, OldMsgID, link_text, removal_edit
 
@@ -65,6 +66,8 @@ class SlaveMessageProcessor(LocaleMixin):
     REACTION_DB_WAIT_INTERVAL = 0.05
     REMOTE_IMAGE_URL_VENDOR_KEY = "blueset.telegram.image_url"
     SOURCE_TIME_VENDOR_KEY = "blueset.telegram.source_time"
+    PICTURE_FILL_VENDOR_KEY = "qqimg_fill"
+    """Set by the QQ image middleware on a picture that was missing when its message was sent."""
     FORUM_CHAT_CACHE_TTL = 3600
     NOT_OWN_MEDIA_ERRORS = ("Message to edit not found", "Message media can't be edited")
     """Telegram's answers to a bot that edits the media of another bot's message: the second one is
@@ -294,7 +297,8 @@ class SlaveMessageProcessor(LocaleMixin):
                     and aggregation.queue.cancelled_source((slave_origin_uid, str(msg.uid)))):
                 self._release_pending_slave_message(dedupe_key)
                 return msg
-            if msg.edit and self._aggregate_source_edit(aggregation, key, msg, msg_template, silent):
+            if msg.edit and (self._fill_text_message(key, msg, msg_template)
+                             or self._aggregate_source_edit(aggregation, key, msg, msg_template, silent)):
                 return msg
             aggregated = (self.flag("text_aggregation") and not msg.edit and not msg.commands
                           and self.flag.allows_text_aggregation(
@@ -422,6 +426,85 @@ class SlaveMessageProcessor(LocaleMixin):
                 self.logger.error("Error occurred while processing message from slave channel.\nMessage: %s\n%s\n%s",
                               repr(msg), repr(e), traceback.format_exc())
         return msg
+
+    def _fill_text_message(self, key: tuple[str, int, str | None], msg: Message, msg_template: str) -> bool:
+        """Turn a text message into the picture it reported missing, with its whole text as the caption.
+
+        Returns whether ``msg`` is such a picture. If the message shows a picture already, or Telegram
+        refuses the edit, the message stays as it is and nothing is sent.
+        """
+        from .aggregate import member_identity, member_message, render_members
+        if not (msg.edit_media and msg.type in (MsgType.Image, MsgType.Animation)
+                and (msg.vendor_specific or {}).get(self.PICTURE_FILL_VENDOR_KEY)):
+            return False
+        identity = key[0], str(msg.uid)
+        resolved = self.db.resolve_source_member(*identity, str(key[1]), key[2])
+        log = resolved[0] if resolved else next(iter(self.db.get_source_message_logs(*identity)), None)
+        if log is None:
+            return False
+        aggregate = log.aggregate
+        if aggregate:
+            member = next(child for child in aggregate["children"] if member_identity(child) == identity)
+            if member_message(member).type != MsgType.Text:
+                return False
+        elif log.msg_type != MsgType.Text.name and not log.filled:
+            return False
+
+        assert msg.file is not None and msg.path is not None
+        try:
+            if log.msg_type != MsgType.Text.name:
+                self.logger.warning("[%s] Message %s shows a picture already; nothing is changed.",
+                                    msg.uid, log.master_msg_id)
+                return True
+            reply_markup = None
+            if aggregate:
+                live = self.bot.live_aggregation
+                rendered = render_members(aggregate["children"], admin_id=live.admin_id,
+                                          display_timezone=live.display_timezone, confirmed=aggregate,
+                                          author_emoji=self.channel.custom_emoji.lookup)
+                # A message rendered by an earlier version may read differently now: keep what it says.
+                caption = (rendered.html if rendered.text == aggregate["confirmed_text"]
+                           else html.escape(aggregate["confirmed_text"]))
+            else:
+                source = log.build_etm_msg(self.chat_manager, recur=False)
+                caption = self.bot._affix_queued_content(
+                    self.html_substitutions(source, wechat_quote=self.flag("wechat_quote_reply")),
+                    msg_template, self.build_reactions_footer(source.reactions), "HTML")
+                if source.commands:
+                    reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton(command.name, callback_data=str(index))]
+                                                         for index, command in enumerate(source.commands)])
+            chat_id, message_id = utils.message_id_str_to_id(
+                utils.TgChatMsgIDStr(log.master_msg_id_alt or log.master_msg_id))
+            media_type = InputMediaPhoto if msg.type == MsgType.Image else InputMediaAnimation
+            pool = self.bot.bot_pool
+            # The saved sender may be missing or wrong, and only the bot that sent a message can edit it.
+            senders = list(dict.fromkeys([log.sender_bot_id, None, *(str(bot.bot_id) for bot in (pool.bots if pool else ()))]))
+            for sender in senders:
+                emoji = self.bot._sender_can_send_custom_emoji(SenderSelection(None, sender))
+                msg.file.seek(0)
+                media = media_type(self.process_file_obj(msg.file, msg.path, msg.filename),
+                                   caption=caption if emoji else strip_custom_emoji_tag(caption), parse_mode="HTML",
+                                   filename=msg.filename)
+                try:
+                    sent = self.bot.edit_message_media(chat_id=chat_id, message_id=message_id, media=media,
+                                                       reply_markup=reply_markup, _sender_bot_id=sender)
+                    break
+                except (RequiredSenderUnavailableError, telegram.error.BadRequest) as e:
+                    if sender == senders[-1] or (isinstance(e, telegram.error.BadRequest)
+                                                 and e.message not in self.NOT_OWN_MEDIA_ERRORS):
+                        raise
+        except (RequiredSenderUnavailableError, TelegramError) as e:
+            self.logger.warning("[%s] Text message %s was not turned into its picture and stays as it is: %s",
+                                msg.uid, log.master_msg_id, e)
+            return True
+        finally:
+            msg.file.close()
+            self._cleanup_pending_local_api_files()
+        picture = ETMMsg.from_efbmsg(msg, self.chat_manager)
+        picture.type_telegram = get_msg_type(sent)
+        picture.put_telegram_file(sent)
+        self.db.fill_text_message(log.master_msg_id, picture, sent.sender_bot_id)
+        return True
 
     def _aggregate_source_edit(self, aggregation, key, msg, msg_template, silent):
         from .aggregate import (
