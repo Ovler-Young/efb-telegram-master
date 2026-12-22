@@ -41,7 +41,7 @@ from .aggregation_states import (
     ContextKind, ContextState, context_state,
 )
 from .delivery_states import (
-    FAILED_ATTEMPTS_LIMIT, QUEUED, SENT_PENDING, Event, HoldKind, RowState, backing_off_sql,
+    FAILED_ATTEMPTS_LIMIT, HELD_STATES, QUEUED, SENT_PENDING, Event, HoldKind, RowState, backing_off_sql,
     classify, error_detail, failing_sql, format_hold, next_state, ready_sql, waiting_sql,
 )
 from .transfer_timeout import media_size, transfer_timeout
@@ -2038,6 +2038,13 @@ class OutboundQueue:
         with self._lock:
             return self.connection.execute("SELECT 1 FROM outbound_queue WHERE id=?", (row_id,)).fetchone() is not None
 
+    def held(self, row_id: int | None) -> bool:
+        """Whether the row stays in the queue but is not going to be sent."""
+        with self._lock:
+            row = self.connection.execute(
+                "SELECT delivery_state, delivery_hold FROM outbound_queue WHERE id=?", (row_id,)).fetchone()
+        return row is not None and classify(*row) in HELD_STATES
+
     def aggregation_context(self, row_id: int) -> Optional[bytes]:
         with self._lock:
             row = self.connection.execute(
@@ -2072,6 +2079,34 @@ class OutboundQueue:
                 "SELECT log_context FROM source_cancellations WHERE origin_uid=? AND source_id=?", identity,
             ).fetchone()
         return decode_aggregation(row[0]) if row else None
+
+    def single_sources(self) -> dict[int, tuple[str, str]]:
+        """Chat and message ID of each stored row that is going to deliver one slave message on its own.
+
+        Messages with buttons are left out: different requests to join a QQ group share an ID.
+        """
+        from .queued_log import decode, decode_aggregation
+        from .utils import chat_id_to_str
+        with self._lock:
+            rows = self.connection.execute(
+                "SELECT id, log_context, delivery_state, delivery_hold FROM outbound_queue "
+                "WHERE log_context IS NOT NULL").fetchall()
+        sources = {}
+        for row_id, payload, state, hold in rows:
+            try:
+                if classify(state, hold) in HELD_STATES:
+                    continue
+                context = decode_aggregation(payload)
+                if context:
+                    payload = context.get("legacy_context")
+                if payload:
+                    message, _ = decode(payload)
+                    if message.commands:
+                        continue
+                    sources[row_id] = (str(chat_id_to_str(chat=message.chat)), str(message.uid))
+            except Exception as error:  # noqa: BLE001 - an unreadable row must not keep the bot from starting
+                logging.getLogger(__name__).warning("Queue row %s does not say which message it is: %s", row_id, error)
+        return sources
 
     def _record_source_cancellation(self, key: tuple, member: SourceMember) -> None:
         from .queued_log import encode_aggregation
@@ -4154,6 +4189,7 @@ class OutboundQueueScheduler:
                             self._stop_for_persistence_error(persistence_error)
                             return
                         self.queue.fail_waiter(row.id, error)
+                        self.adapter.finish_discarded_delivery(row)
                         self.wake_event.set()
                         continue
                     except IllegalAggregationTransitionError as error:
@@ -4366,6 +4402,7 @@ class OutboundQueueScheduler:
                         self.queue.fail_waiter(row_id, DeliveryUncertainError(
                             f"Queue row {row_id}: Telegram delivery is unconfirmed; automatic resend disabled."
                         ))
+                        self.adapter.finish_discarded_delivery(submitted.row)
                         self.queue.observe_metrics(
                             lambda metrics: metrics.record_failure(submitted.row.priority, submitted.row.operation, "uncertain")
                         )

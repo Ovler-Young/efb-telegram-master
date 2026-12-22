@@ -6,7 +6,7 @@ import datetime
 from pathlib import Path
 
 import pytest
-from telegram.error import BadRequest, NetworkError
+from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram import Animation, Document, Message, Chat, MessageEntity, PhotoSize, Sticker
 from ehforwarderbot import MsgType, Channel
 from ehforwarderbot.chat import ChatMember, GroupChat, PrivateChat, SystemChat
@@ -18,6 +18,7 @@ from efb_telegram_master.db import MsgLog
 from efb_telegram_master.live_aggregate import LiveTextAggregation
 from efb_telegram_master.msg_type import TGMsgType
 from efb_telegram_master.outbound import MissingQueuedExternalMediaError, OutboundQueueScheduler, QueueRequest
+from efb_telegram_master.qq_sticker import VENDOR_KEY
 from efb_telegram_master.queued_log import decode_aggregation
 from efb_telegram_master.slave_message import SlaveMessageProcessor
 from efb_telegram_master.utils import chat_id_to_str
@@ -36,18 +37,12 @@ def restart(manager, make_queue):
 
 
 def processor(manager):
-    result = SlaveMessageProcessor.__new__(SlaveMessageProcessor)
-    result.bot = manager
-    result.channel = manager.channel
-    result.flag = manager.channel.flag
-    result.db = manager.channel.db
-    result.chat_manager = SourceCache()
-    result.chat_manager.update_chat_obj = lambda chat: chat
-    result.logger = manager.logger
-    result._pending_slave_messages = set()
-    result._pending_slave_messages_lock = threading.Lock()
-    result._sticker_waits = {}
-    result._sticker_waits_lock = threading.Lock()
+    manager.channel.bot_manager = manager
+    manager.channel._ = lambda text: text
+    manager.channel.chat_dest_cache = None
+    manager.channel.chat_manager = SourceCache()
+    manager.channel.chat_manager.update_chat_obj = lambda chat: chat
+    result = SlaveMessageProcessor(manager.channel)
     result.get_slave_msg_dest = lambda msg: ("Alice:", (-100, None))
     result.is_silent = lambda msg: False
     manager.send_chat_action = lambda *a, **kw: None
@@ -1050,7 +1045,6 @@ def send_images(manager, handler, *images, drain=True):
 
     manager.transport.send_animation = send_animation
     handler.get_slave_msg_dest = lambda msg: (f"{msg.author.name}:", (-100, None))
-    manager.channel._ = lambda text: text
     for uid, author, file, *target in images:
         image = source(uid, "", author)
         image.target = target[0] if target else None
@@ -1114,3 +1108,175 @@ def test_a_repeated_photo_joins_the_caption_only_while_its_run_is_open(runtime, 
     assert send_images(manager, handler, ("photo", "Alice", "A.png"), ("again", "Bob", second)) == expected
     if expected[1] == "edit_message_caption":
         assert manager.transport.calls[1][2].endswith("\n(+1)")
+
+
+def drain(manager):
+    while manager._outbound_queue.has_waiting_rows():
+        complete(manager)
+
+
+def send_private_text(manager, handler, uid, text="hello"):
+    message = source(uid, text)
+    message.chat = PrivateChat(module_id="tests.source", uid="alice", name="Alice")
+    message.author = message.chat.other
+    handler.send_message(message)
+
+
+def send_picture(manager, handler, uid, author="Alice", vendor_specific=None):
+    message = source(uid, "", author)
+    message.type, message.mime, message.vendor_specific = MsgType.Image, "image/png", vendor_specific
+    message.path = Path(__file__).parent.parent / "mocks" / "A.png"
+    message.chat.members.append(message.author)
+    with message.path.open("rb") as message.file:
+        handler.send_message(message)
+
+
+def send_sticker(manager, handler, uid):
+    def send(chat_id, sticker, **kwargs):
+        manager.transport.calls.append(("send_sticker", chat_id, sticker, kwargs))
+        return Message(len(manager.transport.calls), datetime.datetime.now().astimezone(), Chat(chat_id, "supergroup"),
+                       sticker=Sticker(sticker, "unique", 512, 512, False, False, "regular"))
+
+    manager.transport.send_sticker = send
+    manager.channel.qq_stickers = SimpleNamespace(sticker=lambda file, name: "file-id")
+    send_picture(manager, handler, uid, vendor_specific={VENDOR_KEY: True})
+
+
+def start_join_request(manager, handler, flag):
+    """Send a message with buttons; send_message returns only once it is delivered."""
+    manager.channel.commands = SimpleNamespace(register_command=lambda *args: None)
+    message = source("group_1_notification", "Bob wants to join the group")
+    message.commands = MessageCommands([MessageCommand("Accept", "process_group_request", kwargs={"flag": flag})])
+    message.chat.members.append(message.author)
+    sending = threading.Thread(target=handler.send_message, args=(message,), daemon=True)
+    sending.start()
+    return sending
+
+
+def finish(manager, sending):
+    while sending.is_alive():
+        drain(manager)
+        sending.join(0.02)
+
+
+@pytest.mark.parametrize("aggregation", [True, False])
+@pytest.mark.parametrize("state", ["sent", "queued"])
+@pytest.mark.parametrize("send", [send_picture, send_sticker, send_private_text])
+def test_a_message_delivered_again_after_a_restart_is_sent_once(runtime, make_queue, send, state, aggregation):
+    manager = runtime
+    manager.channel.flag.config["text_aggregation"] = aggregation
+    send(manager, processor(manager), "one")
+    if state == "sent":
+        drain(manager)
+    restart(manager, make_queue=make_queue)
+    handler = processor(manager)
+    send(manager, handler, "one")
+    drain(manager)
+    assert len(manager.transport.calls) == 1
+    send(manager, handler, "two")
+    drain(manager)
+    assert len(manager.transport.calls) == 2
+
+
+@pytest.mark.parametrize("state", ["sent", "queued"])
+def test_a_repeated_picture_delivered_again_after_a_restart_stays_one_line(runtime, make_queue, state):
+    manager = runtime
+    manager.channel.flag.config["text_aggregation"] = True
+    handler = processor(manager)
+    send_picture(manager, handler, "photo")
+    send_picture(manager, handler, "again", "Bob")
+    if state == "sent":
+        drain(manager)
+    restart(manager, make_queue=make_queue)
+    send_picture(manager, processor(manager), "again", "Bob")
+    drain(manager)
+    assert [call[0] for call in manager.transport.calls].count("send_photo") == 1
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("send, failure, text_after", [
+    (send_picture, "refused", False), (send_picture, "no answer", False), (send_picture, "unreadable", False),
+    (send_picture, "refused", True),
+    (send_private_text, "refused", False), (send_private_text, "no answer", False),
+])
+def test_a_message_held_in_the_queue_is_sent_when_delivered_again(
+        runtime, make_queue, send, failure, text_after, restarted):
+    manager = runtime
+    manager.channel.flag.config["text_aggregation"] = True
+    handler = processor(manager)
+    send(manager, handler, "one")
+    queue, scheduler = manager._outbound_queue, manager._outbound_scheduler
+    tried_once(queue)
+    if failure == "unreadable":
+        with queue.connection:
+            queue.connection.execute("UPDATE outbound_queue SET payload=?", (b"unreadable",))
+    fail = Mock(side_effect=BadRequest("refused") if failure == "refused" else TimedOut())
+    with patch.multiple(manager.transport, send_photo=fail, send_message=fail):
+        scheduler.dispatch_once()
+        for submitted in scheduler.in_flight.values():
+            submitted.future.exception(timeout=2)
+        scheduler.harvest_completed()
+    (held,), = queue.connection.execute("SELECT delivery_hold FROM outbound_queue").fetchall()
+    assert held
+    if text_after:
+        text = source("text", "nice")
+        text.chat.members.append(text.author)
+        handler.send_message(text)
+        drain(manager)
+    if restarted:
+        restart(manager, make_queue=make_queue)
+        handler = processor(manager)
+    for _ in range(2):
+        send(manager, handler, "one")
+        drain(manager)
+    expected = ["send_photo" if send is send_picture else "send_message"]
+    assert [call[0] for call in manager.transport.calls] == ["send_message"] * text_after + expected
+
+
+def test_an_edit_of_a_message_sent_before_a_restart_goes_through(runtime, make_queue):
+    manager = runtime
+    manager.channel.flag.config["text_aggregation"] = False
+    message = source("one", "before")
+    message.chat.members.append(message.author)
+    processor(manager).send_message(message)
+    drain(manager)
+    restart(manager, make_queue=make_queue)
+    manager.edit_message_text = Mock(return_value=None)
+    edit(processor(manager), "one", "after")
+    assert "after" in str(manager.edit_message_text.call_args)
+
+
+def test_other_messages_with_the_id_of_a_sent_one_go_through(runtime):
+    manager = runtime
+    handler = processor(manager)
+    sent_from_telegram = source("one", "hello")
+    sent_from_telegram.chat = PrivateChat(module_id="tests.source", uid="alice", name="Alice")
+    sent_from_telegram.author = sent_from_telegram.chat.self
+    sent_from_telegram.deliver_to = SimpleNamespace(channel_id="tests.source")
+    manager.channel.db.add_or_update_message_log(
+        sent_from_telegram, Message(88, datetime.datetime.now().astimezone(), Chat(-100, "supergroup"), text="hello"))
+    send_private_text(manager, handler, "one")
+    drain(manager)
+    send_private_text(manager, handler, "one", "a later message")
+    drain(manager)
+    for number in (1, 2):
+        article = source("push", "")
+        article.type = MsgType.Link
+        article.attributes = LinkAttribute(f"Article {number}", "", None, f"https://example.com/{number}")
+        article.chat.members.append(article.author)
+        handler.send_message(article)
+        drain(manager)
+    for flag in ("first request", "second request"):
+        finish(manager, start_join_request(manager, handler, flag))
+    assert [call[0] for call in manager.transport.calls] == ["send_message"] * 6
+
+
+def test_a_join_request_queued_before_a_restart_does_not_stop_the_next_one(runtime, make_queue):
+    manager = runtime
+    sending = start_join_request(manager, processor(manager), "first request")
+    while not manager._queued_completion_callbacks:
+        sending.join(0.02)
+    restart(manager, make_queue=make_queue)
+    finish(manager, start_join_request(manager, processor(manager), "second request"))
+    drain(manager)
+    assert [call[0] for call in manager.transport.calls] == ["send_message"] * 2

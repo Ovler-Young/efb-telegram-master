@@ -15,6 +15,7 @@ from collections import defaultdict
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
 from typing import BinaryIO, Callable, Tuple, Optional, TYPE_CHECKING, List, IO, Union, cast
 
@@ -88,6 +89,10 @@ class SlaveMessageProcessor(LocaleMixin):
         self._sticker_waits_lock = threading.Lock()
         # Remote chats whose missing Telegram chat is logged already: one line for each until restart.
         self._missing_chat_logged: set[str] = set()
+        # Messages the last run left in the queue are still pending.
+        for row_id, key in self.bot._outbound_queue.single_sources().items():
+            self._pending_slave_messages.add(key)
+            self.bot._queued_completion_callbacks[row_id] = partial(self._release_pending_slave_message, key)
 
     @classmethod
     def _source_time(cls, msg: Message) -> datetime.datetime | None:
@@ -122,6 +127,23 @@ class SlaveMessageProcessor(LocaleMixin):
         if msg.edit or msg.uid is None or msg.type == MsgType.Status:
             return None
         return slave_origin_uid, str(msg.uid)
+
+    def _already_delivered(self, msg: Message, key: tuple[str, str]) -> bool:
+        """Whether the log has this message, delivered to Telegram before.
+
+        Its ID alone does not tell: the articles of one WeChat push share an ID, QQ reuses the IDs
+        of the user's own private messages, and messages sent from Telegram are logged as well.
+        A message with buttons is always new: the requests to join a QQ group share an ID, and two
+        of them can have the same text.
+        """
+        def content(msg_type: str, text: str | None, attributes) -> tuple:
+            return msg_type, text or "", getattr(attributes, "url", None)
+
+        return not msg.commands and any(
+            row.aggregate or (row.sent_to == msg.deliver_to.channel_id
+                              and content(row.msg_type, row.text, row._misc().get("attributes"))
+                              == content(msg.type.name, msg.text, msg.attributes))
+            for row in self.db.get_source_message_logs(*key))
 
     @contextmanager
     def _timed_phase(self, xid: Optional[MessageID], phase_name: str):
@@ -246,8 +268,6 @@ class SlaveMessageProcessor(LocaleMixin):
             slave_origin_uid = utils.chat_id_to_str(chat=msg.chat)
             dedupe_key = self._dedupe_key(msg, slave_origin_uid)
             if dedupe_key is not None:
-                # In-memory only; process restarts can redeliver duplicates.
-                # The DB hot-path query was intentionally removed.
                 if not self._claim_pending_slave_message(dedupe_key):
                     self.logger.info("[%s] Duplicate slave message is already pending delivery; skipping.",
                                      xid)
@@ -297,6 +317,12 @@ class SlaveMessageProcessor(LocaleMixin):
             elif digest and self._repeat_image(aggregation, key, msg, msg_template, digest, silent):
                 assert msg.file is not None
                 msg.file.close()
+                self._release_pending_slave_message(dedupe_key)
+                return msg
+
+            if dedupe_key is not None and (aggregation.is_queued(dedupe_key)
+                                           or self._already_delivered(msg, dedupe_key)):
+                self.logger.info("[%s] Slave message was delivered before; skipping.", xid)
                 self._release_pending_slave_message(dedupe_key)
                 return msg
 
