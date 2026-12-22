@@ -290,7 +290,7 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
             prefix_html = html.escape(prefix)
         else:
             display_time = member["source_time"] or member["received_time"]
-            timestamp = format_message_time(display_time, display_timezone)
+            timestamp = format_message_time(display_time, display_timezone, date=bool(member["source_time"]))
             if _compact_status and member["status"] == MemberStatus.REDIRECTED:
                 prefix = timestamp + " "
                 prefix_html = f"<code>{timestamp}</code> "

@@ -43,10 +43,11 @@ from .chat_destination_cache import ChatDestinationCache
 from .chat_object_cache import ChatObjectCacheManager
 from .commands import ETMCommandMsgStorage
 from .constants import Emoji
-from .custom_emoji import AuthorEmojiHeader, UserEmoji, body_custom_emoji, custom_emoji_tag
+from .custom_emoji import AuthorEmojiHeader, DatedHeader, UserEmoji, body_custom_emoji, custom_emoji_tag
 from .locale_mixin import LocaleMixin
 from .message import ETMMsg
 from .msg_type import get_msg_type
+from .outbound import RequiredSenderUnavailableError
 from .ptb_compat import sync_reply_text
 from .utils import TelegramChatID, TelegramTopicID, TelegramMessageID, OldMsgID, link_text, removal_edit
 
@@ -62,7 +63,11 @@ class SlaveMessageProcessor(LocaleMixin):
     REACTION_DB_WAIT_TIMEOUT = 2.0
     REACTION_DB_WAIT_INTERVAL = 0.05
     REMOTE_IMAGE_URL_VENDOR_KEY = "blueset.telegram.image_url"
+    SOURCE_TIME_VENDOR_KEY = "blueset.telegram.source_time"
     FORUM_CHAT_CACHE_TTL = 3600
+    NOT_OWN_MEDIA_ERRORS = ("Message to edit not found", "Message media can't be edited")
+    """Telegram's answers to a bot that edits the media of another bot's message: the second one is
+    given when the bot has seen the message, for example in a reply to it."""
     _NO_DB_CALLBACK = object()
     _database_log_target: ContextVar[Optional[OldMsgID]] = ContextVar("etm_database_log_target", default=None)
 
@@ -82,6 +87,12 @@ class SlaveMessageProcessor(LocaleMixin):
         self._sticker_waits: dict[tuple[str, str], bool] = {}
         self._sticker_waits_lock = threading.Lock()
 
+    @classmethod
+    def _source_time(cls, msg: Message) -> datetime.datetime | None:
+        """When a message delivered late was first sent, if the slave gives it (in Unix seconds)."""
+        seconds = (msg.vendor_specific or {}).get(cls.SOURCE_TIME_VENDOR_KEY)
+        return datetime.datetime.fromtimestamp(seconds) if seconds else None
+
     def _repeat_image(self, aggregation, key, msg: Message, msg_template: str, digest: bytes,
                       silent: bool) -> bool:
         """Join the picture as "(+1)" to the same picture just sent in this chat, if there is one."""
@@ -89,7 +100,7 @@ class SlaveMessageProcessor(LocaleMixin):
         source = ETMMsg.from_efbmsg(msg, self.chat_manager)
         source.type, source.text, source.mime = MsgType.Text, "(+1)", None
         return aggregation.repeat(key, digest, make_source_member(
-            source, display_prefix=msg_template.removesuffix(":")), silent=silent)
+            source, source_time=self._source_time(msg), display_prefix=msg_template.removesuffix(":")), silent=silent)
 
     def _claim_pending_slave_message(self, key: Tuple[str, str]) -> bool:
         with self._pending_slave_messages_lock:
@@ -160,6 +171,35 @@ class SlaveMessageProcessor(LocaleMixin):
         if _sender_bot_id:
             return {'_sender_bot_id': _sender_bot_id}
         return {}
+
+    def _edit_media(self, msg: Message, old_msg_id: OldMsgID, get_media: Callable[[], InputMedia],
+                    reply_markup: ReplyMarkup | None, edit_kwargs: dict):
+        """Replace the media of a sent message.
+
+        A log row without a sender stands for the main bot, but some old rows lack the auxiliary bot
+        that sent the message. If the main bot cannot reach a message edited in place, the auxiliary
+        bots are tried; the one that can stays in ``edit_kwargs``.
+        """
+        def edit():
+            return self.bot.edit_message_media(chat_id=old_msg_id[0], message_id=old_msg_id[1], media=get_media(),
+                                               reply_markup=reply_markup, **edit_kwargs)
+
+        try:
+            return edit()
+        except telegram.error.BadRequest as e:
+            if (edit_kwargs or not (msg.vendor_specific or {}).get('_edit_in_place')
+                    or e.message not in self.NOT_OWN_MEDIA_ERRORS):
+                raise
+            for auxiliary in self.bot.bot_pool.bots if self.bot.bot_pool else ():
+                edit_kwargs['_sender_bot_id'] = str(auxiliary.bot_id)
+                try:
+                    return edit()
+                except RequiredSenderUnavailableError:
+                    continue
+                except telegram.error.BadRequest as refusal:
+                    if refusal.message not in self.NOT_OWN_MEDIA_ERRORS:
+                        raise
+            raise
 
     def is_silent(self, msg: Message) -> Optional[bool]:
         """Determine if a message shall be sent silently.
@@ -247,7 +287,9 @@ class SlaveMessageProcessor(LocaleMixin):
                 from .aggregate import make_source_member
                 source = ETMMsg.from_efbmsg(msg, self.chat_manager)
                 key = (slave_origin_uid, int(tg_dest), str(thread_id) if thread_id is not None else None)
-                if aggregation.append(key, make_source_member(source, display_prefix=msg_template.removesuffix(":")), silent=silent):
+                if aggregation.append(key, make_source_member(
+                        source, source_time=self._source_time(msg),
+                        display_prefix=msg_template.removesuffix(":")), silent=silent):
                     self._release_pending_slave_message(dedupe_key)
                     return msg
             elif digest and self._repeat_image(aggregation, key, msg, msg_template, digest, silent):
@@ -316,7 +358,7 @@ class SlaveMessageProcessor(LocaleMixin):
                         if msg.type in (MsgType.Image, MsgType.Animation) and not msg.commands:
                             from .aggregate import make_source_member
                             aggregation.follow_image(key, make_source_member(
-                                ETMMsg.from_efbmsg(msg, self.chat_manager),
+                                ETMMsg.from_efbmsg(msg, self.chat_manager), source_time=self._source_time(msg),
                                 display_prefix=msg_template.removesuffix(":")), digest,
                                 lead=msg.type == MsgType.Image and not sticker)
                         self.dispatch_message(msg, msg_template, old_msg_id, tg_dest, thread_id, silent,
@@ -407,6 +449,10 @@ class SlaveMessageProcessor(LocaleMixin):
                          dedupe_key: Optional[Tuple[str, str]] = None,
                          database_old_msg_id: Optional[OldMsgID] = None,
                          target_msg_id_override: Optional[TelegramMessageID] = None):
+        source_time = self._source_time(msg)
+        if source_time:
+            msg_template = DatedHeader(
+                msg_template, utils.format_message_time(source_time, self.flag.timezone, date=True))
         # A new bot reply can still update an existing canonical database row.
         # Keep that ID distinct from the Telegram edit ID, across all media
         # helpers, without sharing mutable state between concurrent callbacks.
@@ -962,13 +1008,8 @@ class SlaveMessageProcessor(LocaleMixin):
                 try:
                     edit_kwargs = self._get_edit_kwargs(msg)
                     if msg.edit_media:
-                        res = self.bot.edit_message_media(
-                            chat_id=old_msg_id[0],
-                            message_id=old_msg_id[1],
-                            media=InputMediaPhoto(remote_image_url),
-                            reply_markup=reply_markup,
-                            **edit_kwargs
-                        )
+                        res = self._edit_media(msg, old_msg_id, lambda: InputMediaPhoto(remote_image_url),
+                                               reply_markup, edit_kwargs)
                         if not text:
                             return res
                     return self.bot.edit_message_caption(chat_id=old_msg_id[0], message_id=old_msg_id[1],
@@ -1065,15 +1106,13 @@ class SlaveMessageProcessor(LocaleMixin):
                 try:
                     edit_kwargs = self._get_edit_kwargs(msg)
                     if edit_media:
-                        assert msg.path
-                        media: InputMedia
-                        file = self.process_file_obj(msg_file, msg.path, msg.filename)
-                        if send_as_file:
-                            media = InputMediaDocument(file)
-                        else:
-                            media = InputMediaPhoto(file)
-                        res = self.bot.edit_message_media(chat_id=old_msg_id[0], message_id=old_msg_id[1], media=media,
-                                                    reply_markup=reply_markup, **edit_kwargs)
+                        def get_media() -> InputMedia:
+                            assert msg.path
+                            msg_file.seek(0)
+                            file = self.process_file_obj(msg_file, msg.path, msg.filename)
+                            return InputMediaDocument(file) if send_as_file else InputMediaPhoto(file)
+
+                        res = self._edit_media(msg, old_msg_id, get_media, reply_markup, edit_kwargs)
                         if not text:
                             return res
                     return self.bot.edit_message_caption(chat_id=old_msg_id[0], message_id=old_msg_id[1],
@@ -1173,10 +1212,12 @@ class SlaveMessageProcessor(LocaleMixin):
                 edit_kwargs = self._get_edit_kwargs(msg)
                 try:
                     if edit_media:
-                        assert msg.file and msg.path
-                        file = self.process_file_obj(msg.file, msg.path, msg.filename)
-                        res = self.bot.edit_message_media(chat_id=old_msg_id[0], message_id=old_msg_id[1], media=InputMediaAnimation(file),
-                                                    reply_markup=reply_markup, **edit_kwargs)
+                        def get_media() -> InputMedia:
+                            assert msg.file and msg.path
+                            msg.file.seek(0)
+                            return InputMediaAnimation(self.process_file_obj(msg.file, msg.path, msg.filename))
+
+                        res = self._edit_media(msg, old_msg_id, get_media, reply_markup, edit_kwargs)
                         if not text:
                             return res
                     return self.bot.edit_message_caption(chat_id=old_msg_id[0], message_id=old_msg_id[1],
@@ -1303,9 +1344,9 @@ class SlaveMessageProcessor(LocaleMixin):
         Build inline keyboard markup with message header and footer (reactions). Buttons are attached
         before any other commands attached.
         """
-        description = []
-        if msg_template:
-            description.append([InlineKeyboardButton(str(msg_template), callback_data="void")])
+        # A long name would push the date out of a shared button.
+        headers = (msg_template.header, msg_template.timestamp) if isinstance(msg_template, DatedHeader) else (msg_template,)
+        description = [[InlineKeyboardButton(str(header), callback_data="void")] for header in headers if header]
         if msg.text:
             description.append([InlineKeyboardButton(msg.text, callback_data="void")])
         if reactions:
