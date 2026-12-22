@@ -131,11 +131,13 @@ class SlaveMessageProcessor(LocaleMixin):
 
         Its ID alone does not tell: the articles of one WeChat push share an ID, QQ reuses the IDs
         of the user's own private messages, and messages sent from Telegram are logged as well.
+        A message with buttons is always new: the requests to join a QQ group share an ID, and two
+        of them can have the same text.
         """
         def content(msg_type: str, text: str | None, attributes) -> tuple:
             return msg_type, text or "", getattr(attributes, "url", None)
 
-        return any(
+        return not msg.commands and any(
             row.aggregate or (row.sent_to == msg.deliver_to.channel_id
                               and content(row.msg_type, row.text, row._misc().get("attributes"))
                               == content(msg.type.name, msg.text, msg.attributes))

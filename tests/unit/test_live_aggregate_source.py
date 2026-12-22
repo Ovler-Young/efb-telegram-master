@@ -1209,4 +1209,15 @@ def test_other_messages_with_the_id_of_a_sent_one_go_through(runtime):
         article.chat.members.append(article.author)
         handler.send_message(article)
         drain(manager)
-    assert [call[0] for call in manager.transport.calls] == ["send_message"] * 4
+    manager.channel.commands = SimpleNamespace(register_command=lambda *args: None)
+    for flag in ("first request", "second request"):
+        join_request = source("group_1_notification", "Bob wants to join the group")
+        join_request.commands = MessageCommands([MessageCommand("Accept", "process_group_request", kwargs={"flag": flag})])
+        join_request.chat.members.append(join_request.author)
+        # A message with buttons is sent before send_message returns.
+        sending = threading.Thread(target=handler.send_message, args=(join_request,), daemon=True)
+        sending.start()
+        while sending.is_alive():
+            drain(manager)
+            sending.join(0.02)
+    assert [call[0] for call in manager.transport.calls] == ["send_message"] * 6
