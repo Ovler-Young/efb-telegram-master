@@ -1776,23 +1776,44 @@ class TelegramBotManager(LocaleMixin):
 
         def search(part: list[int]) -> dict[int, str]:
             reason = refusal(part)
-            if reason == all_accepted:
+            if reason.lower() in accepted:
                 return {}
             if len(part) == 1:
                 return {part[0]: reason}
             middle = len(part) // 2
             return {**search(part[:middle]), **search(part[middle:])}
 
-        all_accepted = refusal([])
+        # Its usual answer counts too: another one, such as missing rights in the chat, can end before the search does.
+        accepted = {refusal([]).lower(), "rich_message_photo_invalid"}
         return search([index for index, item in enumerate(media) if item is not None])
 
-    def _deliver_rich_message(self, row, sender: SyncBotProtocol, media: list, *args, **kwargs) -> TelegramMessage:
-        """Send or edit a text with files in it, leaving out the files Telegram refuses.
+    def _deliver_rich_message(
+        self, row, sender: SyncBotProtocol, media: list, left_out: dict[int, str], *args, **kwargs,
+    ) -> TelegramMessage:
+        """Send or edit a text with files in it, without the files in ``left_out`` and those Telegram refuses.
 
-        A refused call posts and changes nothing, so another one cannot double the message.
+        A refused call posts and changes nothing, so another one cannot double the message. It is not repeated when
+        the row is tried again: after a flood wait the search for the refused files goes on where it was.
         """
-        def call(files: list, lead: str = "") -> TelegramMessage:
-            return self._call_rich_message(sender, row.operation, files, lead, args, kwargs)
+        refusals = self._outbound_queue.rich_media_refusals.setdefault(row.id, {})
+        for index, reason in left_out.items():
+            if (index,) not in refusals:  # Logged once, not at every try.
+                refusals[index,] = reason
+                self.logger.warning("Queued row %s (%s): file %d of %d discarded: error=%s. The rest goes out without it.",
+                                    row.id, row.operation, index + 1, len(media), reason[:200])
+        media = [None if index in left_out else item for index, item in enumerate(media)]
+        text, _ = self._queued_content_argument(args, kwargs, *_QUEUED_CONTENT_SPECS[row.operation][:2])
+
+        def call(files: list, lead: str = "", again: bool = False) -> TelegramMessage:
+            # Another bot does not know this one's file ids, and a text Telegram cannot parse is sent once more as plain.
+            asked = (id(sender), text, lead, *(item is None for item in files))
+            if asked in refusals and not again:
+                raise telegram.error.BadRequest(refusals[asked])
+            try:
+                return self._call_rich_message(sender, row.operation, files, lead, args, kwargs)
+            except telegram.error.BadRequest as error:
+                refusals[asked] = error.message
+                raise
 
         try:
             return call(media)
@@ -1804,12 +1825,8 @@ class TelegramBotManager(LocaleMixin):
                 return call(media, "\u2060")
         refused = self._refused_rich_media(call, media)
         if not refused:
-            return call(media)
-        for index, reason in refused.items():
-            self.logger.warning("Queued row %s (%s): file %d of %d discarded: error=%s. The rest goes out without it.",
-                                row.id, row.operation, index + 1, len(media), reason[:200])
-        return self._deliver_rich_message(
-            row, sender, [None if index in refused else item for index, item in enumerate(media)], *args, **kwargs)
+            return call(media, again=True)
+        return self._deliver_rich_message(row, sender, media, refused, *args, **kwargs)
 
     def execute_queued_call(self, row, args: tuple, kwargs: dict, selection: SenderSelection) -> object:
         from .queued_log import decode_aggregation
@@ -1831,7 +1848,8 @@ class TelegramBotManager(LocaleMixin):
         telegram_args = cast(tuple, OutboundQueue.streaming_uploads(args))
         media = cast(list | None, OutboundQueue.streaming_uploads(kwargs.get(RICH_MEDIA_KEY)))
         if media is not None:
-            method = partial(self._deliver_rich_message, row, sender, media)
+            gone = {index: "temporary file is gone" for index, item in enumerate(media) if item is None}
+            method = partial(self._deliver_rich_message, row, sender, media, gone)
         uncut = kwargs.get("_live_aggregate") or media is not None
         telegram_kwargs = self._upload_timeout_kwargs((telegram_args, media), telegram_kwargs)
         migration_retried = False

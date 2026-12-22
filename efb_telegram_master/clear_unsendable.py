@@ -13,6 +13,8 @@ A listed send held after a timeout or a cut connection whose media files are
 all still there is sent again on the next start, unchanged. Without that file
 nothing is sent. A held or waiting container edit that has no container yet is
 removed with the row that would have created it; it cannot be sent without it.
+A message with files in its text is never removed for a gone external file or a
+BadRequest: it may hold the only copy of its other files.
 Every other row is left unchanged, so rows that were ordered behind a removed
 row, or that the bot can still send, are free to be sent. With a PostgreSQL queue,
 pass the same ``database`` settings the bot uses (``--config``).
@@ -76,8 +78,11 @@ _RESEND = (
 )
 
 
-def _unsendable(state: RowState, hold: str, references, media_dir: Path) -> str | None:
-    """Why a held row can never be sent, or None. ``references`` is None when not inspected."""
+def _unsendable(state: RowState, hold: str, references, media_dir: Path, rich_media: bool) -> str | None:
+    """Why a held row can never be sent, or None. ``references`` is None when not inspected.
+
+    ``rich_media`` marks a text with files in it: it goes out without a gone external file and is no text batch.
+    """
     if state is RowState.INVALID_PAYLOAD:
         return INVALID_PAYLOAD
     for reference in references or ():
@@ -86,13 +91,13 @@ def _unsendable(state: RowState, hold: str, references, media_dir: Path) -> str 
             if urlsplit(reference.external_uri).scheme.lower() in {"http", "https"}:
                 continue
             path = OutboundQueue._local_media_path(reference.external_uri)
-            if path is None or not path.is_file():
+            if not rich_media and (path is None or not path.is_file()):
                 return MISSING_MEDIA
         elif reference.storage_name is None:
             return INVALID_PAYLOAD
         elif not (media_dir / reference.storage_name).is_file():
             return MISSING_SIDECAR
-    if state is RowState.AGGREGATION_FAILED:
+    if state is RowState.AGGREGATION_FAILED and not rich_media:
         parsed = parse_hold(hold)
         if parsed is not None and parsed[1].split("/", 1)[0] == "BadRequest":
             return REJECTED_BATCH
@@ -226,7 +231,9 @@ def _clear(
             sidecars[row_id] = {item.storage_name for item in references if item.storage_name is not None}
         if next_state(current, Event.DISCARD) is None:
             continue
-        reason = _unsendable(current, hold, references, media_dir)
+        rich_media = references is not None and bytes(version) == b"\x02" and OutboundQueue.carries_rich_media(
+            run("SELECT payload FROM outbound_queue WHERE id=?", (row_id,))[0][0])
+        reason = _unsendable(current, hold, references, media_dir, rich_media)
         listed = row_id in not_delivered
         if reason is None:
             # A listed send that may never have reached Telegram goes again, unchanged, if its files are all there.
