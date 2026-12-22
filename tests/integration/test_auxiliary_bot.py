@@ -1,6 +1,18 @@
+import asyncio
+from io import BytesIO
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from ehforwarderbot import coordinator
+from ehforwarderbot.constants import MsgType
+
+from efb_telegram_master import utils as etm_utils
+from efb_telegram_master.db import MsgLog
+
+from .test_backfill_history import _ensure_users_in_group, _require_aux_membership
+from .test_relink_history_media import wait_logged
+from .utils import link_chats
 
 pytestmark = pytest.mark.asyncio
 
@@ -39,3 +51,36 @@ async def test_auxiliary_bot_sender_id_can_be_recorded(channel_with_auxiliary_bo
     recent = channel_with_auxiliary_bots.db.get_last_message(chat.channel_id + "." + chat.uid)
     assert recent is not None
     assert recent.sender_bot_id is not None
+
+
+async def test_media_edit_in_place_reaches_an_auxiliary_bot_message_logged_without_a_sender(
+        helper, client, channel_with_auxiliary_bots, slave_with_auxiliary_bots, bot_group, aux_bot_ids):
+    channel, slave = channel_with_auxiliary_bots, slave_with_auxiliary_bots
+    await _ensure_users_in_group(client, bot_group, aux_bot_ids)
+    members, statuses = await _require_aux_membership(channel, bot_group)
+    if not members:
+        pytest.skip(f"No auxiliary bot is a member of the test group; probes={statuses}")
+    aux_id = int(members[0])
+    chat = slave.chat_with_alias
+    source = etm_utils.chat_id_to_str(chat=chat)
+    channel.bot_manager.bot_pool.on_bots_joined_chat([aux_id], bot_group)
+    channel.bot_manager.bot_pool.record_successful_auxiliary_send(source, aux_id)
+
+    with link_chats(channel, (chat,), bot_group):
+        sent = await asyncio.to_thread(slave.send_file_like_message, MsgType.Image,
+                                       Path("tests/mocks/image.png"), "image/png", chat, chat.other)
+        log = await wait_logged(channel, source, sent)
+    message_id = etm_utils.message_id_str_to_id(log.master_msg_id)[1]
+    before = await client.get_messages(bot_group, ids=message_id)
+    assert before.sender_id == aux_id
+    MsgLog.update(sender_bot_id=None).where(MsgLog.master_msg_id == log.master_msg_id).execute()
+
+    path = Path("tests/mocks/image_1.png")
+    sent.edit, sent.edit_media = True, True
+    sent.file, sent.filename, sent.path = BytesIO(path.read_bytes()), path.name, path
+    await asyncio.to_thread(coordinator.send_message, sent)
+
+    after = await client.get_messages(bot_group, ids=message_id)
+    assert after.photo.id != before.photo.id
+    logs = channel.db.get_source_message_logs(source, sent.uid)
+    assert [(row.master_msg_id, row.sender_bot_id) for row in logs] == [(log.master_msg_id, str(aux_id))]
