@@ -146,6 +146,8 @@ def queued_thread_id(
 REQUIRED_SENDER_OPERATIONS = frozenset({
     "edit_message_text", "edit_message_caption", "edit_message_media", "delete_message",
 })
+# A send that quotes a message names the bot that posted it; another bot can still send it without the quote.
+REPLY_SENDER_OPERATIONS = frozenset({"send_photo", "send_animation", "send_document", "send_sticker"})
 SCHEDULER_KEYS = frozenset({"_send_mode", "_slave_id", "_required_sender_bot_id"})
 _DIRECT_MEDIA_ARGUMENTS = {
     "send_animation": _DirectMediaArgument(1, "animation", Animation),
@@ -1863,7 +1865,8 @@ class OutboundQueue:
         if operation in REQUIRED_SENDER_OPERATIONS:
             if required_sender is None:
                 raise QueueEnqueueError(f"{operation} requires _required_sender_bot_id.")
-        elif required_sender is not None and required_sender != "__main__" and operation != "copy_message":
+        elif (required_sender is not None and required_sender != "__main__"
+                and operation not in REPLY_SENDER_OPERATIONS | {"copy_message"}):
             raise QueueEnqueueError(f"{operation} cannot require a sender.")
         return telegram_kwargs, priority, slave_id, required_sender
 

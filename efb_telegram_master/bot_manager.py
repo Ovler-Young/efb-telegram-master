@@ -52,6 +52,7 @@ from .outbound import (
     QUEUED_OPERATIONS,
     EDIT_OPERATIONS,
     MESSAGE_CREATING_OPERATIONS,
+    REPLY_SENDER_OPERATIONS,
     RETAINED_OPERATIONS,
     UNCONFIRMED_EDIT_RETRY,
     UNCONFIRMED_SEND_RETRY,
@@ -71,6 +72,7 @@ from .ptb_compat import Filters
 from .qq_sticker import STICKER_KEY
 from .rate_limiter import SlidingWindowRateLimiter
 from .transfer_timeout import media_size, parse_transfer_min_mbps, transfer_timeout
+from .utils import TgChatMsgIDStr
 
 
 BotChatKey: TypeAlias = Tuple[Optional[str], int]
@@ -993,13 +995,25 @@ class TelegramBotManager(LocaleMixin):
             raise QueueEnqueueError("_queued_db_log_context must be a QueuedDbLogContext when supplied.")
         if send_mode not in {"blocking", "eventual"}:
             raise QueueEnqueueError("_send_mode must be 'blocking' or 'eventual'.")
+        quoted = None
+        reply_to = queued_kwargs.get("reply_to_message_id")
+        if operation in REPLY_SENDER_OPERATIONS and reply_to is not None:
+            # Telegram lets a bot quote its own message but not another bot's, so the bot that posted the
+            # message sends the reply. If it cannot, or the message was deleted, the media goes out unquoted.
+            quoted = self.channel.db.get_msg_log(master_msg_id=TgChatMsgIDStr(
+                f"{self._queued_chat_id_argument(operation, args, queued_kwargs)}.{reply_to}"))
+            queued_kwargs["allow_sending_without_reply"] = True
         sticker = queued_kwargs.pop(STICKER_KEY, None)
         if sticker is not None:
             # Queue the sticker instead of the picture; its row keeps the picture in case Telegram refuses the sticker.
-            shared = {key: queued_kwargs[key]
-                      for key in ("message_thread_id", "reply_to_message_id", "disable_notification")}
+            shared: dict[str, object] = {
+                key: queued_kwargs[key]
+                for key in ("message_thread_id", "reply_to_message_id", "disable_notification",
+                            "allow_sending_without_reply") if key in queued_kwargs}
             operation, args, queued_kwargs = "send_sticker", args[:1], {
                 **shared, **cast(dict, sticker), STICKER_PICTURE_KEY: (operation, args, queued_kwargs)}
+        if quoted is not None:
+            queued_kwargs["_required_sender_bot_id"] = quoted.sender_bot_id or "__main__"
 
         chat_id = self._queued_chat_id_argument(operation, args, queued_kwargs)
         normalized_chat_id = self._normalize_telegram_chat_id(chat_id)
@@ -1460,16 +1474,16 @@ class TelegramBotManager(LocaleMixin):
             return self._select_available_sender(SenderSelection(self._bot, None), chat_id, now, operation)
         if required is not None:
             auxiliary = self.bot_pool.get_bot_by_id(required) if self.bot_pool else None
-            if auxiliary is None or auxiliary.disabled:
+            if auxiliary is not None and not auxiliary.disabled:
+                membership = auxiliary.check_membership_tri(chat_id)
+                if membership is None:
+                    return SenderSelectionResult(retry_at=now + self.MEMBERSHIP_RECHECK_SECONDS)
+                if membership is True:
+                    return self._select_available_sender(
+                        SenderSelection(auxiliary.bot, str(auxiliary.bot_id)), chat_id, now, operation
+                    )
+            if operation not in REPLY_SENDER_OPERATIONS:
                 return SenderSelectionResult(terminal_error_class="required_sender_unavailable")
-            membership = auxiliary.check_membership_tri(chat_id)
-            if membership is None:
-                return SenderSelectionResult(retry_at=now + self.MEMBERSHIP_RECHECK_SECONDS)
-            if membership is not True:
-                return SenderSelectionResult(terminal_error_class="required_sender_unavailable")
-            return self._select_available_sender(
-                SenderSelection(auxiliary.bot, str(auxiliary.bot_id)), chat_id, now, operation
-            )
 
         candidates: list[tuple[int, str, SenderSelection, float]] = []
         main_selection = SenderSelection(self._bot, None)
