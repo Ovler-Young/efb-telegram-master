@@ -50,6 +50,14 @@ trying it once more` or `... dropped because ...`. A blocking caller of a droppe
 edit gets the transport error. An edit interrupted by a restart is
 sent again when the queue opens (see below).
 
+An edit with pictures or files in its text may be the only copy of them, so it is
+never dropped, not even for a newer edit: after a second ambiguous result it is
+held like a send. If its second try answers "message is not modified", Telegram
+gets the same content once more with an invisible character in front, because only
+an accepted edit returns the file IDs. If Telegram refuses a message with files in
+its text, nothing is posted. The files it refuses are then found and left out; the
+log shows `file 2 of 3 discarded: error=...`.
+
 This is not an exactly-once transport guarantee: after loss of the response,
 remote success requires evidence. No increasing retry count, arbitrary file-size
 limit, or longer timeout can supply that missing evidence.

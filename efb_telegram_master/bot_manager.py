@@ -6,6 +6,7 @@ import collections
 import collections.abc
 from enum import Enum
 import html
+import inspect
 import logging
 import numbers
 import os
@@ -19,7 +20,7 @@ from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Collection, Coroutine, Iterator, List, Literal, Mapping, NamedTuple, Optional, ParamSpec, Protocol, TypeAlias, Tuple, TypeVar, cast
 from urllib.parse import quote, urlparse, urlunparse
@@ -28,7 +29,7 @@ from unittest.mock import Mock, patch
 import httpx
 import telegram.constants
 import telegram.error
-from telegram import File, ForumTopic, InlineKeyboardMarkup, InputFile, InputMedia, Update, User
+from telegram import File, ForumTopic, InlineKeyboardMarkup, InputFile, InputMedia, ReplyParameters, Update, User
 from telegram import Message as TelegramMessage
 from telegram.ext import Application, CallbackContext, MessageHandler, TypeHandler
 from telegram.ext import _applicationbuilder as ptb_applicationbuilder
@@ -43,6 +44,9 @@ from .locale_mixin import LocaleMixin
 from .msg_type import get_msg_type
 from .outbound import (
     HISTORY_REPLAY_KEY,
+    RICH_MEDIA_KEY,
+    RICH_MEDIA_SLOT,
+    RICH_MEDIA_TAGS,
     STICKER_PICTURE_KEY,
     SUPPLEMENTAL_KEY,
     QueuedDeliveryResult,
@@ -133,6 +137,7 @@ _INTERNAL_KWARGS = frozenset({
     '_queued_db_log_context',
     '_live_aggregate',
     HISTORY_REPLAY_KEY,
+    RICH_MEDIA_KEY,
     STICKER_PICTURE_KEY,
     SUPPLEMENTAL_KEY,
 })
@@ -1655,7 +1660,8 @@ class TelegramBotManager(LocaleMixin):
     def _queued_completion_result(
         self, row, args: tuple, kwargs: dict, result: object, selection: SenderSelection,
     ) -> object:
-        content = None if kwargs.get("_live_aggregate") else self._queued_full_content(row.operation, args, kwargs)
+        uncut = kwargs.get("_live_aggregate") or RICH_MEDIA_KEY in kwargs
+        content = None if uncut else self._queued_full_content(row.operation, args, kwargs)
         if content is None:
             return result
         content_key, _index, full_content, _positional = content
@@ -1687,6 +1693,106 @@ class TelegramBotManager(LocaleMixin):
             **({"message_thread_id": kwargs["message_thread_id"]} if "message_thread_id" in kwargs else {}),
         }), receipt)
 
+    @staticmethod
+    def _rich_file_ids(blocks: list[dict]) -> list[str]:
+        """The file ids in the blocks of a message with files in its text, in reading order."""
+        found: list[str] = []
+        for block in blocks:
+            file = block.get(block["type"]) if block["type"] in {"photo", "animation", "video", "document"} else None
+            if file is not None:
+                found.append((file[-1] if isinstance(file, list) else file)["file_id"])
+            else:
+                found += TelegramBotManager._rich_file_ids(block.get("blocks", []))
+        return found
+
+    @staticmethod
+    def _call_rich_message(
+        sender: SyncBotProtocol, operation: str, media: list, lead: str, args: tuple, kwargs: dict,
+    ) -> TelegramMessage:
+        """Send or edit a text with files in it, which python-telegram-bot has no method for. ``lead`` starts the text."""
+        TelegramBotManager._rewind_queued_files((media,), {})
+        request = inspect.signature(getattr(telegram.Bot, operation)).bind(None, *args, **kwargs).arguments
+        timeouts = {key: request.pop(key) for key in ("read_timeout", "write_timeout") if key in request}
+        reply_to = request.pop("reply_to_message_id", None)
+        without_reply = request.pop("allow_sending_without_reply", None)
+        if reply_to is not None:
+            request["reply_parameters"] = ReplyParameters(reply_to, allow_sending_without_reply=without_reply)
+        text = lead + request.pop("text").replace("\n", "<br/>")
+        entries = []
+        for index, item in enumerate(media):
+            tag = ""
+            if item is not None:
+                tag, source = RICH_MEDIA_TAGS[type(item)].format(index), item.media
+                if isinstance(source, InputFile):
+                    request[f"file{index}"] = source
+                    source = source.attach_uri or f"attach://file{index}"
+                entries.append({"id": str(index), "media": {"type": item.type, "media": source}})
+            text = text.replace(RICH_MEDIA_SLOT, tag, 1) if RICH_MEDIA_SLOT in text else text + tag
+        for key in ("self", "parse_mode"):
+            request.pop(key, None)
+        answer = cast(dict, sender.do_api_request(
+            "sendRichMessage" if operation == "send_message" else "editMessageText",
+            api_kwargs={**request, "rich_message": {"html": text, "media": entries}}, **timeouts))
+        file_ids = TelegramBotManager._rich_file_ids(answer["rich_message"]["blocks"])
+        if len(file_ids) != len(entries):
+            raise InvalidTelegramResponseError(
+                f"Telegram's answer has {len(file_ids)} of the {len(entries)} files in the message.")
+        remaining = iter(file_ids)
+        answer[RICH_MEDIA_KEY] = [item and next(remaining) for item in media]
+        return TelegramMessage.de_json(answer, None)
+
+    @staticmethod
+    def _refused_rich_media(call: Callable[[list, str], object], media: list) -> dict[int, str]:
+        """The files Telegram refuses, with its reason; its refusal of the whole message does not name them.
+
+        Telegram takes in every file before it reads the text. So a text that shows a file it does not have is never
+        posted, and is refused for another reason if one of the files is refused.
+        """
+        def refusal(part: list[int]) -> str:
+            try:
+                call([item if index in part else None for index, item in enumerate(media)],
+                     '<img src="tg://photo?id=none"/>')
+            except telegram.error.BadRequest as error:
+                return error.message
+            raise InvalidTelegramResponseError("Telegram accepted a text that shows a file it does not have.")
+
+        def search(part: list[int]) -> dict[int, str]:
+            reason = refusal(part)
+            if reason == all_accepted:
+                return {}
+            if len(part) == 1:
+                return {part[0]: reason}
+            middle = len(part) // 2
+            return {**search(part[:middle]), **search(part[middle:])}
+
+        all_accepted = refusal([])
+        return search([index for index, item in enumerate(media) if item is not None])
+
+    def _deliver_rich_message(self, row, sender: SyncBotProtocol, media: list, *args, **kwargs) -> TelegramMessage:
+        """Send or edit a text with files in it, leaving out the files Telegram refuses.
+
+        A refused call posts and changes nothing, so another one cannot double the message.
+        """
+        def call(files: list, lead: str = "") -> TelegramMessage:
+            return self._call_rich_message(sender, row.operation, files, lead, args, kwargs)
+
+        try:
+            return call(media)
+        except telegram.error.BadRequest as error:
+            if "message is not modified" in error.message.lower():
+                if not self._outbound_queue.earlier_try_unconfirmed(row.id):
+                    raise
+                # An earlier try was applied and its answer lost. An invisible change brings the file ids again.
+                return call(media, "\u2060")
+        refused = self._refused_rich_media(call, media)
+        if not refused:
+            return call(media)
+        for index, reason in refused.items():
+            self.logger.warning("Queued row %s (%s): file %d of %d discarded: error=%s. The rest goes out without it.",
+                                row.id, row.operation, index + 1, len(media), reason[:200])
+        return self._deliver_rich_message(
+            row, sender, [None if index in refused else item for index, item in enumerate(media)], *args, **kwargs)
+
     def execute_queued_call(self, row, args: tuple, kwargs: dict, selection: SenderSelection) -> object:
         from .queued_log import decode_aggregation
         aggregation_context = decode_aggregation(row.log_context) if row.log_context else None
@@ -1696,7 +1802,11 @@ class TelegramBotManager(LocaleMixin):
         method = getattr(sender, row.operation)
         telegram_kwargs = cast(dict, OutboundQueue.streaming_uploads(self._strip_private_queue_metadata(kwargs)))
         telegram_args = cast(tuple, OutboundQueue.streaming_uploads(args))
-        telegram_kwargs = self._upload_timeout_kwargs(telegram_args, telegram_kwargs)
+        media = cast(list | None, OutboundQueue.streaming_uploads(kwargs.get(RICH_MEDIA_KEY)))
+        if media is not None:
+            method = partial(self._deliver_rich_message, row, sender, media)
+        uncut = kwargs.get("_live_aggregate") or media is not None
+        telegram_kwargs = self._upload_timeout_kwargs((telegram_args, media), telegram_kwargs)
         migration_retried = False
         replay = kwargs.get(HISTORY_REPLAY_KEY)
         if row.operation == "copy_message" and isinstance(replay, dict) and replay.get("attempted_fallback"):
@@ -1754,15 +1864,14 @@ class TelegramBotManager(LocaleMixin):
             row.operation, telegram_args, telegram_kwargs
         )
         if has_custom_emoji and (
-            (not kwargs.get("_live_aggregate")
-             and self._queued_full_content(row.operation, telegram_args, telegram_kwargs) is not None)
+            (not uncut and self._queued_full_content(row.operation, telegram_args, telegram_kwargs) is not None)
             or not self._sender_can_send_custom_emoji(selection)
         ):
             # Long content is cut and attached as a file, and the cut could split the tag.
-            # A combined message is never cut.
+            # A combined message and a message with files in its text are never cut.
             telegram_args, telegram_kwargs = plain_args, plain_kwargs
         full_args, full_kwargs = telegram_args, dict(telegram_kwargs)
-        content = None if kwargs.get("_live_aggregate") else self._queued_full_content(row.operation, telegram_args, telegram_kwargs)
+        content = None if uncut else self._queued_full_content(row.operation, telegram_args, telegram_kwargs)
         if content is not None:
             content_key, content_index, full_content, is_positional = content
             truncated = full_content[:100] + "\n...\n" + full_content[-100:]
@@ -2083,8 +2192,10 @@ class TelegramBotManager(LocaleMixin):
         from .queued_log import decode_aggregation
         context = decode_aggregation(row.log_context) if operation in EDIT_OPERATIONS and row.log_context else None
         # An edit that appends new messages to a combined message is their only
-        # copy: it is held like a send.
-        if operation in EDIT_OPERATIONS and ambiguous_network and not (context and context.get("members")):
+        # copy: it is held like a send. So is an edit with files in its text, after its second try.
+        if operation in EDIT_OPERATIONS and ambiguous_network and not (context and context.get("members")) and not (
+                self._outbound_queue.carries_rich_media(row.payload)
+                and self._outbound_queue.earlier_try_unconfirmed(row.id)):
             # Repeating an edit over the same text is harmless; holding it would
             # leave an old edit that can never be replayed safely over newer text.
             return QueuedCompletionDecision(
