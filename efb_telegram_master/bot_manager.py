@@ -1839,17 +1839,20 @@ class TelegramBotManager(LocaleMixin):
                 refusals[asked] = error.message
                 raise
 
-        try:
-            return call(media)
-        except telegram.error.BadRequest as error:
-            if "message is not modified" in error.message.lower():
-                if not self._outbound_queue.earlier_try_unconfirmed(row.id):
+        for again in (False, True):
+            try:
+                return call(media, again=again)
+            except telegram.error.BadRequest as error:
+                if "message is not modified" in error.message.lower():
+                    if not self._outbound_queue.earlier_try_unconfirmed(row.id):
+                        raise
+                    # An earlier try was applied and its answer lost. An invisible change brings the file ids again.
+                    return call(media, "\u2060")
+                if again:
                     raise
-                # An earlier try was applied and its answer lost. An invisible change brings the file ids again.
-                return call(media, "\u2060")
-        refused = self._refused_rich_media(call, media)
-        if not refused:
-            return call(media, again=True)
+            refused = self._refused_rich_media(call, media)
+            if refused:
+                break
         return self._deliver_rich_message(row, sender, media, refused, *args, **kwargs)
 
     def execute_queued_call(self, row, args: tuple, kwargs: dict, selection: SenderSelection) -> object:

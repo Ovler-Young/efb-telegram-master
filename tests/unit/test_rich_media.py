@@ -215,8 +215,16 @@ def test_one_picture_is_a_normal_photo_if_the_text_fits_under_it(tmp_path, make_
     assert receipt.api_kwargs[RICH_MEDIA_KEY] == ["id of one"] and bool(receipt.photo) == single
 
 
-def test_an_applied_edit_whose_answer_was_lost_still_returns_the_file_ids(tmp_path, make_queue):
+@pytest.mark.parametrize("refused_once", [False, True])
+def test_an_applied_edit_whose_answer_was_lost_still_returns_the_file_ids(tmp_path, make_queue, refused_once):
     queue, telegram = make_queue(tmp_path), Telegram(lost_answers=1)
+    answers = iter([BadRequest("IMAGE_PROCESS_FAILED")] if refused_once else [])
+
+    def refuse_at_first(*args, **kwargs):
+        for error in answers:
+            raise error
+        return Telegram.do_api_request(telegram, *args, **kwargs)
+    telegram.do_api_request = refuse_at_first
     row_id, waiter = _queue(queue, "edit_message_text", "text", b"one", b"two", message_id=100,
                             _required_sender_bot_id="__main__")
     _run(_manager(queue, telegram))
