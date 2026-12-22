@@ -58,11 +58,11 @@ an accepted edit returns the file IDs. If Telegram refuses a message with files 
 its text, nothing is posted. The files it refuses are then found and left out; the
 log shows `file 2 of 3 discarded: error=...`. A flood wait does not start that
 search again. A temporary file that is gone when the message is sent is left out and
-logged in the same way. If no single file is the cause, for
-example with more than 32,768 characters of text, the send or edit is held with
-its files as `supplement_failed:BadRequest` (`aggregation_failed:BadRequest` when
-later rows are ordered behind it). An edit that would change
-nothing is not held for its files.
+logged in the same way; a message without text is dropped when all its files are gone.
+If no single file is the cause, for example with more than 32,768 characters of text,
+the send or edit is held with its files as `supplement_failed:BadRequest`
+(`aggregation_failed:BadRequest` when later rows are ordered behind it). An edit that
+would change nothing is not held for its files.
 
 This is not an exactly-once transport guarantee: after loss of the response,
 remote success requires evidence. No increasing retry count, arbitrary file-size

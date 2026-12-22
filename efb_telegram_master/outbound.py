@@ -1686,6 +1686,9 @@ class OutboundQueue:
                 restored_args = self._restore_media_references(args, opened)
                 restored_kwargs = self._restore_media_references(kwargs, opened)
                 assert isinstance(restored_args, tuple) and isinstance(restored_kwargs, dict)
+                files = restored_kwargs.get(RICH_MEDIA_KEY)
+                if files and not any(files) and not str(kwargs.get("text", "?")).replace(RICH_MEDIA_SLOT, "").strip():
+                    raise MissingQueuedExternalMediaError("Every file of a queued message without text is missing.")
                 return restored_args, restored_kwargs
             except BaseException:
                 self.close_payload_resources(tuple(reversed(opened)))
@@ -1956,7 +1959,8 @@ class OutboundQueue:
                         or not all(type(item) in RICH_MEDIA_TAGS for item in rich_media)):
                     raise QueueEnqueueError("Unsupported files in the text of a queued Telegram call.")
                 telegram_kwargs[RICH_MEDIA_KEY] = [
-                    self._normalize_input_media(item, cleanup_files, created_media) for item in rich_media]
+                    self._normalize_input_media(type(item)(item.media), cleanup_files, created_media)
+                    for item in rich_media]
             payload = self.encode_payload(telegram_args, telegram_kwargs)
             if request.log_context is not None and not isinstance(request.log_context, bytes):
                 raise QueueEnqueueError("Queued log context must be bytes when supplied.")

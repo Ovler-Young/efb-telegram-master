@@ -1,7 +1,7 @@
 """A queued text with several pictures in it: a refused picture or message, a lost answer, the limits."""
 
 import pytest
-from telegram import InputFile, InputMediaDocument, InputMediaPhoto
+from telegram import InputFile, InputMediaDocument, InputMediaPhoto, InputMediaVideo
 from telegram.error import BadRequest, RetryAfter
 
 from efb_telegram_master.clear_unsendable import clear
@@ -9,6 +9,7 @@ from efb_telegram_master.outbound import (
     RICH_MEDIA_KEY,
     RICH_MEDIA_SLOT,
     DeliveryUncertainError,
+    MissingQueuedExternalMediaError,
     QueueEnqueueError,
     QueueRequest,
     SenderSelection,
@@ -46,7 +47,7 @@ class Telegram:
                 raise BadRequest("IMAGE_PROCESS_FAILED")
             files.append(content.removeprefix("id of "))
         if "id=none" in message["html"]:
-            raise BadRequest("RICH_MESSAGE_PHOTO_INVALID")
+            raise BadRequest("Bad Request: RICH_MESSAGE_PHOTO_INVALID")  # The library changes the case of this text.
         if len(message["html"]) > 32768:
             raise BadRequest("RICH_MESSAGE_TEXT_TOO_LONG")
         if any(entry["media"]["type"] == "document" and not entry["media"].get("disable_content_type_detection")
@@ -101,13 +102,30 @@ def test_a_message_refused_for_its_text_is_held_with_its_files(tmp_path, make_qu
 
 
 def test_a_picture_whose_temporary_file_is_gone_is_left_out_and_the_others_arrive(tmp_path, make_queue, caplog):
-    queue, telegram, gone = make_queue(tmp_path), Telegram(), tmp_path / "gone.jpg"
+    queue, telegram, gone = make_queue(tmp_path), Telegram(calls_before_a_wait=1), tmp_path / "gone.jpg"
+    telegram.timeouts.append({})  # The first try gets a flood wait.
     row_id, waiter = _queue(queue, "send_message", "text", b"one", gone.as_uri(), b"three", temporary=(str(gone),))
     _run(_manager(queue, telegram))
-    assert [files for _html, files in telegram.posted] == [["one", "three"]] and len(telegram.timeouts) == 1
+    assert [files for _html, files in telegram.posted] == [["one", "three"]] and len(telegram.timeouts) == 3
     assert waiter.result(timeout=1).api_kwargs[RICH_MEDIA_KEY] == ["id of one", None, "id of three"]
-    assert "file 2 of 3 discarded: error=" in caplog.text
+    assert caplog.text.count("file 2 of 3 discarded: error=") == 1
     assert _row(queue, row_id) is None and not list(queue.media_dir.iterdir())
+
+
+def test_a_message_without_text_is_dropped_when_all_its_files_are_gone(tmp_path, make_queue):
+    queue, telegram, gone = make_queue(tmp_path), Telegram(), tmp_path / "gone.jpg"
+    row_id, waiter = _queue(queue, "send_message", RICH_MEDIA_SLOT, gone.as_uri(), temporary=(str(gone),))
+    _run(_manager(queue, telegram))
+    assert not telegram.timeouts and _row(queue, row_id) is None
+    assert isinstance(waiter.exception(timeout=1), MissingQueuedExternalMediaError)
+
+
+def test_a_video_whose_thumbnail_is_gone_arrives(tmp_path, make_queue):
+    queue, telegram, gone = make_queue(tmp_path), Telegram(), tmp_path / "gone.jpg"
+    _queue(queue, "send_message", "text", temporary=(str(gone),),
+           **{RICH_MEDIA_KEY: [InputMediaVideo(b"video", thumbnail=gone.as_uri())]})
+    _run(_manager(queue, telegram))
+    assert [files for _html, files in telegram.posted] == [["video"]]
 
 
 @pytest.mark.parametrize("text, posted, hold", [
@@ -120,15 +138,18 @@ def test_the_search_for_a_refused_picture_goes_on_after_a_flood_wait(tmp_path, m
     assert (_row(queue, row_id) or [None])[0] == hold
 
 
-def test_a_message_refused_only_once_still_arrives_whole(tmp_path, make_queue):
-    queue, telegram = make_queue(tmp_path), Telegram()
-    answers = iter([BadRequest("IMAGE_PROCESS_FAILED")])
+@pytest.mark.parametrize("answers", [
+    [BadRequest("IMAGE_PROCESS_FAILED")],
+    [BadRequest("not enough rights to send photos to the chat")] * 2 + [RetryAfter(0)],
+], ids=["once", "until the end of a flood wait"])
+def test_a_message_refused_only_for_a_while_still_arrives_whole(tmp_path, make_queue, answers):
+    queue, telegram, answers = make_queue(tmp_path), Telegram(), iter(answers)
 
-    def refuse_once(*args, **kwargs):
+    def refuse_at_first(*args, **kwargs):
         for error in answers:
             raise error
         return Telegram.do_api_request(telegram, *args, **kwargs)
-    telegram.do_api_request = refuse_once
+    telegram.do_api_request = refuse_at_first
     row_id, _waiter = _queue(queue, "send_message", "text", b"one", b"two")
     _run(_manager(queue, telegram))
     assert [files for _html, files in telegram.posted] == [["one", "two"]] and _row(queue, row_id) is None

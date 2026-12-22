@@ -1776,14 +1776,15 @@ class TelegramBotManager(LocaleMixin):
 
         def search(part: list[int]) -> dict[int, str]:
             reason = refusal(part)
-            if reason == all_accepted:
+            if reason.lower() in accepted:
                 return {}
             if len(part) == 1:
                 return {part[0]: reason}
             middle = len(part) // 2
             return {**search(part[:middle]), **search(part[middle:])}
 
-        all_accepted = refusal([])
+        # Its usual answer counts too: another one, such as missing rights in the chat, can end before the search does.
+        accepted = {refusal([]).lower(), "rich_message_photo_invalid"}
         return search([index for index, item in enumerate(media) if item is not None])
 
     def _deliver_rich_message(
@@ -1794,11 +1795,13 @@ class TelegramBotManager(LocaleMixin):
         A refused call posts and changes nothing, so another one cannot double the message. It is not repeated when
         the row is tried again: after a flood wait the search for the refused files goes on where it was.
         """
-        for index, reason in left_out.items():
-            self.logger.warning("Queued row %s (%s): file %d of %d discarded: error=%s. The rest goes out without it.",
-                                row.id, row.operation, index + 1, len(media), reason[:200])
-        media = [None if index in left_out else item for index, item in enumerate(media)]
         refusals = self._outbound_queue.rich_media_refusals.setdefault(row.id, {})
+        for index, reason in left_out.items():
+            if (index,) not in refusals:  # Logged once, not at every try.
+                refusals[index,] = reason
+                self.logger.warning("Queued row %s (%s): file %d of %d discarded: error=%s. The rest goes out without it.",
+                                    row.id, row.operation, index + 1, len(media), reason[:200])
+        media = [None if index in left_out else item for index, item in enumerate(media)]
         text, _ = self._queued_content_argument(args, kwargs, *_QUEUED_CONTENT_SPECS[row.operation][:2])
 
         def call(files: list, lead: str = "", again: bool = False) -> TelegramMessage:
