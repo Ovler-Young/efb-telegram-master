@@ -88,9 +88,6 @@ class SlaveMessageProcessor(LocaleMixin):
         self._pending_slave_messages_lock = threading.Lock()
         self._known_forum_chat_ids: dict[int, float] = {}
         self._known_forum_chat_ids_lock = threading.Lock()
-        # Sources waiting for their QQ sticker to be made; True once QQ recalled them meanwhile.
-        self._sticker_waits: dict[tuple[str, str], bool] = {}
-        self._sticker_waits_lock = threading.Lock()
         # Remote chats whose missing Telegram chat is logged already: one line for each until restart.
         self._missing_chat_logged: set[str] = set()
         # Messages the last run left in the queue are still pending.
@@ -360,27 +357,14 @@ class SlaveMessageProcessor(LocaleMixin):
                 msg.vendor_specific = msg.vendor_specific or {}
                 msg.vendor_specific['_sender_bot_id'] = _edit_sender_bot_id
 
-            sticker = False
+            sticker = None
             if qq_sticker.is_marked(msg):
                 assert msg.file is not None
-                identity = (slave_origin_uid, str(msg.uid))
-                with self._sticker_waits_lock:
-                    self._sticker_waits[identity] = False
-                try:
-                    with self._timed_phase(xid, "QQ sticker lookup"):
-                        sticker_file = self.channel.qq_stickers.sticker(
-                            msg.file, f"chat {slave_origin_uid}, message {msg.uid}")
-                finally:
-                    with self._sticker_waits_lock:
-                        recalled = self._sticker_waits.pop(identity)
-                # A copy of the same picture, or QQ's recall of this one, may have come in during the wait.
-                if recalled or (digest and self._repeat_image(aggregation, key, msg, msg_template, digest, silent)):
-                    msg.file.close()
-                    self._release_pending_slave_message(dedupe_key)
-                    return msg
-                if sticker_file:
-                    msg.vendor_specific[qq_sticker.STICKER_KEY] = {"sticker": sticker_file}
-                    sticker = True
+                with self._timed_phase(xid, "QQ sticker lookup"):
+                    sticker = self.channel.qq_stickers.sticker(
+                        msg.file, f"chat {slave_origin_uid}, message {msg.uid}")
+                if sticker:
+                    msg.vendor_specific[qq_sticker.STICKER_KEY] = {"sticker": sticker}
 
             with self._timed_phase(xid, "Dispatch"):
                 key = (slave_origin_uid, int(tg_dest), str(thread_id) if thread_id is not None else None)
@@ -1871,12 +1855,8 @@ class SlaveMessageProcessor(LocaleMixin):
                 if restored is not None:
                     message = restored
                 else:
-                    with self._sticker_waits_lock:
-                        waiting = identity in self._sticker_waits
-                        if waiting:
-                            self._sticker_waits[identity] = True
-                    if waiting:
-                        self.logger.info("Source removal withdraws a sticker still being made: %s", identity)
+                    if self.bot.withdraw_queued_message(identity):
+                        self.logger.info("Source removal withdraws a message still in the queue: %s", identity)
                     else:
                         self.logger.info("Source removal has no saved message: %s", identity)
                     return

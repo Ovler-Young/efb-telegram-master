@@ -7,11 +7,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
 from telegram import Chat, Message, Sticker, StickerSet
-from telegram.error import BadRequest, RetryAfter, TimedOut
+from telegram.error import BadRequest, Forbidden, RetryAfter, TimedOut
 
 from efb_telegram_master import qq_sticker
 from efb_telegram_master.db import MsgLog
@@ -26,10 +27,12 @@ from efb_telegram_master.qq_sticker import (
 from tests.unit.test_live_aggregate import source
 from tests.unit.test_live_aggregate_runtime import complete, runtime  # noqa: F401
 from tests.unit.test_live_aggregate_source import (
+    drain,
     processor,
     remove,
     restart,
     send_images,
+    send_private_text,
 )
 
 MOCKS = Path(__file__).parent.parent / "mocks"
@@ -93,13 +96,18 @@ class FakeStickerBot:
         self.sets[name].append(f"{name}-{len(self.sets[name])}")
 
 
+def new_worker(manager, bot):
+    qq = manager.channel.qq_stickers = QQStickers(
+        manager.channel.db, lambda: bot, "etm_bot", 1, lambda: manager._outbound_scheduler.wake_event.set())
+    qq.start()
+    return qq
+
+
 @pytest.fixture
 def stickers(runtime):  # noqa: F811
     manager = runtime
     bot = FakeStickerBot()
-    qq = QQStickers(manager.channel.db, lambda: bot, "etm_bot", 1)
-    qq.start()
-    manager.channel.qq_stickers = qq
+    qq = new_worker(manager, bot)
     manager.channel.flag.config["text_aggregation"] = True
     sent, errors = [], []
 
@@ -141,11 +149,24 @@ def mark_images(monkeypatch, text=""):
     monkeypatch.setattr(helpers, "source", marked_source)
 
 
+def finish(stickers):
+    """Wait until the background thread has nothing to do, send the queue and return the Telegram calls."""
+    deadline = time.monotonic() + 20
+    while stickers.qq._pending and time.monotonic() < deadline:
+        time.sleep(0.01)
+    drain(stickers.manager)
+    return [call[0] for call in stickers.manager.transport.calls]
+
+
+def send(stickers, *images):
+    send_images(stickers.manager, stickers.handler, *images, drain=False)
+    return finish(stickers)
+
+
 @needs_ffmpeg
 def test_marked_pictures_are_sent_as_stickers_and_a_repeat_in_the_run_becomes_a_line(stickers, monkeypatch):
     mark_images(monkeypatch)
-    calls = send_images(stickers.manager, stickers.handler, ("photo", "Alice", "A.png"),
-                        ("again", "Bob", "A.png"), ("gif", "Carol", "animation_0.gif"))
+    calls = send(stickers, ("photo", "Alice", "A.png"), ("again", "Bob", "A.png"), ("gif", "Carol", "animation_0.gif"))
     assert calls == ["send_sticker", "send_message", "send_sticker"]
     assert stickers.manager.transport.calls[1][2].endswith("\n(+1)")
     assert stickers.sent == ["upload", "upload"]
@@ -158,7 +179,7 @@ def test_a_sticker_joins_a_set_when_it_comes_again_and_is_then_sent_by_its_file_
     mark_images(monkeypatch)
     stickers.manager.channel.flag.config["text_aggregation"] = False
     for uid, author in (("first", "Alice"), ("second", "Bob"), ("third", "Carol")):
-        send_images(stickers.manager, stickers.handler, (uid, author, "A.png"))
+        send(stickers, (uid, author, "A.png"))
     assert stickers.sent == ["upload", "upload", "qq_stickers_by_etm_bot-0"]
     assert stickers.bot.sets == {"qq_stickers_by_etm_bot": ["qq_stickers_by_etm_bot-0"]}
 
@@ -182,7 +203,7 @@ def test_a_failed_set_write_is_logged_and_tried_again_after_a_pause(
     stickers.bot.errors.extend([error] * failures)
     for uid, later in (("first", 0), ("fails", 0), ("paused", seconds - 1), ("tried again", 2)):
         now[0] += later
-        send_images(stickers.manager, stickers.handler, (uid, "Alice", "A.png"))
+        send(stickers, (uid, "Alice", "A.png"))
     assert stickers.sent == ["upload"] * 4
     assert stickers.bot.sets == {"qq_stickers_by_etm_bot": ["qq_stickers_by_etm_bot-0"]}
     assert stickers.bot.calls.count("create_new_sticker_set") == failures + 1
@@ -190,17 +211,37 @@ def test_a_failed_set_write_is_logged_and_tried_again_after_a_pause(
     assert len(warnings) == 1 and str(error) in warnings[0]
 
 
-def test_a_marked_picture_that_cannot_be_a_sticker_is_sent_as_today_and_logged_once(
-        stickers, monkeypatch, tmp_path, caplog):
+@pytest.mark.parametrize("error", [Forbidden("bot was blocked by the user"), BadRequest("STICKER_FILE_INVALID")])
+def test_a_picture_that_no_set_takes_is_still_sent_as_a_sticker(stickers, monkeypatch, error):
     mark_images(monkeypatch)
     stickers.manager.channel.flag.config["text_aggregation"] = False
-    path = tmp_path / "long.gif"
-    path.write_bytes(gif(50, 100))
-    calls = send_images(stickers.manager, stickers.handler, ("long", "Alice", str(path)), ("again", "Bob", str(path)))
-    assert calls == ["send_animation", "send_animation"]
-    assert stickers.bot.calls == []
-    [warning] = qq_warnings(caplog)
-    assert "message long " in warning and warning.endswith("animation of 5.00 s is too long")
+    stickers.bot.errors.append(error)
+    for uid in ("first", "fails", "third"):
+        send(stickers, (uid, "Alice", "A.png"))
+    assert stickers.sent == ["upload"] * 3
+
+
+@pytest.mark.parametrize("too_long", [True, False])
+def test_a_marked_picture_that_cannot_be_a_sticker_is_sent_as_a_picture_with_the_reason_logged(
+        stickers, monkeypatch, tmp_path, caplog, too_long):
+    mark_images(monkeypatch)
+    stickers.manager.channel.flag.config["text_aggregation"] = False
+    path = tmp_path / ("long.gif" if too_long else "broken.png")
+    path.write_bytes(gif(50, 100) if too_long else (MOCKS / "A.png").read_bytes()[:200])
+    calls = send(stickers, ("one", "Alice", str(path)), ("two", "Bob", str(path)))
+    assert calls == ["send_animation" if too_long else "send_photo"] * 2
+    reason = "animation of 5.00 s is too long" if too_long else "unreadable picture"
+    warnings = qq_warnings(caplog)
+    assert len(warnings) == 2 and all(reason in warning for warning in warnings)
+    assert "message one " in warnings[0] and "message two " in warnings[1]
+
+
+def test_a_still_saved_as_refused_is_tried_again(stickers, monkeypatch):
+    mark_images(monkeypatch)
+    digest, _ = sticker_digest(io.BytesIO((MOCKS / "A.png").read_bytes()))
+    stickers.manager.channel.db.add_qq_sticker(digest, None, None)
+    assert send(stickers, ("still", "Alice", "A.png")) == ["send_sticker"]
+    assert stickers.manager.channel.db.get_qq_sticker(digest).sent_without_set
 
 
 @pytest.mark.parametrize("file, expected", [("A.png", "send_photo"), ("animation_0.gif", "send_animation")])
@@ -221,7 +262,7 @@ def test_a_removed_sticker_says_so_in_its_buttons(stickers, monkeypatch, caplog,
     manager.channel.flag.config["text_aggregation"] = aggregation
     manager.sender_id = sender
     manager.record_queued_success = lambda row, result, selection: senders.append(selection.sender_bot_id)
-    send_images(manager, stickers.handler, ("gif", "Alice", "animation_0.gif"))
+    send(stickers, ("gif", "Alice", "animation_0.gif"))
     with ThreadPoolExecutor(1) as executor:  # the edit waits until the queue has sent it
         removal = executor.submit(remove, stickers.handler, "gif")
         while not removal.done() or manager._outbound_queue.has_waiting_rows():
@@ -282,67 +323,111 @@ def test_a_sticker_whose_answer_is_lost_is_not_also_sent_as_its_picture(stickers
     assert hold.startswith("uncertain:TimedOut")
 
 
-def send_while_held(stickers, monkeypatch, during, image=("first", "Alice", "animation_0.gif")):
-    """Send a new marked picture, run ``during`` while its sticker is being made, then send everything.
-
-    ``during`` may return a thread that sends too; it is waited for before the sends go out.
-    """
-    entered, release = threading.Event(), threading.Event()
-    make = qq_sticker.make_sticker
+@pytest.fixture
+def making(stickers, monkeypatch):
+    """Marked pictures whose GIFs the background thread finishes only once this event is set."""
+    release, make = threading.Event(), qq_sticker.make_sticker
 
     def held(data):
-        if not entered.is_set():
-            entered.set()
+        if qq_sticker.animation(data) is None:
+            return make(data)
+        if threading.current_thread() is stickers.qq._thread:
             release.wait(10)
-        return make(data)
+        return "video", b"webm", "sticker.webm"
 
     monkeypatch.setattr(qq_sticker, "make_sticker", held)
-    first = threading.Thread(target=send_images, args=(stickers.manager, stickers.handler, image),
-                             kwargs={"drain": False})
-    first.start()
-    assert entered.wait(10)
-    other = during()
-    release.set()
-    first.join(30)
-    if other is not None:
-        other.join(30)
-    while stickers.manager._outbound_queue.has_waiting_rows():
-        complete(stickers.manager)
-    return [call[0] for call in stickers.manager.transport.calls]
-
-
-@needs_ffmpeg
-def test_a_repeat_while_the_sticker_is_being_made_still_becomes_a_line(stickers, monkeypatch):
     mark_images(monkeypatch)
+    yield release
+    release.set()
 
-    def during():
-        send_images(stickers.manager, stickers.handler, ("second", "Bob", "animation_0.gif"), drain=False)
 
-    calls = send_while_held(stickers, monkeypatch, during)
-    assert calls == ["send_animation", "send_message"]
+def send_text(stickers, uid):
+    message = source(uid, uid)
+    message.chat.members.append(message.author)
+    stickers.handler.send_message(message)
+
+
+@pytest.mark.parametrize("worker", ["busy", "stopped"])
+def test_a_still_is_a_sticker_whatever_the_background_thread_does(stickers, making, worker):
+    if worker == "stopped":
+        stickers.qq.stop()
+    else:
+        stickers.qq.sticker(io.BytesIO(gif(2, 100)), "another chat")
+    send_images(stickers.manager, stickers.handler, ("still", "Alice", "A.png"), drain=False)
+    complete(stickers.manager)
+    assert stickers.sent == ["upload"]
+
+
+def test_gifs_that_come_while_one_is_being_made_are_stickers_and_a_repeat_becomes_a_line(
+        stickers, making, tmp_path):
+    other = tmp_path / "other.gif"
+    other.write_bytes(gif(2, 100))
+    send_images(stickers.manager, stickers.handler, ("first", "Alice", "animation_0.gif"),
+                ("again", "Bob", "animation_0.gif"), ("other", "Carol", str(other)), drain=False)
+    making.set()
+    assert finish(stickers) == ["send_sticker", "send_message", "send_sticker"]
     assert stickers.manager.transport.calls[1][2].endswith("\n(+1)")
 
 
-@needs_ffmpeg
-def test_a_recall_while_the_sticker_is_being_made_withdraws_it(stickers, monkeypatch):
-    mark_images(monkeypatch)
-    stickers.manager.channel.flag.config["text_aggregation"] = False
-    calls = send_while_held(stickers, monkeypatch, lambda: remove(stickers.handler, "first"))
-    assert calls == []
+def test_a_gif_being_made_holds_up_its_own_chat_only(stickers, making):
+    manager = stickers.manager
+    send_images(manager, stickers.handler, ("gif", "Alice", "animation_0.gif"), drain=False)
+    send_text(stickers, "behind the GIF")
+    stickers.handler.get_slave_msg_dest = lambda msg: ("Alice:", (-200, None))
+    send_private_text(manager, stickers.handler, "another chat")
+    complete(manager)
+    assert [call[:2] for call in manager.transport.calls] == [("send_message", -200)]
+    manager._outbound_scheduler.dispatch_once()
+    assert not manager._outbound_scheduler.in_flight
+    manager._outbound_scheduler.wake_event.clear()
+    making.set()
+    assert manager._outbound_scheduler.wake_event.wait(10)
+    assert finish(stickers)[1:] == ["send_sticker", "send_message"]
 
 
-def test_a_new_picture_waits_for_its_sticker_while_another_is_being_made(stickers, monkeypatch):
-    mark_images(monkeypatch)
-    stickers.manager.channel.flag.config["text_aggregation"] = False
-    second = threading.Thread(target=send_images, args=(stickers.manager, stickers.handler, ("second", "Bob", "B.png")),
-                              kwargs={"drain": False})
+@pytest.mark.parametrize("local_api", [False, True])  # a local Bot API server reads the GIF from a shared directory
+def test_a_gif_still_being_made_at_a_restart_is_sent_once_as_a_sticker_in_order(
+        stickers, making, monkeypatch, make_queue, tmp_path, local_api):
+    manager, shared = stickers.manager, tmp_path / "shared"
+    shared.mkdir()
+    manager.channel.flag.config.update(local_tdlib_api=local_api, api_base_file_url=shared.as_uri())
+    send_images(manager, stickers.handler, ("gif", "Alice", "animation_0.gif"), drain=False)
+    send_text(stickers, "behind the GIF")
+    monkeypatch.setattr(qq_sticker, "JOIN_TIMEOUT", 0)
+    stickers.qq.stop()
+    manager._outbound_scheduler.dispatch_once()
+    assert not manager._outbound_scheduler.in_flight and len(list(shared.iterdir())) == local_api
+    restart(manager, make_queue=make_queue)
+    new_worker(manager, stickers.bot)
+    drain(manager)
+    assert [call[0] for call in manager.transport.calls] == ["send_sticker", "send_message"]
+    assert manager.transport.calls[0][2].input_file_content == b"webm"
+    assert not [*manager._outbound_queue.media_dir.iterdir(), *shared.iterdir()]
+    manager.channel.qq_stickers.stop()
 
-    def during():
-        second.start()
-        deadline = time.monotonic() + 10
-        while not stickers.qq._queue and time.monotonic() < deadline:  # until it is queued behind the first
-            time.sleep(0.01)
-        return second
 
-    calls = send_while_held(stickers, monkeypatch, during, image=("first", "Alice", "A.png"))
-    assert calls == ["send_sticker", "send_sticker"]
+@pytest.mark.parametrize("aggregation", [True, False])
+def test_a_gif_recalled_while_it_is_being_made_is_not_sent(stickers, making, aggregation):
+    manager = stickers.manager
+    manager.channel.flag.config["text_aggregation"] = aggregation
+    send_images(manager, stickers.handler, ("gif", "Alice", "animation_0.gif"), drain=False)
+    remove(stickers.handler, "gif")
+    making.set()
+    assert finish(stickers) == []
+    assert not list(manager._outbound_queue.media_dir.iterdir())
+    assert not stickers.handler._pending_slave_messages
+    assert send(stickers, ("later", "Bob", "animation_0.gif")) == ["send_sticker"]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_background_thread_that_never_finishes_holds_a_chat_only_for_a_time(
+        stickers, making, monkeypatch, caplog, fails):
+    manager = stickers.manager
+    send_images(manager, stickers.handler, ("gif", "Alice", "animation_0.gif"), drain=False)
+    send_text(stickers, "behind the GIF")
+    monkeypatch.setattr("efb_telegram_master.bot_manager.MAKING_SECONDS", 0)
+    if fails:
+        monkeypatch.setattr(qq_sticker, "make_sticker", Mock(side_effect=NotConvertible("video sticker over 256 KB")))
+    drain(manager)
+    assert [call[0] for call in manager.transport.calls] == ["send_animation" if fails else "send_sticker", "send_message"]
+    assert ("its sticker was not made (video sticker over 256 KB)" in caplog.text) == fails

@@ -140,7 +140,8 @@ class TelegramChannel(MasterChannel):
             self.bot_manager.me.username if self.bot_manager.me else None, self._("ETM user avatars"))
         self.qq_stickers: QQStickers = QQStickers(
             self.db, self.bot_manager.build_standalone_bot,
-            self.bot_manager.me.username if self.bot_manager.me else None, self.config['admins'][0])
+            self.bot_manager.me.username if self.bot_manager.me else None, self.config['admins'][0],
+            self.bot_manager._outbound_scheduler.wake_event.set)
         self.commands: CommandsManager = CommandsManager(self)
         self.aggregation_settings = AggregationSettings(self)
         self.chat_binding: ChatBindingManager = ChatBindingManager(self)

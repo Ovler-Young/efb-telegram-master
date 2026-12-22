@@ -65,6 +65,7 @@ from .outbound import (
     transport_definitely_not_sent,
     IllegalAggregationTransitionError,
     QueueEnqueueError,
+    QueueError,
     QueuePersistenceError,
     InvalidTelegramResponseError,
     QueueRequest,
@@ -74,7 +75,7 @@ from .outbound import (
     SenderSelectionResult,
 )
 from .ptb_compat import Filters
-from .qq_sticker import STICKER_KEY
+from .qq_sticker import MAKING_SECONDS, PENDING_PREFIX, STICKER_KEY
 from .rate_limiter import SlidingWindowRateLimiter
 from .transfer_timeout import media_size, parse_transfer_min_mbps, transfer_timeout
 from .utils import TgChatMsgIDStr
@@ -1464,7 +1465,17 @@ class TelegramBotManager(LocaleMixin):
         )
 
     def queued_aggregation_deadline(self, row):
-        return self.live_aggregation.deadline(row)
+        deadline = self.live_aggregation.deadline(row)
+        if deadline is None and row.operation == "send_sticker":
+            try:
+                sticker = self._outbound_queue.decode_payload_raw(
+                    self._outbound_queue.load_queued(row.id).payload)[1].get("sticker")
+            except QueueError:
+                return None  # sending the row reports it
+            if (isinstance(sticker, str) and sticker.startswith(PENDING_PREFIX)
+                    and self.channel.qq_stickers.is_making(sticker)):
+                return row.created_at + MAKING_SECONDS
+        return deadline
 
     def materialize_queued_aggregation(self, row, selection):
         return self.live_aggregation.materialize(row, selection)
@@ -1805,6 +1816,15 @@ class TelegramBotManager(LocaleMixin):
         aggregation_context = decode_aggregation(row.log_context) if row.log_context else None
         if aggregation_context and aggregation_context["kind"] in {ContextKind.LOGICAL, ContextKind.MEMBER_UPDATE}:
             raise QueuePersistenceError("Aggregation must be materialized before Telegram execution.")
+        sticker = kwargs.get("sticker")
+        if isinstance(sticker, str) and sticker.startswith(PENDING_PREFIX):
+            try:
+                kwargs = {**kwargs, "sticker": self.channel.qq_stickers.sticker_file(
+                    sticker, lambda: self._read_queued_picture(kwargs[STICKER_PICTURE_KEY]))}
+            except Exception as error:  # noqa: BLE001 - whatever the reason, the picture can be sent
+                return self._send_sticker_picture(
+                    row, kwargs[STICKER_PICTURE_KEY], self._queued_chat_id_argument(row.operation, args, kwargs),
+                    selection, f"its sticker was not made ({error})")
         sender = cast(SyncBotProtocol, selection.sender)
         method = getattr(sender, row.operation)
         telegram_kwargs = cast(dict, OutboundQueue.streaming_uploads(self._strip_private_queue_metadata(kwargs)))
@@ -1965,18 +1985,11 @@ class TelegramBotManager(LocaleMixin):
                         return self.execute_queued_call(
                             replace(row, operation=fallback_operation), (), fallback_kwargs, selection
                         )
-            picture = kwargs.get(STICKER_PICTURE_KEY)
-            if picture is not None:
-                self.logger.warning(
-                    "Queue row %s (%s): Telegram refused the sticker (%s); sending its picture instead.",
-                    row.id, row.slave_id, error)
-                picture_operation, picture_args, picture_kwargs = picture
-                # The chat may have migrated since the picture was queued.
-                picture_args, picture_kwargs = self._rewrite_queued_chat_id(
-                    picture_operation, picture_args, picture_kwargs, self._normalize_telegram_chat_id(
-                        self._queued_chat_id_argument(row.operation, telegram_args, telegram_kwargs)))
-                return self.execute_queued_call(
-                    replace(row, operation=picture_operation), picture_args, picture_kwargs, selection)
+            if STICKER_PICTURE_KEY in kwargs:
+                return self._send_sticker_picture(
+                    row, kwargs[STICKER_PICTURE_KEY],
+                    self._queued_chat_id_argument(row.operation, telegram_args, telegram_kwargs),
+                    selection, f"Telegram refused the sticker ({error})")
             if not error.message.lower().startswith("can't parse entities") or "parse_mode" not in telegram_kwargs:
                 raise
             telegram_args, telegram_kwargs, _ = self._without_custom_emoji(
@@ -1992,6 +2005,49 @@ class TelegramBotManager(LocaleMixin):
             row.operation, full_args, full_kwargs, self._normalize_telegram_chat_id(chat_id)
         )
         return self._queued_completion_result(row, full_args, full_kwargs, result, selection)
+
+    def _send_sticker_picture(self, row, picture: tuple, chat_id: object, selection: SenderSelection,
+                              reason: str) -> object:
+        """Send the picture that is queued with a sticker in place of the sticker."""
+        self.logger.warning("Queue row %s (%s): %s; sending its picture instead.", row.id, row.slave_id, reason)
+        operation, args, kwargs = picture
+        # The chat may have migrated since the picture was queued.
+        args, kwargs = self._rewrite_queued_chat_id(
+            operation, args, kwargs, self._normalize_telegram_chat_id(chat_id))
+        return self.execute_queued_call(replace(row, operation=operation), args, kwargs, selection)
+
+    @staticmethod
+    def _read_queued_picture(picture: tuple) -> bytes:
+        media = picture[1][1]
+        if isinstance(media, str):  # a file the local Bot API server reads
+            path = OutboundQueue._local_media_path(media)
+            assert path is not None
+            return path.read_bytes()
+        file = getattr(media, "input_file_content", media)
+        try:
+            return file.read()
+        finally:
+            file.seek(0)  # the picture may still be sent
+
+    def withdraw_queued_message(self, identity: tuple[str, str]) -> bool:
+        """Delete the queued send of the slave message ``(chat, message ID)``, unless it is sent already."""
+        withdrawn = False
+        queue, scheduler = self._outbound_queue, self._outbound_scheduler
+        with scheduler._lock:
+            for row_id, source in queue.single_sources().items():
+                if source != identity or row_id in scheduler.in_flight:
+                    continue
+                try:
+                    row = queue.load_queued(row_id)
+                    row = replace(row, predecessor_id=queue.cancel_logical_aggregation(row_id))
+                except QueuePersistenceError:
+                    continue  # Telegram has it; only its log is missing.
+                queue.cleanup_payload_media(row.payload)
+                self.reopen_aggregation(row)
+                self.finish_discarded_delivery(row)
+                withdrawn = True
+            scheduler.wake_event.set()
+        return withdrawn
 
     @staticmethod
     def _encode_queued_log_context(context: QueuedDbLogContext) -> bytes:
