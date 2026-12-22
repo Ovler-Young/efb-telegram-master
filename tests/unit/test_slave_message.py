@@ -16,6 +16,7 @@ from ehforwarderbot.chat import ChatMember
 from ehforwarderbot.types import MessageID, ReactionName
 from efb_telegram_master import TelegramChannel
 from efb_telegram_master.constants import Emoji
+from efb_telegram_master.outbound import RequiredSenderUnavailableError
 from efb_telegram_master.slave_message import SlaveMessageProcessor
 from tests.unit.test_live_aggregate import idle_live_aggregation
 
@@ -126,6 +127,7 @@ def build_slave_message_processor() -> SlaveMessageProcessor:
     processor = object.__new__(SlaveMessageProcessor)
     processor.bot = Mock()
     processor.bot._cleanup_tls = SimpleNamespace(pending_cleanup=[])
+    processor.bot.bot_pool = SimpleNamespace(bots=[SimpleNamespace(bot_id=1), SimpleNamespace(bot_id=2)])
     processor.flag = Mock(side_effect=lambda flag_name: "emoji" if flag_name == "default_media_prompt" else False)
     processor.logger = Mock()
     processor.channel = cast(TelegramChannel, SimpleNamespace(config={"admins": [1]}, flag=processor.flag))
@@ -664,7 +666,7 @@ def test_edits_in_the_current_destination_or_without_media_keep_their_route(edit
 @pytest.mark.parametrize("remote", (False, True))
 def test_refused_media_edit_in_place_sends_nothing(remote, tmp_path):
     processor = build_slave_message_processor()
-    processor.bot.edit_message_media.side_effect = BadRequest("message to edit not found")
+    processor.bot.edit_message_media.side_effect = BadRequest("Message to edit not found")
     processor.process_file_obj = Mock(return_value="__file__")
     processor._cleanup_pending_local_api_files = Mock()
     msg = build_remote_image_message()
@@ -680,6 +682,7 @@ def test_refused_media_edit_in_place_sends_nothing(remote, tmp_path):
     result = processor.slave_message_image(msg, 123, None, "", "", old_msg_id=(-100999, 5))
 
     assert result is None
+    assert processor.bot.edit_message_media.call_count == 3
     processor.bot.send_photo.assert_not_called()
     processor.bot.send_document.assert_not_called()
     processor.bot.send_message.assert_not_called()
@@ -709,6 +712,47 @@ def test_refused_animation_edit_in_place_sends_nothing(tmp_path):
     processor.bot.send_animation.assert_not_called()
     processor.bot.send_message.assert_not_called()
     processor.logger.warning.assert_called_once()
+
+
+@pytest.mark.parametrize("method_name", ("slave_message_image", "slave_message_animation"))
+@pytest.mark.parametrize("first_refusal", (
+    BadRequest("Message to edit not found"), RequiredSenderUnavailableError("required_sender_unavailable"),
+))
+def test_media_edit_in_place_finds_the_auxiliary_bot_that_sent_the_message(method_name, first_refusal, tmp_path):
+    processor = build_slave_message_processor()
+    uploads = []
+
+    def edit_media(media, _sender_bot_id=None, **kwargs):
+        uploads.append((_sender_bot_id, media.media.input_file_content))
+        if _sender_bot_id != "2":
+            raise first_refusal if _sender_bot_id else BadRequest("Message media can't be edited")
+
+    processor.bot.edit_message_media.side_effect = edit_media
+    processor.html_substitutions = Mock(return_value="caption")
+    msg = build_in_place_animation_message(tmp_path)
+    msg.text = "caption"
+
+    result = getattr(processor, method_name)(msg, 123, None, "", "", old_msg_id=(-100999, 5))
+
+    assert uploads == [(None, b"GIF89a"), ("1", b"GIF89a"), ("2", b"GIF89a")]
+    assert result is processor.bot.edit_message_caption.return_value
+    assert processor.bot.edit_message_caption.call_args.kwargs["_sender_bot_id"] == "2"
+
+
+@pytest.mark.parametrize("vendor_specific, error", (
+    ({"_edit_in_place": True}, "Wrong file identifier/http url specified"),
+    ({"_edit_in_place": True, "_sender_bot_id": "2"}, "Message to edit not found"),
+    ({}, "Message to edit not found"),
+))
+def test_other_refused_media_edits_try_no_other_bot(vendor_specific, error, tmp_path):
+    processor = build_slave_message_processor()
+    processor.bot.edit_message_media.side_effect = BadRequest(error)
+    msg = build_in_place_animation_message(tmp_path)
+    msg.vendor_specific = vendor_specific
+
+    processor.slave_message_image(msg, 123, None, "", "", old_msg_id=(-100999, 5))
+
+    processor.bot.edit_message_media.assert_called_once()
 
 
 @pytest.mark.parametrize("method_name", ("slave_message_image", "slave_message_animation"))
