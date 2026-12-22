@@ -84,3 +84,39 @@ async def test_media_edit_in_place_reaches_an_auxiliary_bot_message_logged_witho
     assert after.photo.id != before.photo.id
     logs = channel.db.get_source_message_logs(source, sent.uid)
     assert [(row.master_msg_id, row.sender_bot_id) for row in logs] == [(log.master_msg_id, str(aux_id))]
+
+
+@pytest.mark.parametrize("target_by_auxiliary", [True, False], ids=["auxiliary-target", "main-target"])
+async def test_a_photo_reply_is_sent_by_the_bot_that_posted_its_target(
+        helper, client, bot_id, channel_with_auxiliary_bots, slave_with_auxiliary_bots, bot_group, aux_bot_ids,
+        target_by_auxiliary):
+    channel, slave = channel_with_auxiliary_bots, slave_with_auxiliary_bots
+    await _ensure_users_in_group(client, bot_group, aux_bot_ids)
+    members, statuses = await _require_aux_membership(channel, bot_group)
+    if not members:
+        pytest.skip(f"No auxiliary bot is a member of the test group; probes={statuses}")
+    aux_id = int(members[0])
+    chat = slave.chat_with_alias
+    source = etm_utils.chat_id_to_str(chat=chat)
+    pool = channel.bot_manager.bot_pool
+    pool.on_bots_joined_chat([aux_id], bot_group)
+
+    async def send(*, target=None, last_sender_auxiliary):
+        pool.remove_affinity_for_bot(aux_id)
+        if last_sender_auxiliary:
+            pool.record_successful_auxiliary_send(source, aux_id)
+        sent = await asyncio.to_thread(slave.send_file_like_message, MsgType.Image,
+                                       Path("tests/mocks/image.png"), "image/png", chat, chat.other, target)
+        log = await wait_logged(channel, source, sent)
+        return sent, await client.get_messages(bot_group, ids=etm_utils.message_id_str_to_id(log.master_msg_id)[1])
+
+    with link_chats(channel, (chat,), bot_group):
+        target, target_post = await send(last_sender_auxiliary=target_by_auxiliary)
+        _, reply = await send(target=target, last_sender_auxiliary=not target_by_auxiliary)
+        assert target_post.sender_id == reply.sender_id == (aux_id if target_by_auxiliary else bot_id)
+        assert reply.reply_to_msg_id == target_post.id
+
+        await client.delete_messages(bot_group, target_post.id)
+        _, reply = await send(target=target, last_sender_auxiliary=not target_by_auxiliary)
+        assert reply.photo and reply.reply_to_msg_id is None
+    assert not channel.bot_manager._outbound_queue.has_queued_calls()

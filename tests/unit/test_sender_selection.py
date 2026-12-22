@@ -104,6 +104,21 @@ def test_required_sender_unknown_membership_rechecks_after_250ms() -> None:
     assert result.retry_at == now + 0.25
 
 
+@pytest.mark.parametrize("auxiliary, expected", [
+    (_auxiliary(10), "10"),
+    (_auxiliary(10, disabled=True), None),
+    (_auxiliary(10, membership=False), None),
+    (_auxiliary(20), None),
+], ids=["available", "disabled", "not-a-member", "removed"])
+def test_a_media_reply_uses_another_sender_only_when_its_own_is_unavailable(auxiliary: Mock, expected: str | None) -> None:
+    task = _task(required_sender_bot_id="10", operation="send_photo")
+
+    result = _manager(auxiliary).select_sender(task, _now())
+
+    assert result.selection is not None
+    assert result.selection.sender_bot_id == expected
+
+
 def test_main_bot_sentinel_selects_main_bot_without_sender_id() -> None:
     manager = _manager()
 

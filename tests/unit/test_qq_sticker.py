@@ -256,7 +256,9 @@ def test_a_refused_sticker_is_sent_once_as_its_picture_even_after_a_restart(
     sticker_call, picture_call = manager.transport.calls
     assert (sticker_call[0], picture_call[0]) == ("send_sticker", picture)
     assert stickers.sent == ["set-file-id" if in_set else "upload"] and received == [content]
-    assert picture_call[2].startswith("Alice:") and picture_call[3]["reply_to_message_id"] == 7
+    assert picture_call[2].startswith("Alice:")
+    assert all(call[3]["reply_to_message_id"] == 7 and call[3]["allow_sending_without_reply"]
+               for call in (sticker_call, picture_call))
     assert [(row.slave_message_id, row.media_type) for row in MsgLog.select()] == [("refused", media_type)]
     assert not list(manager._outbound_queue.media_dir.iterdir())
     assert [record.levelname for record in caplog.records

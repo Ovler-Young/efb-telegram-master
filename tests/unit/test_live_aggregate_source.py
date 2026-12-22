@@ -1085,6 +1085,21 @@ def test_a_repeated_image_that_replies_to_a_message_is_sent_on_its_own(runtime):
     assert calls == ["send_animation", "send_animation"]
 
 
+@pytest.mark.parametrize("target_sender, other_sender", [("10", None), (None, "10")])
+def test_an_image_reply_goes_through_the_bot_that_sent_its_target_even_after_a_restart(
+        runtime, make_queue, target_sender, other_sender):
+    manager, handler = runtime, processor(runtime)
+    manager.sender_id = target_sender
+    send_images(manager, handler, ("quoted", "Alice", "A.png"))
+    manager.sender_id = other_sender
+    send_images(manager, handler, ("reply", "Bob", "A.png", source("quoted")), drain=False)
+    restart(manager, make_queue=make_queue)
+    complete(manager)
+    kwargs = manager.transport.calls[-1][3]
+    assert kwargs["reply_to_message_id"] == 1 and kwargs["allow_sending_without_reply"]
+    assert MsgLog.get(MsgLog.slave_message_id == "reply").sender_bot_id == target_sender
+
+
 def test_a_copy_of_a_gif_that_never_arrived_is_sent_as_a_gif(runtime):
     manager = runtime
     manager.channel.flag.config["text_aggregation"] = True
