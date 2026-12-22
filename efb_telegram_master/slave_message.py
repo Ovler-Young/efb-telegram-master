@@ -86,6 +86,8 @@ class SlaveMessageProcessor(LocaleMixin):
         # Sources waiting for their QQ sticker to be made; True once QQ recalled them meanwhile.
         self._sticker_waits: dict[tuple[str, str], bool] = {}
         self._sticker_waits_lock = threading.Lock()
+        # Remote chats whose missing Telegram chat is logged already: one line for each until restart.
+        self._missing_chat_logged: set[str] = set()
 
     @classmethod
     def _source_time(cls, msg: Message) -> datetime.datetime | None:
@@ -382,7 +384,9 @@ class SlaveMessageProcessor(LocaleMixin):
                             topic_chat_id=tg_dest,
                             message_thread_id=thread_id,
                         )
-                else:
+                elif e.message != "Chat not found" or slave_origin_uid not in self._missing_chat_logged:
+                    if e.message == "Chat not found":
+                        self._missing_chat_logged.add(slave_origin_uid)
                     # No tg_dest yet: looking up the linked chat, or else the topic group, failed.
                     tg_chat = tg_dest or (self.db.get_chat_assoc(slave_uid=slave_origin_uid)
                                           or [self.channel.topic_group])[0]
