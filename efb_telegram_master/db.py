@@ -1132,7 +1132,7 @@ class DatabaseManager:
                 self.add_or_update_message_log(member_message(first), master_message, sender_bot_id=sender_bot_id)
                 row = self._locked_message_log(master_id)
                 assert row is not None
-                row.time = first["source_time"] or first["received_time"]
+                row.time = first["received_time"]
             misc = pickle.loads(bytes(row.pickle)) if row.pickle else {}
             misc["aggregate"] = saved
             row.pickle = pickle.dumps(misc, protocol=5)
