@@ -2,12 +2,12 @@
 
 The QQ slave marks a picture that QQ calls a sticker with ``VENDOR_KEY``. The first
 time a picture arrives, it is converted and the bot that sends the message uploads it
-as a sticker of its own. When the same picture comes again, its sticker is added to
-one of the main bot's sticker sets, owned by the first admin; the file ID of the
-sticker in the set is saved under the SHA-256 of the picture and sent for every later
-copy. A sticker in a set can be sent by every bot with that file ID, so no bot uploads
-the picture again. While no set can be written (for example after a flood limit), the
-sticker is sent without a set and a later copy tries again.
+as a sticker of its own. When the same picture comes again, it is sent the same way and
+its sticker is also added to one of the main bot's sticker sets, owned by the first
+admin; the file ID of the sticker in the set is saved under the SHA-256 of the picture
+and sent for every later copy. A sticker in a set can be sent by every bot with that
+file ID, so no bot uploads the picture again. While no set can be written (for example
+after a flood limit), a later copy tries again.
 
 Pictures that cannot become a sticker (too long or too large after conversion,
 unreadable, or refused by Telegram) are saved as refused and keep being sent as
@@ -56,7 +56,8 @@ T = TypeVar("T")
 VENDOR_KEY = "blueset.telegram.qq_sticker"
 """A slave sets this ``vendor_specific`` key to ``True`` on an image message that QQ marks as a sticker."""
 STICKER_KEY = "_qq_sticker"
-"""The sticker to send, stored on the message while it is sent: a file ID, or a sticker file to upload."""
+"""The ``send_sticker`` arguments, stored on the message while it is sent: its picture is queued as this
+sticker, and sent as the picture only if Telegram refuses the sticker."""
 
 SET_BASE_NAME = "qq_stickers"
 SET_TITLE = "QQ stickers"
@@ -193,7 +194,7 @@ class _Job:
     repeat: bool
     """The picture was sent before without a set; its sticker now goes into one."""
     done: threading.Event = field(default_factory=threading.Event)
-    sticker: str | InputFile | None = None
+    sticker: InputFile | None = None
 
 
 class QQStickers:
@@ -313,7 +314,7 @@ class QQStickers:
                     self._loop.run_until_complete(self._bot.request.shutdown())
             self._loop.close()
 
-    def _make(self, job: _Job) -> str | InputFile | None:
+    def _make(self, job: _Job) -> InputFile | None:
         try:
             sticker_format, content, filename = make_sticker(job.data)
             if not job.repeat:
@@ -323,7 +324,7 @@ class QQStickers:
                                                        [STICKER_EMOJI], sticker_format))
                 self._save(job.digest, file_id, name)
                 logger.info("Added QQ sticker %s to sticker set %s.", job.digest[:16], name)
-                return file_id
+                # This copy is still uploaded: right after the add, Telegram may refuse the file ID to other bots.
         except NotConvertible as reason:
             logger.warning("QQ sticker picture in %s stays a picture: %s", job.source, reason)
             self._save(job.digest, None, None)

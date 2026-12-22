@@ -43,6 +43,7 @@ from .locale_mixin import LocaleMixin
 from .msg_type import get_msg_type
 from .outbound import (
     HISTORY_REPLAY_KEY,
+    STICKER_PICTURE_KEY,
     SUPPLEMENTAL_KEY,
     QueuedDeliveryResult,
     HISTORY_SOURCE_PREFIX,
@@ -67,6 +68,7 @@ from .outbound import (
     SenderSelectionResult,
 )
 from .ptb_compat import Filters
+from .qq_sticker import STICKER_KEY
 from .rate_limiter import SlidingWindowRateLimiter
 from .transfer_timeout import media_size, parse_transfer_min_mbps, transfer_timeout
 
@@ -129,6 +131,7 @@ _INTERNAL_KWARGS = frozenset({
     '_queued_db_log_context',
     '_live_aggregate',
     HISTORY_REPLAY_KEY,
+    STICKER_PICTURE_KEY,
     SUPPLEMENTAL_KEY,
 })
 
@@ -990,6 +993,13 @@ class TelegramBotManager(LocaleMixin):
             raise QueueEnqueueError("_queued_db_log_context must be a QueuedDbLogContext when supplied.")
         if send_mode not in {"blocking", "eventual"}:
             raise QueueEnqueueError("_send_mode must be 'blocking' or 'eventual'.")
+        sticker = queued_kwargs.pop(STICKER_KEY, None)
+        if sticker is not None:
+            # Queue the sticker instead of the picture; its row keeps the picture in case Telegram refuses the sticker.
+            shared = {key: queued_kwargs[key]
+                      for key in ("message_thread_id", "reply_to_message_id", "disable_notification")}
+            operation, args, queued_kwargs = "send_sticker", args[:1], {
+                **shared, **cast(dict, sticker), STICKER_PICTURE_KEY: (operation, args, queued_kwargs)}
 
         chat_id = self._queued_chat_id_argument(operation, args, queued_kwargs)
         normalized_chat_id = self._normalize_telegram_chat_id(chat_id)
@@ -1825,6 +1835,18 @@ class TelegramBotManager(LocaleMixin):
                         return self.execute_queued_call(
                             replace(row, operation=fallback_operation), (), fallback_kwargs, selection
                         )
+            picture = kwargs.get(STICKER_PICTURE_KEY)
+            if picture is not None:
+                self.logger.warning(
+                    "Queue row %s (%s): Telegram refused the sticker (%s); sending its picture instead.",
+                    row.id, row.slave_id, error)
+                picture_operation, picture_args, picture_kwargs = picture
+                # The chat may have migrated since the picture was queued.
+                picture_args, picture_kwargs = self._rewrite_queued_chat_id(
+                    picture_operation, picture_args, picture_kwargs, self._normalize_telegram_chat_id(
+                        self._queued_chat_id_argument(row.operation, telegram_args, telegram_kwargs)))
+                return self.execute_queued_call(
+                    replace(row, operation=picture_operation), picture_args, picture_kwargs, selection)
             if not error.message.lower().startswith("can't parse entities") or "parse_mode" not in telegram_kwargs:
                 raise
             telegram_args, telegram_kwargs, _ = self._without_custom_emoji(

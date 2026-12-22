@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image
 from telegram import Chat, Message, Sticker, StickerSet
-from telegram.error import BadRequest, RetryAfter
+from telegram.error import BadRequest, RetryAfter, TimedOut
 
 from efb_telegram_master import qq_sticker
 from efb_telegram_master.db import MsgLog
@@ -20,9 +20,16 @@ from efb_telegram_master.qq_sticker import (
     NotConvertible,
     QQStickers,
     make_sticker,
+    sticker_digest,
 )
+from tests.unit.test_live_aggregate import source
 from tests.unit.test_live_aggregate_runtime import complete, runtime  # noqa: F401
-from tests.unit.test_live_aggregate_source import processor, remove, send_images
+from tests.unit.test_live_aggregate_source import (
+    processor,
+    remove,
+    restart,
+    send_images,
+)
 
 MOCKS = Path(__file__).parent.parent / "mocks"
 needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed")
@@ -93,11 +100,13 @@ def stickers(runtime):  # noqa: F811
     qq.start()
     manager.channel.qq_stickers = qq
     manager.channel.flag.config["text_aggregation"] = True
-    sent = []
+    sent, errors = [], []
 
     def send_sticker(chat_id, sticker, **kwargs):
         sent.append(sticker if isinstance(sticker, str) else "upload")  # else a sticker file of its own
         manager.transport.calls.append(("send_sticker", chat_id, sticker, kwargs))
+        if errors:
+            raise errors.pop(0)
         file_id = sticker if isinstance(sticker, str) else f"upload-{len(sent)}"
         message = Message(len(manager.transport.messages) + 1, datetime.datetime.now().astimezone(),
                           Chat(chat_id, "supergroup"),
@@ -112,7 +121,7 @@ def stickers(runtime):  # noqa: F811
     manager.transport.send_sticker = send_sticker
     manager.transport.edit_message_reply_markup = edit_message_reply_markup
     try:
-        yield SimpleNamespace(manager=manager, handler=processor(manager), bot=bot, sent=sent, qq=qq)
+        yield SimpleNamespace(manager=manager, handler=processor(manager), bot=bot, sent=sent, errors=errors, qq=qq)
     finally:
         qq.stop()
 
@@ -149,7 +158,7 @@ def test_a_sticker_joins_a_set_when_it_comes_again_and_is_then_sent_by_its_file_
     stickers.manager.channel.flag.config["text_aggregation"] = False
     for uid, author in (("first", "Alice"), ("second", "Bob"), ("third", "Carol")):
         send_images(stickers.manager, stickers.handler, (uid, author, "A.png"))
-    assert stickers.sent == ["upload", "qq_stickers_by_etm_bot-0", "qq_stickers_by_etm_bot-0"]
+    assert stickers.sent == ["upload", "upload", "qq_stickers_by_etm_bot-0"]
     assert stickers.bot.sets == {"qq_stickers_by_etm_bot": ["qq_stickers_by_etm_bot-0"]}
 
 
@@ -173,7 +182,8 @@ def test_a_failed_set_write_is_logged_and_tried_again_after_a_pause(
     for uid, later in (("first", 0), ("fails", 0), ("paused", seconds - 1), ("tried again", 2)):
         now[0] += later
         send_images(stickers.manager, stickers.handler, (uid, "Alice", "A.png"))
-    assert stickers.sent == ["upload"] * 3 + ["qq_stickers_by_etm_bot-0"]
+    assert stickers.sent == ["upload"] * 4
+    assert stickers.bot.sets == {"qq_stickers_by_etm_bot": ["qq_stickers_by_etm_bot-0"]}
     assert stickers.bot.calls.count("create_new_sticker_set") == failures + 1
     warnings = qq_warnings(caplog)
     assert len(warnings) == 1 and str(error) in warnings[0]
@@ -215,6 +225,51 @@ def test_a_removed_sticker_says_so_in_its_buttons(stickers, monkeypatch, caplog,
     assert operation == "edit_message_reply_markup"
     assert markup.inline_keyboard[-1][0].text == "[message removed]"
     assert "Failed to mark" not in caplog.text and "discarded" not in caplog.text
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("in_set, file, picture, media_type", [
+    (False, "A.png", "send_photo", "Photo"), (True, "animation_0.gif", "send_animation", "Animation")])
+def test_a_refused_sticker_is_sent_once_as_its_picture_even_after_a_restart(
+        stickers, monkeypatch, caplog, make_queue, in_set, file, picture, media_type):
+    mark_images(monkeypatch)
+    manager, content = stickers.manager, (MOCKS / file).read_bytes()
+    if in_set:
+        manager.channel.db.add_qq_sticker(sticker_digest(io.BytesIO(content))[0], "set-file-id", "a_set")
+    monkeypatch.setattr(stickers.handler, "_resolve_reply_target", lambda *args: 7)
+    send_images(manager, stickers.handler, ("refused", "Alice", file, source("quoted")), drain=False)
+    restart(manager, make_queue=make_queue)
+    received, send = [], getattr(manager.transport, picture)
+    monkeypatch.setattr(manager.transport, picture, lambda chat_id, media, **kwargs: (
+        received.append(media.input_file_content.read()), send(chat_id, media, **kwargs))[1])
+    stickers.errors.append(BadRequest("Wrong file identifier/http url specified"))
+    while manager._outbound_queue.has_waiting_rows():
+        complete(manager)
+    sticker_call, picture_call = manager.transport.calls
+    assert (sticker_call[0], picture_call[0]) == ("send_sticker", picture)
+    assert stickers.sent == ["set-file-id" if in_set else "upload"] and received == [content]
+    assert picture_call[2].startswith("Alice:") and picture_call[3]["reply_to_message_id"] == 7
+    assert [(row.slave_message_id, row.media_type) for row in MsgLog.select()] == [("refused", media_type)]
+    assert not list(manager._outbound_queue.media_dir.iterdir())
+    assert [record.levelname for record in caplog.records
+            if "refused the sticker" in record.getMessage()] == ["WARNING"]
+
+
+def test_a_sticker_whose_answer_is_lost_is_not_also_sent_as_its_picture(stickers, monkeypatch):
+    mark_images(monkeypatch)
+    scheduler = stickers.manager._outbound_scheduler
+    stickers.errors.extend([TimedOut(), TimedOut()])
+    send_images(stickers.manager, stickers.handler, ("lost", "Alice", "A.png"), drain=False)
+    for _ in range(3):  # sent once more, then held
+        scheduler._row_not_before.clear()
+        scheduler.dispatch_once()
+        for submitted in scheduler.in_flight.values():
+            submitted.future.exception(timeout=2)
+        scheduler.harvest_completed()
+    assert [call[0] for call in stickers.manager.transport.calls] == ["send_sticker", "send_sticker"]
+    [(hold,)] = stickers.manager._outbound_queue.connection.execute(
+        "SELECT delivery_hold FROM outbound_queue").fetchall()
+    assert hold.startswith("uncertain:TimedOut")
 
 
 def send_while_held(stickers, monkeypatch, during, image=("first", "Alice", "animation_0.gif")):
