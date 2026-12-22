@@ -1757,6 +1757,7 @@ class OutboundQueue:
                 pass
 
     def _cleanup_orphan_media(self) -> None:
+        from .queued_log import decode_aggregation
         referenced: set[str] = set()
         try:
             queued = self.connection.execute("SELECT COUNT(*) FROM outbound_queue").fetchone()[0]
@@ -1767,8 +1768,8 @@ class OutboundQueue:
                     int(queued), self.MAX_ORPHAN_SCAN_ROWS,
                 )
                 return
-            cursor = self.connection.execute("SELECT id FROM outbound_queue")
-            for (row_id,) in cursor:
+            cursor = self.connection.execute("SELECT id, log_context FROM outbound_queue")
+            for row_id, log_context in cursor:
                 with self._payload_reader(int(row_id)) as payload:
                     version = payload.read(1)
                     if version == b"\x01":
@@ -1782,6 +1783,10 @@ class OutboundQueue:
                         return
                     try:
                         value = pickle.Unpickler(payload).load()
+                        # The files of a combined message that is not built yet are in its members.
+                        members: list[_StoredMediaSnapshot] = []
+                        self._collect_media_references(decode_aggregation(bytes(log_context or b"")), members)
+                        referenced.update(item.storage_name for item in members if item.storage_name is not None)
                     except Exception:
                         # A corrupt live row may still reference any sidecar name.
                         # Preserve all files rather than risk deleting its media.

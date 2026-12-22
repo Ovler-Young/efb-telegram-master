@@ -16,9 +16,15 @@ from typing_extensions import NotRequired, TypedDict
 from . import queued_log
 from .custom_emoji import AuthorEmojiHeader, UserEmoji, body_custom_emoji, custom_emoji_tag
 from .message import ETMMsg
+from .msg_type import TGMsgType
+from .outbound import RICH_MEDIA_LIMIT, RICH_MEDIA_SLOT
+from .queued_log import message_part
 from .utils import (
     DEFAULT_TIMEZONE, EFBChannelChatIDStr, chat_id_str_to_id, chat_id_to_str, format_message_time, removed_text,
 )
+
+
+RICH_TEXT_LENGTH = 32768  # Telegram's limit for a text with files in it.
 
 
 class SourceReply(TypedDict):
@@ -42,6 +48,7 @@ class SourceMember(TypedDict):
     source_revision: int
     status: str
     replacement_master_msg_id: Optional[str]
+    media: NotRequired[Tuple[TGMsgType, object]]  # The kind and stored file of a part Telegram does not have yet.
 
 
 class MemberRange(TypedDict):
@@ -65,6 +72,7 @@ class RenderedAggregate:
     html: str
     text: str
     ranges: List[MemberRange]
+    media: List[Tuple[TGMsgType, object]]  # The files for the slots in the HTML.
 
 
 def member_identity(member: SourceMember) -> Tuple[str, str]:
@@ -191,6 +199,19 @@ def member_message(member: SourceMember) -> ETMMsg:
     return queued_log.decode(member["snapshot"])[0]
 
 
+def shown_media(member: SourceMember, message: ETMMsg) -> Optional[Tuple[TGMsgType, object]]:
+    """The kind and file of the picture or video a part shows: stored at first, a Telegram file ID once delivered."""
+    if member["status"] == MemberStatus.REDIRECTED or not message_part(message):
+        return None
+    return member.get("media") or ((message.type_telegram, message.file_id) if message.file_id else None)
+
+
+def whole_message(member: SourceMember, message: ETMMsg) -> Optional[Tuple[str, object]]:
+    """What the parts of one source message have in common; None for a message that is not a part."""
+    part = message_part(message)
+    return (member["origin_uid"], part["id"]) if part else None
+
+
 def _body_html(message: ETMMsg, admin_id: Optional[int], self_mentions: List[Tuple[int, int]]) -> str:
     text = message.text or ""
     substitutions: Mapping[tuple[int, int], Chat | ChatMember] = message.substitutions or {}
@@ -227,10 +248,11 @@ def _author_html(header: str, member: SourceMember,
     return AuthorEmojiHeader(header, emoji, offset).html_with_emoji()
 
 
-def _length_limit(confirmed: Optional[AggregatePayload]) -> int:
-    """A photo's caption holds less text than a message."""
-    caption = confirmed and confirmed.get("caption")
-    return int(MessageLimit.CAPTION_LENGTH if caption else MessageLimit.MAX_TEXT_LENGTH)
+def length_limit(confirmed: Optional[AggregatePayload], files: int) -> int:
+    """A photo's caption holds less text than a message, a message with files in its text more."""
+    if confirmed.get("caption") if confirmed else files == 1:
+        return int(MessageLimit.CAPTION_LENGTH)
+    return RICH_TEXT_LENGTH if files else int(MessageLimit.MAX_TEXT_LENGTH)
 
 
 def render_members(members: List[SourceMember], *, admin_id: Optional[int] = None,
@@ -242,11 +264,16 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
 
     ``author_emoji`` looks up an author's custom emoji in memory; the HTML then carries it in that
     author's header. The text and ranges are the same either way. ``hour12`` shows the times as
-    messages posted before the 24-hour format did.
+    messages posted before the 24-hour format did. The parts of one source message share a header, and
+    the HTML has a slot in the place of each file.
     """
     html_parts: List[str] = []
     text_parts: List[str] = []
     ranges: List[MemberRange] = []
+    media: List[Tuple[TGMsgType, object]] = []
+    messages = [member_message(member) for member in members]
+    wholes = [whole_message(member, message) for member, message in zip(members, messages)]
+    worded = {whole for whole, message in zip(wholes, messages) if message.text}
     removed_displays = {}
     if confirmed and not history:
         removed = {member_identity(child) for child in confirmed["children"] if child["status"] == MemberStatus.REMOVED}
@@ -258,9 +285,10 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
                 if visible.endswith(("[message removed]", "[removed]")):
                     removed_displays[range_identity] = visible
     offset = 0
-    for member in members:
+    for index, (member, message, whole) in enumerate(zip(members, messages, wholes)):
         if history and member["status"] == MemberStatus.REDIRECTED:
             continue
+        continues = whole is not None and index > 0 and wholes[index - 1] == whole
         name = member.get("display_prefix")
         if name is None:
             name = member["author_name"]
@@ -274,10 +302,12 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
             body_html = html.escape(body)
             reply_text = ""
         else:
-            message = member_message(member)
             body = message.text or ""
             body_html = _body_html(message, admin_id, member["self_mentions"])
-            if not history and member["status"] == MemberStatus.REMOVED:
+            if whole:
+                body, body_html = body.strip("\r\n"), body_html.strip("\r\n")
+            if (not history and member["status"] == MemberStatus.REMOVED
+                    and (body or not continues and whole not in worded)):
                 body_html = removed_text(body)
                 if not body:
                     body = "[message removed]"
@@ -301,27 +331,39 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
                 prefix = f"{author_prefix} {timestamp}\n" if name else f"{timestamp}\n"
                 author_html = f"{_author_html(author_prefix, member, author_emoji)} " if name else ""
                 prefix_html = author_html + f"<code>{timestamp}</code>\n"
+        if continues:
+            prefix = prefix_html = "\n" if body else ""
         visible = prefix + reply_text + body
         visible_html = prefix_html + html.escape(reply_text) + body_html
+        if whole:
+            visible, visible_html = visible.rstrip("\n"), visible_html.rstrip("\n")
+        shown = shown_media(member, message)
+        if shown:
+            media.append(shown)
+            visible_html += RICH_MEDIA_SLOT
         previous_display = removed_displays.get(member_identity(member))
-        if member["status"] == MemberStatus.REMOVED and previous_display is not None and previous_display != visible:
+        if not whole and member["status"] == MemberStatus.REMOVED and previous_display not in (None, visible):
             # Older containers already replaced these sources with a removal marker.
             visible, visible_html = previous_display, html.escape(previous_display)
-        if text_parts:
+        if text_parts and not continues:
             offset += 2
         ranges.append(MemberRange(origin_uid=member["origin_uid"], source_id=member["source_id"],
                                   start=offset, end=offset + utf16_length(visible)))
         offset += utf16_length(visible)
-        text_parts.append(visible)
-        html_parts.append(visible_html)
+        if continues:
+            text_parts[-1] += visible
+            html_parts[-1] += visible_html
+        else:
+            text_parts.append(visible)
+            html_parts.append(visible_html)
     if not text_parts:
-        return RenderedAggregate("[message removed]", "[message removed]", [])
+        return RenderedAggregate("[message removed]", "[message removed]", [], [])
     if (not history and not _compact_status and
-            len("\n\n".join(text_parts)) > _length_limit(confirmed) and
+            len("\n\n".join(text_parts)) > length_limit(confirmed, len(media)) and
             any(member["status"] == MemberStatus.REDIRECTED for member in members)):
         return render_members(members, admin_id=admin_id, display_timezone=display_timezone,
                               confirmed=confirmed, author_emoji=author_emoji, hour12=hour12, _compact_status=True)
-    return RenderedAggregate("\n\n".join(html_parts), "\n\n".join(text_parts), ranges)
+    return RenderedAggregate("\n\n".join(html_parts), "\n\n".join(text_parts), ranges, media)
 
 
 def make_aggregate(members: List[SourceMember], revision: int, *,
@@ -346,7 +388,10 @@ def aggregate_fits(members: List[SourceMember], *, max_members: int = 200,
     """
     payload_members = members if include_redirected_payload else [
         member for member in members if member["status"] != MemberStatus.REDIRECTED]
+    rendered = render_members(members, admin_id=admin_id, display_timezone=display_timezone, confirmed=confirmed)
+    files = len(rendered.media)
     return (len(members) <= max_members and
-            len(render_members(members, admin_id=admin_id, display_timezone=display_timezone,
-                               confirmed=confirmed).text) <= _length_limit(confirmed) and
+            # Telegram cannot turn a photo with a caption into a text with files in it.
+            files <= (1 if confirmed and confirmed.get("caption") else RICH_MEDIA_LIMIT) and
+            len(rendered.text) <= length_limit(confirmed, files) and
             len(pickle.dumps(payload_members, protocol=5)) <= max_payload_bytes)

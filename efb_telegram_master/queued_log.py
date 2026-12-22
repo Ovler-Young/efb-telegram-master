@@ -12,6 +12,12 @@ from .custom_emoji import BODY_EMOJI_VENDOR_KEY, body_custom_emoji
 from .message import ETMMsg
 
 
+MESSAGE_PART_VENDOR_KEY = "blueset.telegram.message_part"
+"""Set by a slave that splits one message into several: ``{"id": ..., "number": 1 to total, "total": ...}``.
+
+Part 1 has the message's own uid, part n this uid with ``_<n-1>`` added."""
+
+
 class LogMessage(ETMMsg):
     """Only used for durable MsgLog input, never as a media delivery object."""
 
@@ -46,9 +52,14 @@ def _identity(chat):
     return GroupChat(module_id=chat.module_id, uid=chat.uid, with_self=False)
 
 
+def message_part(message) -> dict | None:
+    return (getattr(message, "vendor_specific", None) or {}).get(MESSAGE_PART_VENDOR_KEY)
+
+
 def snapshot(message: ETMMsg) -> LogMessage:
     # These are precisely the message inputs consumed by add_or_update_message_log
-    # and pickle_misc_msg, plus the body's custom emoji that a combined message shows.
+    # and pickle_misc_msg, plus the body's custom emoji that a combined message shows
+    # and which part of a message this is.
     # In particular, do not copy __dict__, file/path, other vendor data, or the
     # recursively quoted message graph.
     result = LogMessage(
@@ -73,6 +84,9 @@ def snapshot(message: ETMMsg) -> LogMessage:
     emoji = body_custom_emoji(message)
     if emoji:
         result.vendor_specific = {BODY_EMOJI_VENDOR_KEY: [(start, end, emoji_id) for (start, end), emoji_id in emoji.items()]}
+    part = message_part(message)
+    if part:
+        result.vendor_specific = {**(result.vendor_specific or {}), MESSAGE_PART_VENDOR_KEY: part}
     return result
 
 

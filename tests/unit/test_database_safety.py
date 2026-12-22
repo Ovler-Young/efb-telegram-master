@@ -1320,7 +1320,7 @@ def test_source_member_status_rows_load_and_progress(sqlite_source, manager_fact
     assert [(child["status"], child["source_revision"]) for child in raw] == [
         ("redirected", 2), ("removed", 2), ("active", 1)]
     assert raw[0]["replacement_master_msg_id"] == "-100.2"
-    assert set(raw[0]) == set(SourceMember.__annotations__)
+    assert set(raw[0]) == SourceMember.__required_keys__
 
     # Standalone output: removal, then an edit re-activates the member with the next revision.
     standalone = source("solo", "solo text")

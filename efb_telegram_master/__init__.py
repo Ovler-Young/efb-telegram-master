@@ -800,6 +800,7 @@ class TelegramChannel(MasterChannel):
         self.qq_stickers.stop()
         self.chat_binding.chat_sweep_stopped.set()
         self.chat_binding.title_sync_worker.shutdown(wait=False, cancel_futures=True)
+        self.slave_messages.send_all_parts()
         self.bot_manager.graceful_stop()
         self.master_messages.stop_worker()
         self.db.stop_worker()

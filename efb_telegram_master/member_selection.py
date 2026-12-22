@@ -9,8 +9,9 @@ from typing import TYPE_CHECKING, Optional, Tuple
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import CallbackContext, CallbackQueryHandler
 
-from .aggregate import MemberStatus, member_identity, member_message, utf16_length
+from .aggregate import MemberStatus, SourceMember, member_identity, member_message, utf16_length, whole_message
 from .ptb_compat import sync_reply_text
+from .queued_log import message_part
 from .selection_session import (
     SESSION_SECONDS,
     expire_stale,
@@ -27,6 +28,14 @@ if TYPE_CHECKING:
     from .message import ETMMsg
 
 SourceIdentity = Tuple[str, str]
+
+
+def _whole_messages(children: list[SourceMember]) -> dict[object, list[SourceMember]]:
+    """The members of each source message; only one that came in parts has several."""
+    wholes: dict[object, list[SourceMember]] = {}
+    for child in children:
+        wholes.setdefault(whole_message(child, member_message(child)) or member_identity(child), []).append(child)
+    return wholes
 
 
 def current_source_route(channel: 'TelegramChannel', origin: str) -> Tuple[int, Optional[str]]:
@@ -133,8 +142,10 @@ class SourceMemberSelector:
         aggregate = target.aggregate
         assert aggregate is not None
         identity = self.quoted_identity(update, target)
-        if identity is None and len(aggregate['children']) == 1:
-            identity = member_identity(aggregate['children'][0])
+        children = aggregate['children']
+        if identity is None and (len(children) == 1 or len({child['author_uid'] for child in children}) == 1
+                                 and any(message_part(member_message(child)) for child in children)):
+            identity = member_identity(children[0])
         if identity and identity[0] == destination:
             result = self.resolve(target, identity)
             if result:
@@ -149,7 +160,7 @@ class SourceMemberSelector:
         aggregate = target.aggregate
         assert aggregate is not None
         assert update.effective_chat is not None and update.effective_message is not None
-        identities = [member_identity(child) for child in aggregate['children']
+        identities = [member_identity(child) for child, *_ in _whole_messages(aggregate['children']).values()
                       if child['origin_uid'] == destination and self.resolve(target, member_identity(child))]
         if not identities:
             return self.processor.bot.reply_error(update, self.processor._(
@@ -174,11 +185,12 @@ class SourceMemberSelector:
     def keyboard(self, token: str, session: MemberSelection, target: 'MsgLog', page: int):
         aggregate = target.aggregate
         assert aggregate is not None
-        children = {member_identity(child): child for child in aggregate['children']}
+        wholes = {member_identity(parts[0]): parts for parts in _whole_messages(aggregate['children']).values()}
         rows = []
         for index in range(page * self.PAGE_SIZE, min((page + 1) * self.PAGE_SIZE, len(session.identities))):
-            member = children[session.identities[index]]
-            label = '{}: {}'.format(member['author_name'], ' '.join((member_message(member).text or '').split()))
+            parts = wholes[session.identities[index]]
+            text = ' '.join(member_message(part).text or '' for part in parts)
+            label = '{}: {}'.format(parts[0]['author_name'], ' '.join(text.split()))
             rows.append([InlineKeyboardButton(label[:80], callback_data=f'member:{token}:s:{index}')])
         navigation = []
         if page:

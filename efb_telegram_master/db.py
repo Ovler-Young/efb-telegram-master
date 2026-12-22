@@ -49,7 +49,9 @@ from .message import ETMMsg
 from .msg_type import TGMsgType
 from .aggregate import (
     AggregatePayload, MemberEvent, MemberStatus, SourceMember, apply_member_event, member_identity, member_message,
+    shown_media,
 )
+from .queued_log import MESSAGE_PART_VENDOR_KEY, message_part
 from .utils import TelegramChatID, EFBChannelChatIDStr, TgChatMsgIDStr, message_id_to_str, \
     chat_id_to_str, OldMsgID, chat_id_str_to_id, TelegramMessageID, TelegramTopicID, message_id_str_to_id, quote_text_key
 
@@ -123,6 +125,7 @@ PickledDict = TypedDict('PickledDict', {
     "is_system": bool,
     "attributes": MessageAttribute,
     "commands": MessageCommands,
+    "message_part": Dict[str, Any],
     "substitutions": Dict[Tuple[int, int], EFBChannelChatIDStr],
     "reactions": Dict[ReactionName, Collection[EFBChannelChatIDStr]]
 }, total=False)
@@ -133,6 +136,7 @@ Dict entries for ``pickle`` field of ``msglog`` log.
 - ``is_system``
 - ``attributes``
 - ``commands``
+- ``message_part``: which part of a split message this is
 - ``substitutions``: ``Dict[Tuple[int, int], SlaveChatID]``
 - ``reactions``: ``Dict[str, Collection[SlaveChatID]]``
 """
@@ -302,6 +306,8 @@ class MsgLog(BaseModel):
                 msg.attributes = misc_data['attributes']
             if 'commands' in misc_data:
                 msg.commands = misc_data['commands']
+            if 'message_part' in misc_data:
+                msg.vendor_specific = {MESSAGE_PART_VENDOR_KEY: misc_data['message_part']}
             if 'substitutions' in misc_data:
                 subs = Substitutions({})
                 for sk, sv in misc_data['substitutions'].items():
@@ -845,6 +851,9 @@ class DatabaseManager:
                 k: chat_id_to_str(chat=v)
                 for k, v in message.substitutions.items()
             }
+        part = message_part(message)
+        if part:
+            data['message_part'] = part
         if message.reactions:
             data['reactions'] = {
                 k: tuple(chat_id_to_str(chat=i) for i in v)
@@ -1140,9 +1149,16 @@ class DatabaseManager:
                 row.time = first["received_time"]
             misc = pickle.loads(bytes(row.pickle)) if row.pickle else {}
             misc["aggregate"] = saved
-            row.pickle = pickle.dumps(misc, protocol=5)
             row.text = aggregate["confirmed_text"]
             columns = [MsgLog.pickle, MsgLog.text]
+            picture = next((message for member in saved["children"]
+                            if shown_media(member, message := member_message(member))), None)
+            if picture:
+                misc["file_bot_id"] = picture.file_bot_id
+                row.msg_type, row.media_type = picture.type.name, picture.type_telegram.value
+                row.file_id, row.mime = picture.file_id, picture.mime
+                columns += [MsgLog.msg_type, MsgLog.media_type, MsgLog.file_id, MsgLog.mime]
+            row.pickle = pickle.dumps(misc, protocol=5)
             if first_insert:
                 columns.append(MsgLog.time)
             topic = getattr(master_message, "message_thread_id", None)

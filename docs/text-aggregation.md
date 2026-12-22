@@ -212,6 +212,36 @@ Use it to tell which rule split a run of messages into several containers.
 `capacity` closes follow `text_aggregation_max_members` and
 `text_aggregation_max_payload_bytes`.
 
+## Messages in parts
+
+A slave channel may have to hand over one source message as several EFB
+messages, for example a QQ message with text and pictures. It marks each of
+them with `msg.vendor_specific["blueset.telegram.message_part"]`, such as
+`{"id": "123", "number": 1, "total": 5}`. The first part has the `uid` of the
+source message, the others add `_1`, `_2` and so on. ETM collects the parts and
+sends them as one Telegram message with every picture, GIF and video in its
+place. This does not depend on the text aggregation preference of the chat. Each
+part is a source member under one shared header.
+
+- A message with a single file goes out as a normal photo, GIF or video with the
+  text as its caption. If the text is longer than a caption, it is a message of
+  its own.
+- Parts that exceed Telegram's limits (50 files or 32,768 characters) go out as
+  several messages in order. The cut is between two senders of a forwarded
+  record where possible.
+- Any other part, such as a sticker or a file, is a message of its own between
+  the parts before and after it.
+- If the last part has not come 60 seconds after the first one, the parts that
+  came are sent without it.
+- Removing the first part removes all of them. An edit changes only the part it
+  names. A photo with a caption cannot take a second picture, so that picture
+  goes out on its own and its part shows `[message moved]`.
+- A reply in Telegram goes to the first part, without a menu, if everything in
+  the message is from one sender.
+
+A queued member names its stored file in `media`. Once Telegram has the file,
+the member's `snapshot` holds the Telegram file ID instead.
+
 ## Author custom emoji
 
 An author header in a combined message shows the author's custom emoji (the

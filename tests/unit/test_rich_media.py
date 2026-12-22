@@ -34,7 +34,10 @@ class Telegram:
         self.timeouts.append(timeouts)
         if self.calls_before_a_wait and len(self.timeouts) % (self.calls_before_a_wait + 1) == 0:
             raise RetryAfter(0)
-        message, files = api_kwargs["rich_message"], []
+        message, files, kind = api_kwargs.get("rich_message"), [], method.removeprefix("send").lower()
+        if message is None:
+            file = api_kwargs["media"] if method == "editMessageMedia" else {**api_kwargs, "type": kind, "media": api_kwargs[kind]}
+            message, kind = {"html": file["caption"], "media": [{"media": file}]}, file["type"]
         if "id=none" in message["html"] and self.lost_search_answers:
             self.lost_search_answers -= 1
             accepted_then_lost_response([])()
@@ -59,7 +62,11 @@ class Telegram:
         if self.lost_answers:
             self.lost_answers -= 1
             accepted_then_lost_response([])()
-        return {"message_id": 100, "date": 1, "chat": {"id": CHAT, "type": "supergroup"}, "rich_message": {"blocks": [
+        answer = {"message_id": 100, "date": 1, "chat": {"id": CHAT, "type": "supergroup"}}
+        if "rich_message" not in api_kwargs:
+            file = {"file_id": f"id of {files[0]}", "file_unique_id": "unique", "width": 1, "height": 1}
+            return {**answer, "caption": message["html"], kind: [file] if kind == "photo" else file}
+        return {**answer, "rich_message": {"blocks": [
             {"type": "photo", "photo": [{"file_id": "small"}, {"file_id": f"id of {file}"}]} for file in files]}}
 
 
@@ -83,7 +90,7 @@ def test_a_refused_picture_is_left_out_and_the_others_arrive_in_one_message(tmp_
                             b"one", b"bad", "id of old", b"four")
     _run(_manager(queue, telegram))
     shown = [f'<img src="tg://photo?id={index}"/>' for index in (0, 2, 3)]
-    assert telegram.posted == [(f"a<br/>{shown[0]}bc{shown[1]}{shown[2]}", ["one", "old", "four"])]
+    assert telegram.posted == [(f"a{shown[0]}bc<tg-collage>{shown[1]}{shown[2]}</tg-collage>", ["one", "old", "four"])]
     assert waiter.result(timeout=1).api_kwargs[RICH_MEDIA_KEY] == ["id of one", None, "id of old", "id of four"]
     assert "file 2 of 4 discarded: error=IMAGE_PROCESS_FAILED" in caplog.text
     assert _row(queue, row_id) is None and not list(queue.media_dir.iterdir())
@@ -192,7 +199,20 @@ def test_a_song_sent_as_a_file_stays_a_file(tmp_path, make_queue):
     queue, telegram = make_queue(tmp_path), Telegram()
     _queue(queue, "send_message", "text", **{RICH_MEDIA_KEY: [InputMediaDocument(b"song")]})
     _run(_manager(queue, telegram))
-    assert telegram.posted == [('text<tg-document src="tg://document?id=0"></tg-document>', ["song"])]
+    _queue(queue, "send_message", "text", b"one", **{RICH_MEDIA_KEY: [InputMediaDocument(b"song"), InputMediaPhoto(b"one")]})
+    _run(_manager(queue, telegram))
+    assert telegram.posted == [("text", ["song"]), (
+        'text<tg-document src="tg://document?id=0"></tg-document><img src="tg://photo?id=1"/>', ["song", "one"])]
+
+
+@pytest.mark.parametrize("text, single", [("&lt;" * 1024, True), ("&lt;" * 1025, False)])
+def test_one_picture_is_a_normal_photo_if_the_text_fits_under_it(tmp_path, make_queue, text, single):
+    queue, telegram = make_queue(tmp_path), Telegram()
+    _, waiter = _queue(queue, "send_message", f"<b>{text}</b>{RICH_MEDIA_SLOT}", b"one")
+    _run(_manager(queue, telegram))
+    assert telegram.posted[0][0] == f"<b>{text}</b>" + ("" if single else '<img src="tg://photo?id=0"/>')
+    receipt = waiter.result(timeout=1)
+    assert receipt.api_kwargs[RICH_MEDIA_KEY] == ["id of one"] and bool(receipt.photo) == single
 
 
 def test_an_applied_edit_whose_answer_was_lost_still_returns_the_file_ids(tmp_path, make_queue):
@@ -239,4 +259,4 @@ def test_the_time_limits_count_every_file_and_an_incapable_bot_sends_plain_emoji
         queue.close_payload_resources(queue.payload_closeables(args, kwargs))
     assert telegram.timeouts == [{"read_timeout": 18, "write_timeout": 23}]
     assert queue.blocking_timeout(row.payload) == 303
-    assert telegram.posted[0][0].startswith("🙂<img")
+    assert telegram.posted[0][0].startswith("🙂<tg-collage><img")
