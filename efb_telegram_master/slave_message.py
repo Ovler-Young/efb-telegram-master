@@ -1,5 +1,6 @@
 # coding=utf-8
 
+import copy
 import datetime
 import hashlib
 import html
@@ -16,6 +17,7 @@ from collections import defaultdict
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import BinaryIO, Callable, Tuple, Optional, TYPE_CHECKING, List, IO, Union, cast
@@ -39,6 +41,7 @@ from ehforwarderbot.message import LinkAttribute, LocationAttribute, MessageComm
 from ehforwarderbot.status import ChatUpdates, MemberUpdates, MessageRemoval, MessageReactionsUpdate
 from ehforwarderbot.types import MessageID
 from . import qq_sticker, utils
+from .aggregate import MemberEvent, SourceMember, apply_member_event, make_source_member, member_identity, member_message
 from .aggregation_states import ContextKind
 from .bot_manager import QueuedDbLogContext
 from .chat_destination_cache import ChatDestinationCache
@@ -49,9 +52,10 @@ from .custom_emoji import AuthorEmojiHeader, DatedHeader, UserEmoji, body_custom
     strip_custom_emoji_tag
 from .locale_mixin import LocaleMixin
 from .message import ETMMsg
-from .msg_type import get_msg_type
+from .msg_type import TGMsgType, get_msg_type
 from .outbound import RequiredSenderUnavailableError, SenderSelection
 from .ptb_compat import sync_reply_text
+from .queued_log import MESSAGE_PART_VENDOR_KEY, message_part
 from .utils import TelegramChatID, TelegramTopicID, TelegramMessageID, OldMsgID, link_text, removal_edit
 
 if TYPE_CHECKING:
@@ -60,9 +64,21 @@ if TYPE_CHECKING:
     from .db import DatabaseManager
 
 
+@dataclass
+class _CollectedParts:
+    """The parts of one source message that came so far, each with its header and its source member."""
+    key: Tuple[str, int, Optional[str]]
+    timer: threading.Timer
+    parts: List[Tuple[Message, str, SourceMember]]
+    silent: bool = True
+    digest: Optional[bytes] = None
+
+
 class SlaveMessageProcessor(LocaleMixin):
     """Process messages as Message objects from slave channels."""
 
+    PARTS_WAIT_SECONDS = 60
+    """The parts that came are sent this long after the first one if the last one does not come."""
     REACTION_DB_WAIT_TIMEOUT = 2.0
     REACTION_DB_WAIT_INTERVAL = 0.05
     REMOTE_IMAGE_URL_VENDOR_KEY = "blueset.telegram.image_url"
@@ -88,6 +104,8 @@ class SlaveMessageProcessor(LocaleMixin):
         self._pending_slave_messages_lock = threading.Lock()
         self._known_forum_chat_ids: dict[int, float] = {}
         self._known_forum_chat_ids_lock = threading.Lock()
+        self._collected_parts: dict[tuple[str, object], _CollectedParts] = {}
+        self._collected_parts_lock = threading.RLock()
         # Remote chats whose missing Telegram chat is logged already: one line for each until restart.
         self._missing_chat_logged: set[str] = set()
         # Messages the last run left in the queue are still pending.
@@ -104,7 +122,6 @@ class SlaveMessageProcessor(LocaleMixin):
     def _repeat_image(self, aggregation, key, msg: Message, msg_template: str, digest: bytes,
                       silent: bool) -> bool:
         """Join the picture as "(+1)" to the same picture just sent in this chat, if there is one."""
-        from .aggregate import make_source_member
         source = ETMMsg.from_efbmsg(msg, self.chat_manager)
         source.type, source.text, source.mime = MsgType.Text, "(+1)", None
         return aggregation.repeat(key, digest, make_source_member(
@@ -140,8 +157,16 @@ class SlaveMessageProcessor(LocaleMixin):
         def content(msg_type: str, text: str | None, attributes) -> tuple:
             return msg_type, text or "", getattr(attributes, "url", None)
 
+        own_part = message_part(msg) and isinstance(msg.chat, PrivateChat) and isinstance(msg.author, SelfChatMember)
+        digest = self._file_digest(msg) if own_part else None
+
+        def in_container(row) -> bool:
+            return not own_part or any(
+                member_identity(child) == key and member_message(child).text == msg.text and child.get("digest") == digest
+                for child in row.aggregate["children"])
+
         return not msg.commands and any(
-            row.aggregate or (row.sent_to == msg.deliver_to.channel_id
+            in_container(row) if row.aggregate else (row.sent_to == msg.deliver_to.channel_id
                               and content(row.msg_type, row.text, row._misc().get("attributes"))
                               == content(msg.type.name, msg.text, msg.attributes))
             for row in self.db.get_source_message_logs(*key))
@@ -263,6 +288,7 @@ class SlaveMessageProcessor(LocaleMixin):
         tg_dest = None
         thread_id = None
         xid = msg.uid
+        part = None if msg.edit else message_part(msg)
         try:
             self.logger.debug("[%s] Slave message delivered to ETM.\n%s", xid, msg)
 
@@ -295,20 +321,21 @@ class SlaveMessageProcessor(LocaleMixin):
                     and aggregation.queue.cancelled_source((slave_origin_uid, str(msg.uid)))):
                 self._release_pending_slave_message(dedupe_key)
                 return msg
-            if msg.edit and (self._fill_text_message(key, msg, msg_template)
+            if msg.edit and (self._edit_collected_part(msg, msg_template, (slave_origin_uid, str(msg.uid)))
+                             or self._fill_text_message(key, msg, msg_template)
                              or self._aggregate_source_edit(aggregation, key, msg, msg_template, silent)):
+                if msg.file:
+                    msg.file.close()
                 return msg
-            aggregated = (self.flag("text_aggregation") and not msg.edit and not msg.commands
+            aggregated = (self.flag("text_aggregation") and not msg.edit and not msg.commands and not part
                           and self.flag.allows_text_aggregation(
                               msg.chat, slave_origin_uid,
                               self.db.get_text_aggregation_override(msg.chat.module_id, msg.chat.uid)))
             digest = None
             if (aggregated and msg.type in (MsgType.Image, MsgType.Animation) and msg.file and not msg.text
                     and not msg.target):
-                digest = hashlib.sha256(msg.file.read()).digest()
-                msg.file.seek(0)
+                digest = self._file_digest(msg)
             if aggregated and msg.type == MsgType.Text:
-                from .aggregate import make_source_member
                 source = ETMMsg.from_efbmsg(msg, self.chat_manager)
                 key = (slave_origin_uid, int(tg_dest), str(thread_id) if thread_id is not None else None)
                 if aggregation.append(key, make_source_member(
@@ -366,6 +393,15 @@ class SlaveMessageProcessor(LocaleMixin):
                 if sticker:
                     msg.vendor_specific[qq_sticker.STICKER_KEY] = {"sticker": sticker}
 
+            if part:
+                whole = slave_origin_uid, part["id"]
+                if not sticker and not msg.commands and (msg.type == MsgType.Text or (
+                        msg.type in (MsgType.Image, MsgType.Animation, MsgType.Video) and msg.file and not msg.text)):
+                    self._collect_part(whole, key, msg, msg_template, silent)
+                    return msg
+                # It cannot be in a message with others, so it follows those before it.
+                self._send_parts(whole)
+
             with self._timed_phase(xid, "Dispatch"):
                 key = (slave_origin_uid, int(tg_dest), str(thread_id) if thread_id is not None else None)
                 if (not msg.edit
@@ -373,7 +409,6 @@ class SlaveMessageProcessor(LocaleMixin):
                     with aggregation.independent(key):
                         aggregation.close_source_routes(key)
                         if msg.type in (MsgType.Image, MsgType.Animation) and not msg.commands:
-                            from .aggregate import make_source_member
                             aggregation.follow_image(key, make_source_member(
                                 ETMMsg.from_efbmsg(msg, self.chat_manager), source_time=self._source_time(msg),
                                 display_prefix=msg_template.removesuffix(":")), digest,
@@ -410,7 +445,133 @@ class SlaveMessageProcessor(LocaleMixin):
             else:
                 self.logger.error("Error occurred while processing message from slave channel.\nMessage: %s\n%s\n%s",
                               repr(msg), repr(e), traceback.format_exc())
+        finally:
+            if part and part["number"] == part["total"]:
+                self._send_parts((utils.chat_id_to_str(chat=msg.chat), part["id"]))
         return msg
+
+    def _collect_part(self, whole: tuple[str, object], key: tuple[str, int, str | None], msg: Message,
+                      msg_template: str, silent: bool):
+        """Keep a part until the last one of its source message comes, to send them as one Telegram message."""
+        identity = key[0], str(msg.uid)
+        # QQ reuses the IDs of the user's own private messages.
+        resolved = self.db.resolve_source_member(*identity, str(key[1]), key[2])
+        revision = resolved[1]["source_revision"] + 1 if resolved and resolved[1] else 1
+        member = self._part_member(msg, msg_template, source_time=self._source_time(msg), source_revision=revision)
+        if msg.file:
+            msg.file.close()
+        with self._collected_parts_lock:
+            collected = self._collected_parts.get(whole)
+            if collected is None:
+                timer = threading.Timer(self.PARTS_WAIT_SECONDS, self._send_parts, (whole,))
+                timer.daemon = True
+                collected = self._collected_parts[whole] = _CollectedParts(key, timer, [])
+                timer.start()
+            collected.parts.append((msg, msg_template, member))
+            collected.silent = collected.silent and silent
+            collected.digest = member.get("digest")
+
+    def _part_member(self, msg: Message, msg_template: str, **saved) -> SourceMember:
+        """The source member for a part, with its file stored for the queue."""
+        source = ETMMsg.from_efbmsg(msg, self.chat_manager)
+        media = None
+        if msg.type != MsgType.Text:
+            assert msg.file is not None
+            too_large = self.check_file_size(msg.file)
+            if too_large:
+                source.type, source.text = MsgType.Text, too_large
+            else:
+                media = self._store_part_file(msg)
+        member = make_source_member(source, display_prefix=msg_template.removesuffix(":"), **saved)
+        if media:
+            member["media"], member["digest"] = media, self._file_digest(msg)
+        return member
+
+    @staticmethod
+    def _file_digest(msg: Message) -> bytes | None:
+        if not msg.file:
+            return None
+        digest = hashlib.sha256()
+        msg.file.seek(0)
+        for block in iter(partial(msg.file.read, 1 << 20), b""):
+            digest.update(block)
+        msg.file.seek(0)
+        return digest.digest()
+
+    def _store_part_file(self, msg: Message) -> tuple[TGMsgType, object]:
+        """Store the file of a part, and say as what Telegram takes it inside a text."""
+        assert msg.file is not None
+        kind, name = TGMsgType.Video, msg.filename or Path(msg.path or "file").name
+        if msg.type != MsgType.Video:
+            msg.file.seek(0)
+            try:
+                animated = msg.type == MsgType.Animation and getattr(Image.open(msg.file), "is_animated", False)
+            except OSError:  # Not a picture, so most likely a video without sound.
+                animated = msg.type == MsgType.Animation
+            size = msg.file.seek(0, 2)
+            if animated:
+                kind = TGMsgType.Animation if size >= self.MIN_INNER_ANIMATION_SIZE else TGMsgType.Document
+            elif (self.flag("send_image_as_file") or size > telegram.constants.FileSizeLimit.PHOTOSIZE_UPLOAD
+                    or self._too_large_for_photo(msg)):
+                kind = TGMsgType.Document
+            else:
+                kind = TGMsgType.Photo
+        if kind == TGMsgType.Document and name.lower().endswith((".webp", ".tgs")):
+            name += ".png"  # Telegram takes such a file for a sticker.
+        msg.file.seek(0)
+        return kind, self.bot._outbound_queue._store_media_stream(msg.file, name)
+
+    def _edited_part(self, previous: SourceMember, msg: Message, msg_template: str) -> SourceMember:
+        """The new version of a part; an edit does not say which part it changes."""
+        msg.vendor_specific = {**(msg.vendor_specific or {}),
+                               MESSAGE_PART_VENDOR_KEY: message_part(member_message(previous))}
+        return apply_member_event(previous, MemberEvent.NEW_REVISION, self._part_member(
+            msg, msg_template, source_revision=previous["source_revision"] + 1,
+            received_time=previous["received_time"], source_time=previous["source_time"])).member
+
+    def _edit_collected_part(self, msg: Message, msg_template: str, identity: tuple[str, str]) -> bool:
+        """Change a part whose message is still waiting for its last part."""
+        with self._collected_parts_lock:
+            for collected in self._collected_parts.values():
+                for index, (_, _, member) in enumerate(collected.parts):
+                    if member_identity(member) == identity:
+                        collected.parts[index] = msg, msg_template, self._edited_part(member, msg, msg_template)
+                        return True
+        return False
+
+    def _send_parts(self, whole: tuple[str, object]):
+        """Queue the parts of a source message that came so far, in as few Telegram messages as they need."""
+        with self._collected_parts_lock:
+            collected = self._collected_parts.pop(whole, None)
+        if collected is None:
+            return
+        collected.timer.cancel()
+        aggregation, key, parts = self.bot.live_aggregation, collected.key, collected.parts
+        while parts:
+            size = len(parts)
+            try:
+                size = aggregation.send_parts(key, [member for _, _, member in parts],
+                                              silent=collected.silent, digest=collected.digest)
+                if not size:
+                    size = 1
+                    msg, msg_template, member = parts[0]
+                    with aggregation.independent(key):
+                        aggregation.close_source_routes(key)
+                        self.dispatch_message(msg, msg_template, None, TelegramChatID(key[1]),
+                                              TelegramTopicID(int(key[2])) if key[2] is not None else None,
+                                              collected.silent, dedupe_key=member_identity(member))
+                    del parts[0]
+                    continue
+            except Exception:
+                self.logger.exception("[%s] %d parts of the message were not queued.", parts[0][0].uid, size)
+            for _, _, member in parts[:size]:
+                self._release_pending_slave_message(member_identity(member))
+            del parts[:size]
+
+    def send_all_parts(self):
+        """Queue the parts of every message whose last part did not come yet."""
+        for whole in list(self._collected_parts):
+            self._send_parts(whole)
 
     def _fill_text_message(self, key: tuple[str, int, str | None], msg: Message, msg_template: str) -> bool:
         """Turn a text message into the picture it reported missing, with its whole text as the caption.
@@ -418,7 +579,7 @@ class SlaveMessageProcessor(LocaleMixin):
         Returns whether ``msg`` is such a picture. If the message shows a picture already, or Telegram
         refuses the edit, the message stays as it is and nothing is sent.
         """
-        from .aggregate import member_identity, member_message, render_members
+        from .aggregate import render_members
         if not (msg.edit_media and msg.type in (MsgType.Image, MsgType.Animation)
                 and (msg.vendor_specific or {}).get(self.PICTURE_FILL_VENDOR_KEY)):
             return False
@@ -430,7 +591,8 @@ class SlaveMessageProcessor(LocaleMixin):
         aggregate = log.aggregate
         if aggregate:
             member = next(child for child in aggregate["children"] if member_identity(child) == identity)
-            if member_message(member).type != MsgType.Text:
+            source = member_message(member)
+            if source.type != MsgType.Text or message_part(source):
                 return False
         elif log.msg_type != MsgType.Text.name and not log.filled:
             return False
@@ -499,22 +661,21 @@ class SlaveMessageProcessor(LocaleMixin):
         return True
 
     def _aggregate_source_edit(self, aggregation, key, msg, msg_template, silent):
-        from .aggregate import (
-            MemberEvent,
-            apply_member_event,
-            make_source_member,
-            member_identity,
-        )
         with aggregation.scheduler._lock:
             log, previous, predecessor = aggregation.source_state(key, (key[0], str(msg.uid)))
             if previous is None:
                 return False
-            source = ETMMsg.from_efbmsg(msg, self.chat_manager)
-            member = apply_member_event(previous, MemberEvent.NEW_REVISION, make_source_member(
-                source, source_revision=previous["source_revision"] + 1,
-                received_time=previous["received_time"], source_time=previous["source_time"],
-                display_prefix=msg_template.removesuffix(":"))).member
-            qualifying = msg.type == MsgType.Text and not msg.commands
+            in_place = bool(message_part(member_message(previous)) and (msg.type == MsgType.Text or (
+                msg.edit_media and msg.file and msg.type in (MsgType.Image, MsgType.Animation, MsgType.Video))))
+            if in_place:
+                member = self._edited_part(previous, msg, msg_template)
+            else:
+                source = ETMMsg.from_efbmsg(msg, self.chat_manager)
+                member = apply_member_event(previous, MemberEvent.NEW_REVISION, make_source_member(
+                    source, source_revision=previous["source_revision"] + 1,
+                    received_time=previous["received_time"], source_time=previous["source_time"],
+                    display_prefix=msg_template.removesuffix(":"))).member
+            qualifying = (msg.type == MsgType.Text or in_place) and not msg.commands
             from .queued_log import decode_aggregation
             payload = aggregation.queue.aggregation_context(predecessor) if predecessor else None
             pending = decode_aggregation(payload) if payload else None
@@ -537,6 +698,7 @@ class SlaveMessageProcessor(LocaleMixin):
                     if aggregation.fits(children, confirmed=initial["aggregate"]):
                         aggregation.queue_deferred_update(key, member, predecessor)
                         return True
+            member.pop("media", None)
             old_id = None
             canonical_old_id = None
             if log and not log.aggregate:
@@ -1091,6 +1253,30 @@ class SlaveMessageProcessor(LocaleMixin):
     """Threshold of aspect ratio (longer side to shorter side) to send as file, used along with IMG_SIZE_RATIO."""
     IMG_SIZE_MAX_RATIO = 10
     """Threshold of aspect ratio (longer side to shorter side) to send as file, used alone."""
+    MIN_INNER_ANIMATION_SIZE = 10 * 1024
+    """Telegram refuses a message that shows a smaller GIF inside its text as an animation, but not as a file."""
+
+    def _too_large_for_photo(self, msg: Message) -> bool:
+        # Avoid Telegram compression of pictures by sending high definition image messages as files
+        # Code adopted from wolfsilver's fork:
+        # https://github.com/wolfsilver/efb-telegram-master/blob/99668b60f7ff7b6363dfc87751a18281d9a74a09/efb_telegram_master/slave_message.py#L142-L163
+        #
+        # Rules:
+        # 1. If the picture is too large -- shorter side is greater than IMG_MIN_SIZE, send as file.
+        # 2. If the picture is large and thin --
+        #        longer side is greater than IMG_MAX_SIZE, and
+        #        aspect ratio (longer to shorter side ratio) is greater than IMG_SIZE_RATIO,
+        #    send as file.
+        # 3. If the picture is too thin -- aspect ratio grater than IMG_SIZE_MAX_RATIO, send as file.
+        if msg.path is None:  # Only a file object, whose size is not looked up.
+            return False
+        try:
+            size = Image.open(msg.path).size
+        except OSError:  # The image cannot be properly identified.
+            return False
+        ratio = max(size) / min(size)
+        return (min(size) > self.IMG_MIN_SIZE or ratio >= self.IMG_SIZE_MAX_RATIO
+                or (max(size) > self.IMG_MAX_SIZE and ratio > self.IMG_SIZE_RATIO))
 
     def slave_message_image(self, msg: Message, tg_dest: TelegramChatID,
                             thread_id: Optional[TelegramTopicID], msg_template: str, reactions: str,
@@ -1158,40 +1344,7 @@ class SlaveMessageProcessor(LocaleMixin):
         msg_file = msg.file
         assert msg_file is not None
         try:
-            # Avoid Telegram compression of pictures by sending high definition image messages as files
-            # Code adopted from wolfsilver's fork:
-            # https://github.com/wolfsilver/efb-telegram-master/blob/99668b60f7ff7b6363dfc87751a18281d9a74a09/efb_telegram_master/slave_message.py#L142-L163
-            #
-            # Rules:
-            # 1. If the picture is too large -- shorter side is greater than IMG_MIN_SIZE, send as file.
-            # 2. If the picture is large and thin --
-            #        longer side is greater than IMG_MAX_SIZE, and
-            #        aspect ratio (longer to shorter side ratio) is greater than IMG_SIZE_RATIO,
-            #    send as file.
-            # 3. If the picture is too thin -- aspect ratio grater than IMG_SIZE_MAX_RATIO, send as file.
-
-            try:
-                if msg.path is None:
-                    # When we don't have a local file path (e.g. file-like only),
-                    # skip the heuristic and default to sending as photo.
-                    send_as_file = False
-                else:
-                    pic_img = Image.open(msg.path)
-                    max_size = max(pic_img.size)
-                    min_size = min(pic_img.size)
-                    img_ratio = max_size / min_size
-
-                    if min_size > self.IMG_MIN_SIZE:
-                        send_as_file = True
-                    elif max_size > self.IMG_MAX_SIZE and img_ratio > self.IMG_SIZE_RATIO:
-                        send_as_file = True
-                    elif img_ratio >= self.IMG_SIZE_MAX_RATIO:
-                        send_as_file = True
-                    else:
-                        send_as_file = False
-            except IOError:  # Ignore when the image cannot be properly identified.
-                send_as_file = False
-
+            send_as_file = self._too_large_for_photo(msg)
             file_too_large = self.check_file_size(msg_file)
             edit_media = msg.edit_media
             if file_too_large:
@@ -1827,6 +1980,9 @@ class SlaveMessageProcessor(LocaleMixin):
                               status.source_channel, status.message)
             aggregation = self.bot.live_aggregation
             identity = (str(utils.chat_id_to_str(chat=status.message.chat)), str(status.message.uid))
+            for whole, collected in list(self._collected_parts.items()):
+                if any(member_identity(member) == identity for _, _, member in list(collected.parts)):
+                    self._send_parts(whole)
             message = status.message
             if message.author is None:
                 restored = None
@@ -1836,7 +1992,6 @@ class SlaveMessageProcessor(LocaleMixin):
                     restored = row.build_source_member(member, self.chat_manager) if member else row.build_etm_msg(self.chat_manager)
                     break
                 if restored is None:
-                    from .aggregate import member_identity, member_message
                     cancellation = aggregation.queue.cancelled_source(identity)
                     if cancellation:
                         restored = member_message(cancellation["member"])
@@ -1855,11 +2010,14 @@ class SlaveMessageProcessor(LocaleMixin):
                 if restored is not None:
                     message = restored
                 else:
-                    if self.bot.withdraw_queued_message(identity):
+                    withdrawn = self.bot.withdraw_queued_message(identity)
+                    if withdrawn:
                         self.logger.info("Source removal withdraws a message still in the queue: %s", identity)
+                        self._remove_other_parts(status, withdrawn)
                     else:
                         self.logger.info("Source removal has no saved message: %s", identity)
                     return
+            self._remove_other_parts(status, message)
             msg_template, (target, topic) = self.get_slave_msg_dest(message)
             key = (identity[0], int(target), str(topic) if topic is not None else None) if target is not None else None
             if key is not None and aggregation.remove_source_member(key, identity):
@@ -1893,6 +2051,15 @@ class SlaveMessageProcessor(LocaleMixin):
             self.update_reactions(status)
         else:
             self.logger.error('Received an unsupported type of status: %s', status)
+
+    def _remove_other_parts(self, status: MessageRemoval, message: Message):
+        """The removal of a source message names only its first part: remove the others too."""
+        part = message_part(message)
+        if part and part["number"] == 1:
+            for number in range(1, part["total"]):
+                other = copy.copy(message)
+                other.uid, other.author = MessageID(f"{message.uid}_{number}"), None  # type: ignore[assignment]
+                self.send_status(MessageRemoval(status.source_channel, status.destination_channel, other))
 
     @staticmethod
     def build_reactions_footer(reactions: Reactions) -> str:

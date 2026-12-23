@@ -125,6 +125,7 @@ def build_remote_image_message(remote_image_url: str = REMOTE_IMAGE_URL) -> Mess
 
 def build_slave_message_processor() -> SlaveMessageProcessor:
     processor = object.__new__(SlaveMessageProcessor)
+    processor._collected_parts, processor._collected_parts_lock = {}, threading.RLock()
     processor.bot = Mock()
     processor.bot._cleanup_tls = SimpleNamespace(pending_cleanup=[])
     processor.bot.bot_pool = SimpleNamespace(bots=[SimpleNamespace(bot_id=1), SimpleNamespace(bot_id=2)])
@@ -140,6 +141,7 @@ def build_slave_message_processor() -> SlaveMessageProcessor:
 
 def build_duplicate_test_processor() -> SlaveMessageProcessor:
     processor = object.__new__(SlaveMessageProcessor)
+    processor._collected_parts, processor._collected_parts_lock = {}, threading.RLock()
     processor.bot = SimpleNamespace(live_aggregation=idle_live_aggregation())
     processor.db = Mock()
     processor.db.get_source_message_logs.return_value = []
@@ -559,6 +561,7 @@ def test_slave_message_image_sends_placeholder_when_remote_image_url_fails():
 
 def test_dispatch_message_defers_write_when_queue_logged_durably():
     processor = object.__new__(SlaveMessageProcessor)
+    processor._collected_parts, processor._collected_parts_lock = {}, threading.RLock()
     processor.logger = Mock()
     processor.db = Mock()
     processor.bot = Mock()

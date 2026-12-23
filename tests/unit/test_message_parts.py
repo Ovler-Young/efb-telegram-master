@@ -1,0 +1,289 @@
+"""A message that the slave hands over in parts arrives as one Telegram message with its pictures in place."""
+import datetime
+import re
+import tempfile
+import time
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from ehforwarderbot import MsgType, coordinator
+from ehforwarderbot.chat import PrivateChat
+from PIL import Image
+from telegram import Chat, Message, PhotoSize, Sticker
+
+from efb_telegram_master.db import MsgLog, MsgLogMember
+from efb_telegram_master.qq_sticker import VENDOR_KEY
+from efb_telegram_master.queued_log import MESSAGE_PART_VENDOR_KEY
+from efb_telegram_master.slave_message import SlaveMessageProcessor
+from tests.unit.test_live_aggregate import source
+from tests.unit.test_live_aggregate_members import click, handler, incoming  # noqa: F401
+from tests.unit.test_live_aggregate_runtime import runtime  # noqa: F401
+from tests.unit.test_live_aggregate_source import drain, processor, remove, restart
+
+KINDS = {".png": MsgType.Image, ".gif": MsgType.Animation, ".mp4": MsgType.Video}
+
+
+def file_of(name):
+    file = tempfile.NamedTemporaryFile(suffix=name)
+    if name.endswith(".mp4"):
+        file.write(b"a video")
+    elif name.endswith(".png"):
+        Image.new("RGB", (40, 40), tuple(name.encode()[:3])).save(file, "PNG")
+    elif name.endswith(".gif"):  # Noise, for a size above Telegram's lower limit.
+        first, second = (Image.effect_noise((160, 160), spread) for spread in (80, 90))
+        first.save(file, "GIF", save_all=True, append_images=[second])
+    file.seek(0)
+    return file
+
+
+def message_of(uid, content, **vendor_specific):
+    kind = KINDS.get(content[-4:])
+    message = source(uid, "" if kind else content)
+    message.chat.members.append(message.author)
+    message.vendor_specific = vendor_specific
+    if kind:
+        message.type, message.filename, message.file = kind, content, file_of(content)
+        message.path = message.file.name
+    return message
+
+
+def send(slave_messages, uid, *contents, total=None, adapt=lambda message: None):
+    for number, content in enumerate(contents, 1):
+        message = message_of(uid if number == 1 else f"{uid}_{number - 1}", content.removeprefix("sticker "), **{
+            MESSAGE_PART_VENDOR_KEY: {"id": uid, "number": number, "total": total or len(contents)},
+            VENDOR_KEY: content.startswith("sticker ")})
+        adapt(message)
+        slave_messages.send_message(message)
+
+
+def change(slave_messages, uid, content):
+    message = message_of(uid, content)
+    message.edit, message.edit_media = True, content[-4:] in KINDS
+    slave_messages.send_message(message)
+
+
+@pytest.fixture
+def shown(runtime):  # noqa: F811
+    """What each Telegram message shows, by ID, with the name of every file in its place."""
+    messages: dict[int, str] = {}
+
+    def name(source, request):
+        file = request.get(source.removeprefix("attach://"))
+        return file.filename if file else source.removeprefix("id of ")
+
+    def do_api_request(method, api_kwargs, **_):
+        assert not isinstance(api_kwargs.get("media"), str)  # python-telegram-bot takes it for a list of files.
+        message_id = api_kwargs.get("message_id") or len(messages) + 1
+        answer = {"message_id": message_id, "date": 1, "chat": {"id": -100, "type": "supergroup"}}
+        if "rich_message" in api_kwargs:
+            rich = api_kwargs["rich_message"]
+            files = [(entry["media"]["type"], name(entry["media"]["media"], api_kwargs)) for entry in rich["media"]]
+            messages[message_id] = re.sub(r'<(\w+) src="tg://\w+\?id=(\d+)"(?:/>|></\1>)',
+                                          lambda tag: f"[{files[int(tag[2])][1]}]", rich["html"])
+            return {**answer, "rich_message": {"blocks": [
+                {"type": kind, kind: [{"file_id": f"id of {file}"}]} for kind, file in files]}}
+        kind = method.removeprefix("send").lower()
+        file = api_kwargs.get("media") if kind == "editmessagemedia" else {**api_kwargs, "type": kind, "media": api_kwargs[kind]}
+        saved = {"file_id": f"id of {name(file['media'], api_kwargs)}", "file_unique_id": "u", "width": 1, "height": 1,
+                 "duration": 1}
+        messages[message_id] = f"{file['type']} {name(file['media'], api_kwargs)}: {file['caption']}"
+        return {**answer, "caption": file["caption"], file["type"]: [saved] if file["type"] == "photo" else saved}
+
+    def answer(message_id, value, **fields):
+        messages[message_id] = value
+        return Message(message_id, datetime.datetime.now().astimezone(), Chat(-100, "supergroup"), **fields)
+
+    transport = runtime.transport
+    transport.do_api_request = do_api_request
+    transport.send_message = lambda chat_id, text, **_: answer(len(messages) + 1, text, text=text)
+    transport.edit_message_text = lambda chat_id, message_id, text, **_: answer(message_id, text, text=text)
+    transport.edit_message_caption = lambda chat_id, message_id, caption, **_: answer(
+        message_id, messages[message_id].split(": ")[0] + ": " + caption, caption=caption)
+    transport.send_sticker = lambda chat_id, **_: answer(
+        len(messages) + 1, "a sticker", sticker=Sticker("sticker", "u", 1, 1, False, False, "regular"))
+    transport.send_document = lambda chat_id, **_: answer(len(messages) + 1, "a file")
+    runtime.edit_message_reply_markup = lambda message_id, **_: messages.update({message_id: "a removed sticker"})
+    runtime.channel.qq_stickers = SimpleNamespace(sticker=lambda file, name: "sticker")
+    return messages
+
+
+def body(message):
+    """A message without the header of its first member."""
+    return re.sub(r"Alice: <code>[\d:]+</code>(?:\n|<br/>)?", "", message, count=1)
+
+
+@pytest.mark.parametrize("contents, expected", [
+    (("one\r\n", "a.png", "b.png", "\r\ntwo", "c.gif"),
+     "one<tg-collage>[a.png][b.png]</tg-collage>two[c.gif]"),
+    (("a.png", "b.mp4", "c.png"), "<tg-collage>[a.png][b.mp4][c.png]</tg-collage>"),
+    (("one", "a.png", "two"), "photo a.png: one\ntwo"),
+    (("a.mp4", "one"), "video a.mp4: one"),
+    (("one", "two"), "one\ntwo"),
+])
+def test_the_parts_arrive_once_as_one_message(runtime, make_queue, shown, contents, expected):  # noqa: F811
+    send(processor(runtime), "m", *contents)
+    restart(runtime, make_queue)  # Nothing is sent yet: the files must outlive the restart.
+    drain(runtime)
+    assert [body(message) for message in shown.values()] == [expected]
+    assert {member.slave_message_id for member in MsgLogMember.select()} == {
+        "m", *(f"m_{number}" for number in range(1, len(contents)))}
+    assert not list(runtime._outbound_queue.media_dir.iterdir())
+    first_file = next((content for content in contents if content[-4:] in KINDS), None)
+    assert MsgLog.get().file_id == (f"id of {first_file}" if first_file else None)
+
+    send(processor(runtime), "m", *contents)  # The slave hands the same message over again.
+    drain(runtime)
+    assert len(shown) == 1
+
+
+def test_a_message_over_the_limits_becomes_several_in_order(runtime, shown):  # noqa: F811
+    slave_messages = processor(runtime)
+    pictures = [f"{number}.png" for number in range(100, 160)]
+    send(slave_messages, "many", *pictures)
+    send(slave_messages, "record", "Bob:\n", *pictures[:30], "\n- - -\nEve:\n", *pictures[30:])
+    send(slave_messages, "long", "x" * 5000, "a.png", "y" * 28000, "b.png")
+    drain(runtime)
+    messages = [re.findall(r"\d+\.png|Bob|Eve", message) for message in shown.values()]
+    assert messages[:4] == [pictures[:50], pictures[50:], ["Bob", *pictures[:30]], ["Eve", *pictures[30:]]]
+    assert [len(re.findall("[xy]", message)) for message in shown.values()][4:] == [193, 0, 28000]
+
+
+def test_the_parts_that_came_are_sent_if_the_last_one_never_comes(runtime, shown, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(SlaveMessageProcessor, "PARTS_WAIT_SECONDS", 0.2)
+    send(processor(runtime), "m", "one", "a.png", total=3)
+    drain(runtime)
+    assert not shown
+    time.sleep(0.5)
+    drain(runtime)
+    assert [body(message) for message in shown.values()] == ["photo a.png: one"]
+
+
+def test_a_sticker_keeps_its_place_between_the_parts(runtime, shown):  # noqa: F811
+    slave_messages = processor(runtime)
+    send(slave_messages, "m", "one", "a.png", "sticker b.png", "c.png", "two")
+    drain(runtime)
+    assert [body(message) for message in shown.values()] == ["photo a.png: one", "a sticker", "photo c.png: two"]
+
+
+@pytest.mark.parametrize("state", ["waiting", "queued", "sent"])
+def test_a_recall_takes_away_every_part(runtime, shown, state):  # noqa: F811
+    slave_messages = processor(runtime)
+    send(slave_messages, "m", "one", "a.png", "b.png", "sticker c.png", "two", total=6 if state == "waiting" else None)
+    if state == "sent":
+        drain(runtime)
+    remove(slave_messages, "m")
+    drain(runtime)
+    if state != "sent":
+        assert not shown
+        return
+    assert [body(message) for message in shown.values()] == [
+        "<s>one</s><tg-collage>[a.png][b.png]</tg-collage>", "a removed sticker", "<s>two</s>"]
+
+
+def test_a_part_changes_in_its_place(runtime, shown):  # noqa: F811
+    slave_messages = processor(runtime)
+    send(slave_messages, "m", "missing", "a.png", "old.png", "two")
+    send(slave_messages, "n", "one", "old.png")
+    drain(runtime)
+    change(slave_messages, "m_2", "b.png")
+    change(slave_messages, "m", "c.png")
+    change(slave_messages, "m_3", "three")
+    change(slave_messages, "n_1", "d.png")
+    drain(runtime)
+    assert [body(message) for message in shown.values()] == [
+        "<tg-collage>[c.png][a.png][b.png]</tg-collage>three", "photo d.png: one"]
+
+
+def test_a_second_picture_for_a_photo_with_a_caption_is_a_message_of_its_own(runtime, shown):  # noqa: F811
+    runtime.transport.send_photo = lambda chat_id, photo, **_: Message(
+        9, datetime.datetime.now().astimezone(), Chat(-100, "supergroup"), photo=[PhotoSize("b", "u", 1, 1)])
+    slave_messages = processor(runtime)
+    send(slave_messages, "m", "missing", "a.png")
+    drain(runtime)
+    change(slave_messages, "m", "b.png")
+    drain(runtime)
+    assert body(shown[1]) == "photo a.png: [message moved]"
+    assert MsgLog.get(MsgLog.master_msg_id == "-100.9").file_id == "b"
+
+
+@pytest.mark.parametrize("contents, first_change, later_changes, expected", [
+    (("one", "a.png", "missing"), None, {"m_2": "b.png"}, ["photo a.png: one\n[message moved]", "photo b.png: Alice:"]),
+    (("missing", "missing"), None, {"m": "a.png", "m_1": "b.png"},
+     ["photo a.png: [message moved]", "photo b.png: Alice:"]),
+    (("missing", "missing", "two"), ("m", "a.png"), {"m_1": "b.png", "m_2": "three"},
+     ["photo a.png: [message moved]\nthree", "photo b.png: Alice:"]),
+    (("one", "a.png"), None, {"m": "x" * 1500}, ["photo a.png: [message moved]", "Alice:\n" + "x" * 1500]),
+])
+def test_a_change_is_not_lost_while_the_message_becomes_a_photo(
+        runtime, shown, contents, first_change, later_changes, expected):  # noqa: F811
+    slave_messages, scheduler = processor(runtime), runtime._outbound_scheduler
+    send(slave_messages, "m", *contents)
+    if first_change:
+        drain(runtime)
+        change(slave_messages, *first_change)
+    scheduler.dispatch_once()
+    next(iter(scheduler.in_flight.values())).future.result(timeout=2)
+    for uid, content in later_changes.items():
+        change(slave_messages, uid, content)
+    scheduler.harvest_completed()
+    drain(runtime)
+    assert [body(message) for message in shown.values()] == expected
+
+
+def test_a_text_and_a_repeated_picture_join_the_message(runtime, shown):  # noqa: F811
+    runtime.channel.flag.config["text_aggregation"] = True
+    slave_messages = processor(runtime)
+    send(slave_messages, "m", "one", "a.png", "b.png")
+    drain(runtime)
+    slave_messages.send_message(message_of("next", "b.png"))
+    drain(runtime)
+    slave_messages.send_message(message_of("text", "two"))
+    drain(runtime)
+    assert re.sub("<code>.*?</code>", "TIME", shown[1]) == (
+        "Alice: TIME<br/>one<tg-collage>[a.png][b.png]</tg-collage>"
+        "<br/>Alice: TIME<br/>(+1)<br/><br/>Alice: TIME<br/>two")
+    assert len(shown) == 1
+
+
+def test_a_new_private_message_with_the_id_of_an_old_one_is_sent(runtime, shown):  # noqa: F811
+    def from_the_user(message):
+        message.chat = PrivateChat(module_id="tests.source", uid="alice", name="Alice", with_self=True)
+        message.author = message.chat.self
+
+    slave_messages = processor(runtime)
+    for text in ("one", "two", "two"):
+        send(slave_messages, "m", text, f"{text}.png", adapt=from_the_user)
+        drain(runtime)
+    assert [body(message) for message in shown.values()] == ["photo one.png: one", "photo two.png: two"]
+
+
+def test_a_reply_goes_to_the_first_part_and_rm_removes_all(runtime, handler, shown, monkeypatch):  # noqa: F811
+    slave_messages = processor(runtime)
+    handler.channel.slave_messages = slave_messages
+    send(slave_messages, "m", "one", "a.png", "b.png", "two")
+    drain(runtime)
+    target = Message(1, datetime.datetime.now().astimezone(), Chat(-100, "supergroup"))
+    handler.msg(incoming(target), SimpleNamespace())
+    assert [message.target.uid for message in handler.sent] == ["m"] and not handler.notices
+
+    monkeypatch.setattr(coordinator, "send_status", Mock())
+    handler.delete_message(incoming(target, "/rm"), SimpleNamespace())
+    drain(runtime)
+    assert coordinator.send_status.call_args.args[0].message.uid == "m"
+    assert body(shown[1]) == "<s>one</s><tg-collage>[a.png][b.png]</tg-collage><s>two</s>"
+
+
+def test_the_menu_lists_a_message_once_beside_the_text_of_another_sender(runtime, handler, shown):  # noqa: F811
+    runtime.channel.flag.config["text_aggregation"] = True
+    slave_messages = processor(runtime)
+    send(slave_messages, "m", "a.png", "one", "b.png", "two")
+    other = source("other", "three", "Bob")
+    other.chat.members.append(other.author)
+    slave_messages.send_message(other)
+    drain(runtime)
+    handler.msg(incoming(Message(1, datetime.datetime.now().astimezone(), Chat(-100, "supergroup"))), SimpleNamespace())
+    keyboard = handler.notices[-1].reply_markup.inline_keyboard
+    assert [row[0].text for row in keyboard[:-1]] == ["Alice: one two", "Bob: three"]
+    click(handler, choice=0)
+    assert [message.target.uid for message in handler.sent] == ["m"]

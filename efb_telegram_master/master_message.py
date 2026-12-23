@@ -1,5 +1,6 @@
 # coding=utf-8
 
+import copy
 import logging
 from pickle import UnpicklingError
 from queue import Queue
@@ -27,6 +28,7 @@ from .message import ETMMsg
 from .member_selection import SourceMemberSelector, SourceIdentity
 from .msg_type import TGMsgType, get_msg_type
 from .ptb_compat import Filters, sync_reply_text
+from .queued_log import message_part
 from .utils import EFBChannelChatIDStr, TelegramChatID, TelegramMessageID, removal_edit
 
 ForumRoute = Tuple[Optional[EFBChannelChatIDStr]]
@@ -705,6 +707,15 @@ class MasterMessageProcessor(LocaleMixin):
             return sync_reply_text(self.bot, reply, self._(
                 "Failed to remove this message from remote chat.\n\n{error!r}"
             ).format(error=e))
+        part = message_part(etm_msg)
+        if part:
+            # The remote chat removed the whole message, not only this part of it.
+            first = copy.copy(etm_msg)
+            first.author = None  # Read from the log which message this is.
+            if part["number"] > 1:
+                first.uid = MessageID(str(etm_msg.uid).rsplit("_", 1)[0])
+            self.channel.slave_messages.send_status(MessageRemoval(dest_channel, self.channel, first))
+            return sync_reply_text(self.bot, message, self._("Message is removed in remote chat."))
         if aggregate or msg_log.source_member:
             origin = str(utils.chat_id_to_str(chat=etm_msg.chat))
             key = (origin, reply.chat_id, msg_log.master_message_thread_id)

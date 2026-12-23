@@ -35,6 +35,7 @@ from telegram.ext import Application, CallbackContext, MessageHandler, TypeHandl
 from telegram.ext import _applicationbuilder as ptb_applicationbuilder
 from telegram.request import HTTPXRequest
 
+from .aggregate import utf16_length
 from .auxiliary_bot import AuxiliaryBot
 from .aggregation_states import ContextKind
 from .bot_pool import BotPool
@@ -145,6 +146,8 @@ _INTERNAL_KWARGS = frozenset({
 })
 
 _CAPTION_LIMIT = int(telegram.constants.MessageLimit.CAPTION_LENGTH)
+# The tag of a file in a text.
+_RICH_FILE = re.compile("|".join(re.escape(tag).replace(r"\{\}", "[0-9]+") for tag in {*RICH_MEDIA_TAGS.values()}))
 # operation -> (content argument name, its position, its length limit)
 _QUEUED_CONTENT_SPECS = {
     "send_message": ("text", 1, int(telegram.constants.MessageLimit.MAX_TEXT_LENGTH)),
@@ -1721,7 +1724,10 @@ class TelegramBotManager(LocaleMixin):
     def _call_rich_message(
         sender: SyncBotProtocol, operation: str, media: list, lead: str, args: tuple, kwargs: dict,
     ) -> TelegramMessage:
-        """Send or edit a text with files in it, which python-telegram-bot has no method for. ``lead`` starts the text."""
+        """Send or edit a text with files in it, which python-telegram-bot has no method for. ``lead`` starts the text.
+
+        One file goes out as a normal photo, GIF, video or file, with the text as its caption if it fits.
+        """
         TelegramBotManager._rewind_queued_files((media,), {})
         request = inspect.signature(getattr(telegram.Bot, operation)).bind(None, *args, **kwargs).arguments
         timeouts = {key: request.pop(key) for key in ("read_timeout", "write_timeout") if key in request}
@@ -1729,8 +1735,8 @@ class TelegramBotManager(LocaleMixin):
         without_reply = request.pop("allow_sending_without_reply", None)
         if reply_to is not None:
             request["reply_parameters"] = ReplyParameters(reply_to, allow_sending_without_reply=without_reply)
-        text = lead + request.pop("text").replace("\n", "<br/>")
-        entries = []
+        text = str(request.pop("text"))
+        entries: list[dict] = []
         for index, item in enumerate(media):
             tag = ""
             if item is not None:
@@ -1744,8 +1750,26 @@ class TelegramBotManager(LocaleMixin):
                     entry["disable_content_type_detection"] = True
                 entries.append({"id": str(index), "media": entry})
             text = text.replace(RICH_MEDIA_SLOT, tag, 1) if RICH_MEDIA_SLOT in text else text + tag
-        for key in ("self", "parse_mode"):
-            request.pop(key, None)
+        request.pop("self", None)
+        parse_mode = request.pop("parse_mode", None)
+        caption = lead + _RICH_FILE.sub("", text)
+        if (len(entries) == 1 and not lead.startswith("<img")
+                and utf16_length(html.unescape(re.sub(r"<[^>]*>", "", caption))) <= _CAPTION_LIMIT):
+            file = {**entries[0]["media"], "caption": caption, "parse_mode": parse_mode}
+            if operation == "send_message":
+                kind, source = file.pop("type"), file.pop("media")
+                method, request = f"send{kind.capitalize()}", {**request, **file, kind: source}
+            else:
+                method, request["media"] = "editMessageMedia", file
+            answer = cast(dict, sender.do_api_request(method, api_kwargs=request, **timeouts))
+            attachment = TelegramMessage.de_json(answer, None).effective_attachment
+            file_id = getattr(attachment[-1] if isinstance(attachment, (list, tuple)) else attachment, "file_id")
+            answer[RICH_MEDIA_KEY] = [item and file_id for item in media]
+            return TelegramMessage.de_json(answer, None)
+        # A picture is a block of its own, so the line breaks around it are not needed; several in a row share one.
+        text = re.sub(rf"\n?((?:{_RICH_FILE.pattern})+)\n?", r"\1", text)
+        text = re.sub(r"(?:<(?:img|video) [^>]*>(?:</video>)?){2,}", r"<tg-collage>\g<0></tg-collage>", text)
+        text = lead + text.replace("\n", "<br/>")
         answer = cast(dict, sender.do_api_request(
             "sendRichMessage" if operation == "send_message" else "editMessageText",
             api_kwargs={**request, "rich_message": {"html": text, "media": entries}}, **timeouts))
@@ -1815,17 +1839,20 @@ class TelegramBotManager(LocaleMixin):
                 refusals[asked] = error.message
                 raise
 
-        try:
-            return call(media)
-        except telegram.error.BadRequest as error:
-            if "message is not modified" in error.message.lower():
-                if not self._outbound_queue.earlier_try_unconfirmed(row.id):
+        for again in (False, True):
+            try:
+                return call(media, again=again)
+            except telegram.error.BadRequest as error:
+                if "message is not modified" in error.message.lower():
+                    if not self._outbound_queue.earlier_try_unconfirmed(row.id):
+                        raise
+                    # An earlier try was applied and its answer lost. An invisible change brings the file ids again.
+                    return call(media, "\u2060")
+                if again:
                     raise
-                # An earlier try was applied and its answer lost. An invisible change brings the file ids again.
-                return call(media, "\u2060")
-        refused = self._refused_rich_media(call, media)
-        if not refused:
-            return call(media, again=True)
+            refused = self._refused_rich_media(call, media)
+            if refused:
+                break
         return self._deliver_rich_message(row, sender, media, refused, *args, **kwargs)
 
     def execute_queued_call(self, row, args: tuple, kwargs: dict, selection: SenderSelection) -> object:
@@ -2047,9 +2074,13 @@ class TelegramBotManager(LocaleMixin):
         finally:
             file.seek(0)  # the picture may still be sent
 
-    def withdraw_queued_message(self, identity: tuple[str, str]) -> bool:
-        """Delete the queued send of the slave message ``(chat, message ID)``, unless it is sent already."""
-        withdrawn = False
+    def withdraw_queued_message(self, identity: tuple[str, str]) -> Optional['ETMMsg']:
+        """Delete the queued send of the slave message ``(chat, message ID)``, unless it is sent already.
+
+        Returns this message if its send was deleted.
+        """
+        from .queued_log import decode_aggregation
+        withdrawn = None
         queue, scheduler = self._outbound_queue, self._outbound_scheduler
         with scheduler._lock:
             for row_id, source in queue.single_sources().items():
@@ -2063,7 +2094,9 @@ class TelegramBotManager(LocaleMixin):
                 queue.cleanup_payload_media(row.payload)
                 self.reopen_aggregation(row)
                 self.finish_discarded_delivery(row)
-                withdrawn = True
+                assert row.log_context is not None
+                context = decode_aggregation(row.log_context)
+                withdrawn, _ = self._decode_queued_log_context(context["legacy_context"] if context else row.log_context)
             scheduler.wake_event.set()
         return withdrawn
 

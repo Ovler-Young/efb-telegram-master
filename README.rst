@@ -1057,6 +1057,11 @@ Development notes (CI and tooling)
   ``msg.path``. If Telegram cannot download the URL on first send, ETM sends
   an editable placeholder media message so a later media edit can replace it
   with a reachable URL.
+- **Messages in several parts**: a slave channel that has to hand over one
+  message with text and pictures as several messages may mark each of them with
+  ``msg.vendor_specific["blueset.telegram.message_part"]``. ETM then sends them
+  as one Telegram message with the pictures in their places. See
+  ``docs/text-aggregation.md``.
 - **Sticker pictures from slave channels**: a slave channel may set
   ``msg.vendor_specific["blueset.telegram.qq_sticker"] = True`` on a
   ``MsgType.Image`` or ``MsgType.Animation`` message without text that the
