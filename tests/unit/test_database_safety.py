@@ -51,7 +51,7 @@ def postgres_server_config():
         }
         return
     pgserver = pytest.importorskip("pgserver", reason="Set TEST_POSTGRES_HOST or install pgserver for real PostgreSQL acceptance")
-    pg = pgserver.get_server(Path(tempfile.mkdtemp(prefix="etm-postgres-test-")))
+    pg = pgserver.get_server(Path(tempfile.mkdtemp(prefix="etm-postgres-test-")), cleanup_mode="delete")
     try:
         parameters = parse_dsn(pg.get_uri())
         yield {
