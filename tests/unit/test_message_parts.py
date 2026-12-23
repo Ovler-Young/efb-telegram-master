@@ -107,7 +107,7 @@ def shown(runtime):  # noqa: F811
         len(messages) + 1, "a sticker", sticker=Sticker("sticker", "u", 1, 1, False, False, "regular"))
     transport.send_document = lambda chat_id, **_: answer(len(messages) + 1, "a file")
     runtime.edit_message_reply_markup = lambda message_id, **_: messages.update({message_id: "a removed sticker"})
-    runtime.channel.qq_stickers = SimpleNamespace(sticker=lambda file, name: "sticker")
+    runtime.channel.qq_stickers = SimpleNamespace(sticker=lambda file, name, shop_id: "sticker")
     return messages
 
 

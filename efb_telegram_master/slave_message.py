@@ -40,7 +40,7 @@ from ehforwarderbot.message import LinkAttribute, LocationAttribute, MessageComm
     StatusAttribute
 from ehforwarderbot.status import ChatUpdates, MemberUpdates, MessageRemoval, MessageReactionsUpdate
 from ehforwarderbot.types import MessageID
-from . import qq_sticker, utils
+from . import qq_sticker, shop_sticker, utils
 from .aggregate import (
     MemberEvent, SourceMember, apply_member_event, make_source_member, member_identity, member_message, shown_media,
 )
@@ -432,9 +432,12 @@ class SlaveMessageProcessor(LocaleMixin):
             sticker = None
             if qq_sticker.is_marked(msg):
                 assert msg.file is not None
+                shop = msg.vendor_specific.get(shop_sticker.VENDOR_KEY)
+                if shop:
+                    self.channel.shop_sticker_packs.request(shop["series"])
                 with self._timed_phase(xid, "QQ sticker lookup"):
                     sticker = self.channel.qq_stickers.sticker(
-                        msg.file, f"chat {slave_origin_uid}, message {msg.uid}")
+                        msg.file, f"chat {slave_origin_uid}, message {msg.uid}", shop and shop["sticker"])
                 if sticker:
                     msg.vendor_specific[qq_sticker.STICKER_KEY] = {"sticker": sticker}
 

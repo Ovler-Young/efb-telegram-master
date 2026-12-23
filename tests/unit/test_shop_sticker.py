@@ -1,0 +1,218 @@
+import contextlib
+import io
+import json
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+import requests
+from PIL import Image
+from telegram.error import BadRequest, RetryAfter
+
+from efb_telegram_master import qq_sticker, shop_sticker
+from efb_telegram_master.shop_sticker import VENDOR_KEY, ShopStickerPacks
+from tests.unit.test_live_aggregate_runtime import runtime  # noqa: F401
+from tests.unit.test_qq_sticker import (
+    FakeStickerBot,
+    gif,
+    mark_images,
+    new_worker,
+    send,
+    stickers,  # noqa: F401
+)
+
+PACK = "qq_shop_{}_by_etm_bot"
+
+
+def picture(color, picture_format="PNG", mode="RGBA"):
+    out = io.BytesIO()
+    Image.new(mode, (30, 30), color).save(out, picture_format)
+    return out.getvalue()
+
+
+class ShopBot(FakeStickerBot):
+    def __init__(self):
+        super().__init__()
+        self.request = contextlib.nullcontext()
+        self.titles = {}
+        self.refused = b"no such file"
+
+    def _check(self, files):
+        if any(self.refused == one.sticker.input_file_content for one in files):
+            raise BadRequest("Sticker_video_long")
+
+    async def create_new_sticker_set(self, user_id, name, title, stickers, sticker_type):  # noqa: F811
+        self._check(stickers)
+        await super().create_new_sticker_set(user_id, name, title, stickers, sticker_type)
+        self.titles[name] = title
+
+    async def add_sticker_to_set(self, user_id, name, sticker):
+        self._check([sticker])
+        await super().add_sticker_to_set(user_id, name, sticker)
+
+
+@pytest.fixture
+def shop(runtime, monkeypatch):  # noqa: F811
+    """QQ's servers with series of three stickers ``<series>a``, ``<series>b`` and ``<series>c``."""
+    db, made = runtime.channel.db, []
+    qq = SimpleNamespace(bot=ShopBot(), db=db, silent=set(), gone=set(), now=1000.0)
+
+    def get(url, timeout):
+        name = url.split("/")[-1] if url.endswith(".json") else url.split("/")[-2]
+        if name in qq.silent:
+            raise requests.Timeout("no answer")
+        if name in qq.gone:
+            return SimpleNamespace(status_code=404)
+        series = name.removesuffix("_android.json")
+        content = picture("red") if series == name else json.dumps(
+            {"name": f"Series {series}", "imgs": [{"id": series + letter} for letter in "abc"]}).encode()
+        return SimpleNamespace(status_code=200, ok=True, content=content)
+
+    def packs(*listed):
+        made.append(ShopStickerPacks(db, lambda: qq.bot, "etm_bot", 1, listed))
+        return made[-1]
+
+    qq.packs = packs
+    qq.saved = lambda *ids: [row and row.file_id for row in map(db.get_qq_sticker, ids)]
+    monkeypatch.setattr(shop_sticker.requests, "get", get)
+    monkeypatch.setattr(shop_sticker, "time", SimpleNamespace(monotonic=lambda: qq.now))
+    monkeypatch.setattr(shop_sticker, "PACK_INTERVAL", 0)
+    monkeypatch.setattr(shop_sticker, "SETTLE_SECONDS", 0)
+    yield qq
+    for one in made:
+        one.stop()
+
+
+def wait_until(condition):
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def test_a_new_series_becomes_one_pack_and_its_stickers_are_sent_from_it(stickers, shop, monkeypatch):  # noqa: F811
+    channel = stickers.manager.channel
+    channel.flag.config["text_aggregation"] = False
+    channel.shop_sticker_packs = packs = shop.packs()
+    mark_images(monkeypatch, **{VENDOR_KEY: {"series": "12", "sticker": "12b"}})
+    for uid in ("first", "second", "third"):
+        send(stickers, (uid, "Alice", "A.png"))
+    assert stickers.sent == ["upload", "upload", "qq_stickers_by_etm_bot-0"]
+    assert list(packs._wanted) == ["12"]
+    packs.start()
+    wait_until(lambda: not packs._wanted)
+    assert shop.bot.calls.count("create_new_sticker_set") == 1
+    assert shop.bot.titles == {PACK.format(12): "Series 12"}
+    assert shop.saved("12a", "12b", "12c") == [f"{PACK.format(12)}-{index}" for index in range(3)]
+    send(stickers, ("fourth", "Alice", "A.png"))
+    assert stickers.sent[3:] == [f"{PACK.format(12)}-1"]
+    packs.request("12")
+    assert not packs._wanted and not shop.packs("12")._wanted
+    assert new_worker(stickers.manager, stickers.bot)._set_index == 1
+
+
+def test_a_pack_that_a_restart_left_unsaved_is_taken_over(shop, monkeypatch):
+    monkeypatch.setattr(shop_sticker, "SETTLE_SECONDS", 60)
+    first = shop.packs("12")
+    first.start()
+    wait_until(lambda: shop.bot.calls[-2:] == ["create_new_sticker_set", "get_sticker_set"])
+    stopped_at = time.monotonic()
+    first.stop()
+    assert time.monotonic() - stopped_at < 5 and not first._thread.is_alive()
+    assert shop.saved("12a") == [None]
+    monkeypatch.setattr(shop_sticker, "SETTLE_SECONDS", 0)
+    second = shop.packs("12")
+    second.start()
+    wait_until(lambda: not second._wanted)
+    assert shop.bot.calls.count("create_new_sticker_set") == 1
+    assert shop.saved("12c") == [f"{PACK.format(12)}-2"]
+
+
+def test_a_wait_from_telegram_pauses_the_packs_and_nothing_else(stickers, shop, monkeypatch):  # noqa: F811
+    stickers.manager.channel.flag.config["text_aggregation"] = False
+    mark_images(monkeypatch)
+    shop.bot.errors.append(RetryAfter(800))
+    packs = shop.packs("12")
+    packs.start()
+    wait_until(lambda: packs._wanted["12"] == 1800)
+    for uid in ("first", "second", "third"):
+        send(stickers, (uid, "Alice", "A.png"))
+    assert stickers.sent[-1] == "qq_stickers_by_etm_bot-0"
+    shop.now += 799
+    packs.request("34")
+    time.sleep(0.1)
+    assert not shop.bot.sets
+    shop.now += 1
+    packs.request("34")
+    wait_until(lambda: not packs._wanted)
+    assert set(shop.bot.titles.values()) == {"Series 12", "Series 34"}
+
+
+def test_only_a_sticker_that_qq_does_not_have_is_left_out(shop, caplog):
+    shop.gone.add("12a")
+    shop.silent.add("12b")
+    packs = shop.packs("12")
+    packs.start()
+    wait_until(lambda: packs._wanted["12"])
+    assert not shop.bot.calls
+    shop.silent.clear()
+    shop.now += qq_sticker.SET_RETRY_SECONDS
+    packs.request("12")
+    wait_until(lambda: not packs._wanted)
+    assert shop.saved("12a", "12b", "12c") == [None, f"{PACK.format(12)}-0", f"{PACK.format(12)}-1"]
+    assert "2 stickers of QQ shop series 12 (Series 12); missing: {'12a': 'QQ has no picture'}" in caplog.text
+
+
+def test_a_newly_seen_series_goes_before_the_listed_ones(shop):
+    packs = shop.packs(12, 34, 56)
+    packs.request("78")
+    packs.request("56")
+    packs.start()
+    wait_until(lambda: not packs._wanted)
+    assert [title[-2:] for title in shop.bot.titles.values()] == ["56", "78", "12", "34"]
+
+
+def test_a_stop_does_not_wait_for_qq_and_no_pack_is_made_after_it(shop, monkeypatch):
+    asked, answer, get = threading.Event(), threading.Event(), requests.get
+
+    def slow(url, timeout):
+        asked.set()
+        answer.wait(10)
+        return get(url, timeout=timeout)
+
+    monkeypatch.setattr(shop_sticker.requests, "get", slow)
+    monkeypatch.setattr(qq_sticker, "JOIN_TIMEOUT", 0.1)
+    packs = shop.packs("12")
+    packs.start()
+    assert asked.wait(5)
+    packs.stop()
+    assert packs._thread.is_alive()
+    answer.set()
+    packs._thread.join(5)
+    assert not packs._thread.is_alive() and not shop.bot.calls
+
+
+def test_a_file_that_telegram_refuses_is_the_only_one_left_out(shop, monkeypatch, caplog):
+    files = iter([b"one", b"two", b"three"])
+    monkeypatch.setattr(qq_sticker, "make_sticker", lambda data, must_fit: ("static", next(files), "sticker.webp"))
+    shop.bot.refused = b"one"
+    packs = shop.packs("12")
+    packs.start()
+    wait_until(lambda: not packs._wanted)
+    assert shop.bot.calls.count("add_sticker_to_set") == 1
+    assert shop.saved("12a", "12b", "12c") == [None, f"{PACK.format(12)}-0", f"{PACK.format(12)}-1"]
+    assert "missing: {'12a': 'Telegram refused it: Sticker_video_long'}" in caplog.text
+
+
+@pytest.mark.parametrize("raw300, png, expected", [
+    (picture("red", "GIF", "RGB"), picture((250, 5, 5, 255)), "png"),
+    (picture("red", "GIF", "RGB"), picture("blue"), "gif"),  # the PNG shows something else
+    (picture("red", "GIF", "RGB"), None, "gif"),
+    (None, picture("blue"), "png"),
+    (gif(2, 100), None, "gif"),
+    (None, None, None)])
+def test_a_still_sticker_is_made_from_the_png_if_it_shows_the_same(shop, monkeypatch, raw300, png, expected):
+    packs = shop.packs()
+    monkeypatch.setattr(packs, "_fetch", lambda url: png if url.endswith("/ab/abc/300x300.png") else raw300)
+    assert packs._picture("abc") == {"png": png, "gif": raw300, None: None}[expected]

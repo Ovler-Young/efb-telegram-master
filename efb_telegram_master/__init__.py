@@ -42,6 +42,7 @@ from .chat_object_cache import ChatObjectCacheManager
 from .commands import CommandsManager
 from .custom_emoji import CustomEmojiConfig, CustomEmojiStore, UserEmojiCreator
 from .qq_sticker import QQStickers
+from .shop_sticker import ShopStickerPacks
 from .db import DatabaseManager
 from .master_message import MasterMessageProcessor
 from .message import ETMMsg
@@ -142,6 +143,10 @@ class TelegramChannel(MasterChannel):
             self.db, self.bot_manager.build_standalone_bot,
             self.bot_manager.me.username if self.bot_manager.me else None, self.config['admins'][0],
             self.bot_manager._outbound_scheduler.wake_event.set)
+        self.shop_sticker_packs: ShopStickerPacks = ShopStickerPacks(
+            self.db, self.bot_manager.build_standalone_bot,
+            self.bot_manager.me.username if self.bot_manager.me else None, self.config['admins'][0],
+            self.config.get('qq_shop_series') or [])
         self.commands: CommandsManager = CommandsManager(self)
         self.aggregation_settings = AggregationSettings(self)
         self.chat_binding: ChatBindingManager = ChatBindingManager(self)
@@ -632,6 +637,7 @@ class TelegramChannel(MasterChannel):
         """
         self.custom_emoji_creator.start()
         self.qq_stickers.start()
+        self.shop_sticker_packs.start()
         self.chat_binding.start_chat_sweep()
         self.bot_manager.polling()
 
@@ -800,6 +806,7 @@ class TelegramChannel(MasterChannel):
         self.rpc_utilities.shutdown()
         self.custom_emoji_creator.stop()
         self.qq_stickers.stop()
+        self.shop_sticker_packs.stop()
         self.chat_binding.chat_sweep_stopped.set()
         self.chat_binding.title_sync_worker.shutdown(wait=False, cancel_futures=True)
         self.slave_messages.send_all_parts()

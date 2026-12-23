@@ -395,6 +395,7 @@ class UserEmojiCache(BaseModel):
 class QQStickerCache(BaseModel):
     """QQ sticker pictures seen by the bridge, by the SHA-256 of the picture."""
     digest = TextField(primary_key=True)
+    """The SHA-256, or the QQ ID (32 characters) of a sticker in the pack of its shop series."""
     file_id = TextField(null=True)
     """File ID of the sticker in its set; empty while it is in no set."""
     sticker_set_name = TextField(null=True)
@@ -729,6 +730,12 @@ class DatabaseManager:
                                       QQStickerCache.file_id: file_id,
                                       QQStickerCache.sticker_set_name: sticker_set_name,
                                       QQStickerCache.sent_without_set: sent_without_set}).execute()
+
+    def add_shop_stickers(self, file_ids: dict[str, str], sticker_set_name: str) -> None:
+        """Save the stickers of a QQ shop series' pack by their QQ IDs, all of them or none."""
+        with connection_scope(self._managed_database), database.atomic():
+            for sticker, file_id in file_ids.items():
+                self.add_qq_sticker(sticker, file_id, sticker_set_name)
 
     def qq_sticker_set_names(self) -> list[str]:
         """Names of the sticker sets that hold saved QQ stickers."""
