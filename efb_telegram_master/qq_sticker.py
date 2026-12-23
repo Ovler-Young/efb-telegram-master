@@ -116,6 +116,7 @@ def animation(data: bytes) -> tuple[int, float] | None:
         frames = getattr(image, "n_frames", 1)
         if image.format != "GIF" or frames <= 1:
             return None
+        image.info.pop("background", None)  # Pillow before 10.2 cannot seek if it is outside the palette
         durations = []
         for index in range(frames):
             image.seek(index)
