@@ -261,7 +261,7 @@ as before.
   is more than 60 seconds old, or if another bot sends the new message. The
   photo also stays if one of these happens while the new message is on its way,
   or if Telegram leaves its picture out of the new message; the picture is then
-  in both.
+  in both, and later changes are shown in the new one.
 - Replies to the photo, and recalls and edits of its source, go to the new
   message. The log row of the photo is deleted; its entry in `msglogmember`
   leads to the new message.
