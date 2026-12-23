@@ -366,3 +366,17 @@ def test_a_failed_gif_moves_gifs_away_from_the_preferred_bot_but_no_low_ones(mon
     manager.record_queued_failure(gif, telegram.error.RetryAfter(8), SenderSelection(auxiliary.bot, "10"))
 
     assert [manager.select_sender(row, _now() + 8).selection.sender_bot_id for row in (gif, low)] == [None, "10"]
+
+
+@pytest.mark.parametrize("operation", ["send_photo", "send_message"])
+def test_a_short_wait_on_anything_else_leaves_the_order_for_gifs(
+    monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    manager = _manager(_auxiliary(10))
+    monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", _now)
+
+    manager.record_queued_failure(
+        _task(operation=operation), telegram.error.RetryAfter(8), SenderSelection(manager._bot, None))
+
+    selection = manager.select_sender(_task(row_id=2, operation="send_animation"), _now() + 8).selection
+    assert selection is not None and selection.sender_bot_id is None

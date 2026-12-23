@@ -35,7 +35,9 @@ every chat, while its texts, pictures and stickers go on. Any other wait stops
 everything the bot sends to that chat. If every bot has to wait, the row goes out
 by the first one whose wait ends, and only the later rows of its topic stay behind
 it. That a text has GIFs in it is known only once the row was tried; from then on
-it is not offered to a bot that waits for GIFs. Waits are not stored: after a
+it is not offered to a bot that waits for GIFs. After a wait of 8 seconds or less
+on a GIF, which means that Telegram failed to take it, the bot is also the last
+choice for GIFs in every chat for ten minutes. Waits are not stored: after a
 restart each bot is asked once more, which does not lengthen its wait.
 
 A text or caption edit (`edit_message_text`, `edit_message_caption`) whose

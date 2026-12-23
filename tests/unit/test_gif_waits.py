@@ -133,6 +133,10 @@ def test_after_a_failed_gif_another_bot_sends_the_next_ones_for_ten_minutes(runt
     assert send_gif("m", in_message) == [("main", "refused"), ("10", "gif")]
     clock.now = 1008.0
     assert send_gif("n", True) == send_gif("", False) == [("10", "gif")]
+    calls.clear()
+    send(slave_messages, "p", "one", "a.png", "b.png")
+    _run(runtime, 6)
+    assert calls == [("main", "gif")]  # ``Bot`` notes every upload in a message as a GIF; these are pictures.
     clock.now = 1600.0
     assert send_gif("o", True) == send_gif("", False) == [("main", "gif")]
 
