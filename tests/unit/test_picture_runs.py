@@ -233,6 +233,46 @@ def test_a_change_during_the_replacement_is_kept(runtime, make_queue, chat, mean
     assert not list(runtime._outbound_queue.media_dir.iterdir())
 
 
+@pytest.mark.parametrize("change_picture", [
+    lambda slave_messages: remove(slave_messages, "b"),
+    lambda slave_messages: change(slave_messages, "b", "x.png"),
+], ids=["recalled", "changed"])
+def test_a_waiting_picture_that_changed_leaves_no_file(runtime, chat, change_picture):
+    slave_messages = processor(runtime)
+    for uid, at in zip("abc", (0, 1, 2)):
+        post(slave_messages, uid, at)
+    change_picture(slave_messages)
+    drain(runtime)
+    assert not list(runtime._outbound_queue.media_dir.iterdir())
+
+
+def test_the_new_message_takes_the_changes_of_an_answered_photo(runtime, chat):
+    slave_messages = processor(runtime)
+    post(slave_messages, "a", 0)
+    post(slave_messages, "b", 1)
+    remove(slave_messages, "b")  # The first picture goes out alone after it was joined by another one.
+    drain(runtime)
+    post(slave_messages, "c", 2)
+    with during_the_next_call(runtime):
+        telegram_message(runtime, replied_to=1)
+    drain(runtime)
+    remove(slave_messages, "a")
+    drain(runtime)
+    photo, new = visible(chat)
+    assert photo.startswith("photo ") and "[message removed][" in new and "[c.png]" in new
+
+
+def test_a_recall_while_a_text_joins_the_photo_keeps_the_text(runtime, chat):
+    slave_messages = processor(runtime)
+    post(slave_messages, "a", 0)
+    drain(runtime)
+    post(slave_messages, "b", 1, "hello")
+    with during_the_next_call(runtime):
+        remove(slave_messages, "a")
+    drain(runtime)
+    assert len(chat) == 1 and "[message removed]" in chat[1] and "hello" in chat[1]
+
+
 def test_a_reply_to_the_photo_that_waits_for_its_deletion_keeps_it(runtime, chat):
     slave_messages = processor(runtime)
     post(slave_messages, "a", 0)

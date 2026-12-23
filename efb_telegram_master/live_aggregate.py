@@ -756,9 +756,11 @@ class LiveTextAggregation:
         current_payload = self.queue.aggregation_context(row.id)
         current = decode_aggregation(current_payload) if current_payload else None
         # The photo stays if somebody replied or reacted to it meanwhile, or if its picture is missing in the new message.
-        replaces = context.get("replaces") if complete and not (current or {}).get("keep_replaced") else None
+        keep_replaced = not complete or bool((current or {}).get("keep_replaced"))
+        replaces = context.get("replaces")
         db = self.manager.channel.db
-        saved = db.finalize_aggregate_message(receipt, context["aggregate"], sender_bot_id, replaces=replaces)
+        saved = db.finalize_aggregate_message(receipt, context["aggregate"], sender_bot_id, replaces=replaces,
+                                              keep_replaced=keep_replaced)
         base = dict(message_id=receipt.message_id, owner=sender_bot_id, aggregate=saved.aggregate)
 
         def update_successor(payload):
@@ -780,7 +782,7 @@ class LiveTextAggregation:
             context.update(appendable=False, incoming_boundary=True)
         context["handoff"] = True
         requests = []
-        if replaces:
+        if replaces and not keep_replaced:
             chat_id, message_id = map(int, replaces.rsplit(".", 1))
             requests.append(QueueRequest("delete_message", (), {
                 "chat_id": chat_id, "message_id": message_id, "_send_mode": "eventual",
@@ -980,8 +982,9 @@ class LiveTextAggregation:
             context = decode_aggregation(row.log_context)
             if tuple(context["key"]) != key:
                 continue
-            if log is not None and context.get("replaces") == log.master_msg_id:
-                log = None  # Its message is about to be replaced, so a change goes to the new one.
+            if log is not None and log.master_msg_id in (
+                    context.get("replaces"), not log.aggregate and context.get("container_id")):
+                log = None  # It is being replaced, or gets its first caption with a text, so a change waits for that.
             if log is not None and log.aggregate is None and context["kind"] in {
                     ContextKind.AGGREGATE, ContextKind.MEMBER_UPDATE, ContextKind.LOGICAL}:
                 continue
@@ -1101,15 +1104,24 @@ class LiveTextAggregation:
                             for stream in self.streams.values():
                                 if stream.tail == row_id:
                                     stream.tail = predecessor
+                            self.drop_file(previous, member)
                             self.scheduler.wake_event.set()
                             return True
                     else:
                         context["members"][position] = member
                     if member["status"] != MemberStatus.REMOVED and not self.fits(context["members"]):
                         return False
-                    return self.queue.replace_logical_aggregation(row_id, encode_aggregation(context),
+                    saved = self.queue.replace_logical_aggregation(row_id, encode_aggregation(context),
                         cancelled_member=member if member["status"] == MemberStatus.REMOVED else None)
+                    if saved:
+                        self.drop_file(previous, member)
+                    return saved
             return False
+
+    def drop_file(self, member, other):
+        """Delete the stored file of a version of a member that is not sent, unless the other version has it too."""
+        if member.get("media") != other.get("media"):
+            self.queue.cleanup_payload_media(self.queue.encode_payload((member.get("media"),), {}))
 
     def queue_container_update(self, container_id, updates, *, key=None):
         """Queue merged source changes with the container's fixed Telegram owner."""
@@ -1131,12 +1143,16 @@ class LiveTextAggregation:
                 context = decode_aggregation(payload) if payload else None
                 if context and context["kind"] == ContextKind.MEMBER_UPDATE and context["container_id"] == container_id:
                     merged = {member_identity(member): member for member in context["updates"]}
+                    outdated = []
                     for member in updates:
                         previous = merged.get(member_identity(member))
                         if previous is None or member["source_revision"] > previous["source_revision"]:
                             merged[member_identity(member)] = member
+                            outdated.append((previous or {}, member))
                     context["updates"] = list(merged.values())
                     if self.queue.replace_logical_aggregation(predecessor, encode_aggregation(context)):
+                        for change in outdated:
+                            self.drop_file(*change)
                         self.scheduler.wake_event.set()
                         return predecessor
             context = dict(format_version=1, kind=ContextKind.MEMBER_UPDATE, key=key, container_id=container_id,

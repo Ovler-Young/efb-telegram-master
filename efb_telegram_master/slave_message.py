@@ -751,6 +751,7 @@ class SlaveMessageProcessor(LocaleMixin):
                     if aggregation.fits(children, confirmed=initial["aggregate"]):
                         aggregation.queue_deferred_update(key, member, predecessor)
                         return True
+            aggregation.drop_file(member, previous)
             member.pop("media", None)
             old_id = None
             canonical_old_id = None

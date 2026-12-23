@@ -1108,13 +1108,14 @@ class DatabaseManager:
     @observe_database_method("finalize_aggregate_message")
     def finalize_aggregate_message(self, master_message: Message, aggregate: AggregatePayload,
                                    sender_bot_id: Optional[str] = None, *,
-                                   replaces: str | None = None) -> MsgLog:
+                                   replaces: str | None = None, keep_replaced: bool = False) -> MsgLog:
         """Apply a durable receipt and its member mappings in one transaction.
 
         Presentation is the confirmed request snapshot. Newer source routing
         survives an older snapshot, including a replacement confirmed elsewhere.
         ``replaces`` is the ID of the message this one takes the place of: only its
-        member entry stays, which leads from its ID to this message.
+        member entry stays, which leads from its ID to this message. With ``keep_replaced``
+        that message stays in the chat, and changes of its members go to this one.
         """
         if aggregate["format_version"] != 1 or not aggregate["children"]:
             raise ValueError("A live aggregate requires format 1 and real source members.")
@@ -1174,7 +1175,14 @@ class DatabaseManager:
                            for member in saved["children"] if member_identity(member) not in previous_members]
             if new_members:
                 MsgLogMember.insert_many(new_members).on_conflict_ignore().execute()
-            if replaces:
+            kept = self._locked_message_log(replaces) if replaces and keep_replaced else None
+            if kept and kept.aggregate:
+                misc = kept._misc()
+                for member in misc["aggregate"]["children"]:
+                    member.update(status=MemberStatus.REDIRECTED, replacement_master_msg_id=master_id)
+                kept.pickle = pickle.dumps(misc, protocol=5)
+                kept.save(only=[MsgLog.pickle])
+            elif replaces and not keep_replaced:
                 self._add_member_mapping(replaces, first)
                 MsgLog.delete().where(MsgLog.master_msg_id == replaces).execute()
             return row
