@@ -307,6 +307,18 @@ def test_a_waiting_picture_that_changed_leaves_no_file(runtime, chat, change_pic
     assert not list(runtime._outbound_queue.media_dir.iterdir())
 
 
+def test_a_waiting_picture_that_becomes_one_gif_too_many_keeps_its_place(runtime, chat):
+    slave_messages, names = processor(runtime), [f"{number}.gif" for number in range(ANIMATION_LIMIT)]
+    for at, name in enumerate(["a.png", *names]):
+        post(slave_messages, name, at, name)
+    change(slave_messages, "a.png", "x.gif")
+    drain(runtime)
+    first, last = visible(chat)
+    assert first == "<tg-collage>" + "".join(f"[{name}]" for name in ["x.gif", *names[:-1]]) + "</tg-collage>"
+    assert last.startswith(f"animation {names[-1]}: ")
+    assert not list(runtime._outbound_queue.media_dir.iterdir())
+
+
 def test_the_new_message_takes_the_changes_of_an_answered_photo(runtime, chat):
     slave_messages = processor(runtime)
     post(slave_messages, "a", 0)

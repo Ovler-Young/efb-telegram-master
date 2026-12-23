@@ -1148,7 +1148,7 @@ class LiveTextAggregation:
                             return True
                     else:
                         context["members"][position] = member
-                    if member["status"] != MemberStatus.REMOVED and not self.fits(context["members"]):
+                    if member["status"] != MemberStatus.REMOVED and not self.fits(context["members"], updating=True):
                         return False
                     saved = self.queue.replace_logical_aggregation(row_id, encode_aggregation(context),
                         cancelled_member=member if member["status"] == MemberStatus.REMOVED else None)
