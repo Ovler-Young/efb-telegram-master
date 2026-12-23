@@ -54,6 +54,7 @@ def bare_manager():
     manager._queued_completion_callbacks = {}
     manager._queued_db_log_context_lock = threading.Lock()
     manager.live_aggregation = idle_live_aggregation()
+    manager._outbound_queue = SimpleNamespace(gif_rows=set(), has_queued_calls=lambda: False)
     return manager
 
 
