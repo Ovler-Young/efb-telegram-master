@@ -242,6 +242,43 @@ part is a source member under one shared header.
 A queued member names its stored file in `media`. Once Telegram has the file,
 the member's `snapshot` holds the Telegram file ID instead.
 
+## Pictures in a row
+
+A slave channel may set `msg.vendor_specific["blueset.telegram.sent_time"]` to
+the Unix time, in whole seconds, at which a message was sent in its app.
+Pictures, GIFs and messages in parts that one sender posts at most 15 seconds
+apart by this time then share one Telegram message. This does not depend on the
+text aggregation preference of the chat. A picture without `sent_time` is sent
+as before.
+
+- The first picture goes out at once as a normal photo. Telegram cannot add a
+  picture to a photo, so when the next one comes, ETM sends a new message with
+  both, without a notification, and then deletes the photo. Later pictures join
+  the new message by an edit; those that come while an edit is on its way share
+  the next one.
+- The photo stays, and the pictures after it share a message, if the photo was
+  edited, recalled, reacted to in the slave app or replied to in Telegram, if it
+  is more than 60 seconds old, or if another bot sends the new message. The
+  photo also stays if one of these happens while the new message is on its way,
+  or if Telegram leaves its picture out of the new message; the picture is then
+  in both.
+- Replies to the photo, and recalls and edits of its source, go to the new
+  message. The log row of the photo is deleted; its entry in `msglogmember`
+  leads to the new message.
+- The deletion is queued in the same step that hands over the new message, so a
+  restart does not skip it. If Telegram refuses the deletion, the photo stays
+  and ETM does not try again.
+- A message of another sender, a sticker, a file, a new Telegram message in the
+  chat or a restart of ETM ends the run. A message that is full (50 files or
+  32,768 characters) does not: the next picture starts another message.
+- A text of the same sender joins the run if text aggregation applies to the
+  chat, and ends it otherwise.
+- Pictures that wait in the queue are ordered by `sent_time`. One that comes
+  late is added at the end of a message that is already in the chat.
+
+While the new message is queued, its context names the photo in `replaces`;
+`keep_replaced` is set if the photo has to stay after all.
+
 ## Author custom emoji
 
 An author header in a combined message shows the author's custom emoji (the

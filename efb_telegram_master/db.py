@@ -1107,11 +1107,14 @@ class DatabaseManager:
 
     @observe_database_method("finalize_aggregate_message")
     def finalize_aggregate_message(self, master_message: Message, aggregate: AggregatePayload,
-                                   sender_bot_id: Optional[str] = None) -> MsgLog:
+                                   sender_bot_id: Optional[str] = None, *,
+                                   replaces: str | None = None) -> MsgLog:
         """Apply a durable receipt and its member mappings in one transaction.
 
         Presentation is the confirmed request snapshot. Newer source routing
         survives an older snapshot, including a replacement confirmed elsewhere.
+        ``replaces`` is the ID of the message this one takes the place of: only its
+        member entry stays, which leads from its ID to this message.
         """
         if aggregate["format_version"] != 1 or not aggregate["children"]:
             raise ValueError("A live aggregate requires format 1 and real source members.")
@@ -1171,6 +1174,9 @@ class DatabaseManager:
                            for member in saved["children"] if member_identity(member) not in previous_members]
             if new_members:
                 MsgLogMember.insert_many(new_members).on_conflict_ignore().execute()
+            if replaces:
+                self._add_member_mapping(replaces, first)
+                MsgLog.delete().where(MsgLog.master_msg_id == replaces).execute()
             return row
 
     @observe_database_method("finalize_source_message")
@@ -1324,7 +1330,8 @@ class DatabaseManager:
             slave_msg_id: Slave message identifier in string
             slave_origin_uid: Slave chat identifier in string
             include_managed_alt: Resolve an independent source output's actual
-                alternate Telegram ID when its canonical ID does not match.
+                alternate Telegram ID when its canonical ID does not match, and
+                the ID of a photo to the message that took its place.
 
         Returns:
             Optional[MsgLog]: The queried entry, None if not exist.
@@ -1344,7 +1351,10 @@ class DatabaseManager:
                         .order_by(MsgLog.time.desc(nulls="LAST")):
                     if alternate.source_member is not None:
                         return alternate
-                return None
+                replaced = MsgLogMember.get_or_none(MsgLogMember.master_msg_id == master_msg_id)
+                chat_id = master_msg_id.rsplit(".", 1)[0]
+                return next((row for row in self.get_source_message_logs(replaced.slave_origin_uid, replaced.slave_message_id)
+                             if row.aggregate and row.master_msg_id.rsplit(".", 1)[0] == chat_id), None) if replaced else None
             else:
                 return MsgLog.select().where((MsgLog.slave_message_id == slave_msg_id) &
                                              (MsgLog.slave_origin_uid == slave_origin_uid)

@@ -199,7 +199,8 @@ class TelegramChannel(MasterChannel):
         if author is not None and author.id in own_ids:
             return
         topic = str(message.message_thread_id) if message.message_thread_id is not None else None
-        manager.live_aggregation.close_destination(message.chat_id, topic)
+        replied_to = getattr(message, "reply_to_message", None)
+        manager.live_aggregation.close_destination(message.chat_id, topic, replied_to and replied_to.message_id)
 
     @property
     def _(self) -> Callable[[str], str]:

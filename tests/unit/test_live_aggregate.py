@@ -19,6 +19,7 @@ from efb_telegram_master.db import DatabaseManager, MsgLog, MsgLogMember, databa
 from efb_telegram_master.live_aggregate import LiveTextAggregation
 from efb_telegram_master.message import ETMMsg
 from efb_telegram_master.msg_type import TGMsgType
+from efb_telegram_master.outbound import OutboundQueue
 from efb_telegram_master.utils import DEFAULT_TIMEZONE
 
 
@@ -39,8 +40,9 @@ def idle_live_aggregation():
     return LiveTextAggregation(SimpleNamespace(
         channel=SimpleNamespace(flag=SimpleNamespace(timezone=DEFAULT_TIMEZONE)),
         _outbound_queue=SimpleNamespace(aggregation_rows=list, aggregation_context=lambda row_id: None,
-                                     cancelled_source=lambda identity: False),
-        _outbound_scheduler=None,
+                                     cancelled_source=lambda identity: False,
+                                     decode_payload_raw=OutboundQueue.decode_payload_raw),
+        _outbound_scheduler=SimpleNamespace(_lock=threading.RLock()),
     ))
 
 

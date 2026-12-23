@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING, Optional, Tuple
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import CallbackContext, CallbackQueryHandler
 
-from .aggregate import MemberStatus, SourceMember, member_identity, member_message, utf16_length, whole_message
+from .aggregate import (
+    MemberStatus, SourceMember, member_identity, member_message, shown_media, utf16_length, whole_message,
+)
 from .ptb_compat import sync_reply_text
 from .queued_log import message_part
 from .selection_session import (
@@ -143,8 +145,9 @@ class SourceMemberSelector:
         assert aggregate is not None
         identity = self.quoted_identity(update, target)
         children = aggregate['children']
-        if identity is None and (len(children) == 1 or len({child['author_uid'] for child in children}) == 1
-                                 and any(message_part(member_message(child)) for child in children)):
+        if identity is None and (len(children) == 1 or len({child['author_uid'] for child in children}) == 1 and (
+                any(message_part(member_message(child)) for child in children)
+                or sum(shown_media(child, member_message(child)) is not None for child in children) > 1)):
             identity = member_identity(children[0])
         if identity and identity[0] == destination:
             result = self.resolve(target, identity)
