@@ -45,7 +45,7 @@ class MediaSender(Sender):
 def attach_owner(manager, owner, *, disabled=False, membership=False, prefer=False):
     auxiliary = SimpleNamespace(
         disabled=disabled, bot_id='aux-7', bot=owner,
-        check_membership_tri=Mock(return_value=membership), peek_delay=lambda _: 0,
+        check_membership_tri=Mock(return_value=membership), peek_delay=lambda *_: 0,
         try_acquire_limits=lambda _: True,
     )
     manager.bot_pool = SimpleNamespace(

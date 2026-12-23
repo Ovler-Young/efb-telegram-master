@@ -209,7 +209,7 @@ def queries(dialect: Dialect = SQLITE):
             SELECT COALESCE(MIN(CASE WHEN r.priority = 1 THEN r.id END), MIN(r.id)) AS head_id,
                    COUNT(*) AS lane_depth
             FROM outbound_queue r
-            WHERE {ready_sql("r")} AND NOT {backing_off_sql("r", now)}
+            WHERE {ready_sql("r")} AND NOT {backing_off_sql("r", now)} AND r.priority >= 0
             GROUP BY r.telegram_chat_id, COALESCE(r.thread_id, 0)
         )
         SELECT q.telegram_chat_id AS tg_chat, COALESCE(q.thread_id, 0) AS topic, q.id AS head_id,

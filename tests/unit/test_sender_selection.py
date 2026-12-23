@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
 import telegram.error
 from telegram import InputMediaAnimation, InputMediaPhoto
 
+from efb_telegram_master.auxiliary_bot import AuxiliaryBot
 from efb_telegram_master.bot_manager import TelegramBotManager
 from efb_telegram_master.bot_pool import BotPool
 from efb_telegram_master.outbound import (
@@ -14,6 +16,7 @@ from efb_telegram_master.outbound import (
     QueuedCall,
     SenderSelection,
 )
+from efb_telegram_master.rate_limiter import SlidingWindowRateLimiter
 from tests.unit.test_live_aggregate import bare_manager
 
 
@@ -22,7 +25,7 @@ class Limiter:
         self.delay = delay
         self.acquisitions = 0
 
-    def peek_delay(self, _chat_id: int) -> float:
+    def peek_delay(self, _chat_id: int, _spare: int = 0) -> float:
         return self.delay
 
     def try_acquire(self, _chat_id: int) -> bool:
@@ -286,6 +289,37 @@ def test_other_retry_after_still_cools_down_the_whole_chat(monkeypatch: pytest.M
     assert manager.select_sender(_task(operation="send_animation", chat_id=200), _now()).selection is not None
 
 
+def test_a_low_row_takes_no_senders_last_sends_and_the_preferred_one_later() -> None:
+    first, preferred = AuxiliaryBot.__new__(AuxiliaryBot), AuxiliaryBot.__new__(AuxiliaryBot)
+    for bot_id, auxiliary in ((10, first), (20, preferred)):
+        auxiliary.bot_id, auxiliary.bot, auxiliary.disabled = bot_id, object(), False
+        auxiliary.check_membership_tri = lambda _chat_id: True
+        auxiliary._rate_limiter = SlidingWindowRateLimiter(clock=lambda: 0.0)
+    manager = _manager(first, preferred)
+    manager._rate_limiter = SlidingWindowRateLimiter(clock=lambda: 0.0)
+    manager.bot_pool.record_successful_auxiliary_send("slave", 20)
+    text, low = (_task(operation="send_message", slave_id="slave", priority=priority) for priority in (0, -1))
+
+    def chosen(row: QueuedCall) -> str | None:
+        selection = manager.select_sender(row, 0.0).selection
+        return selection.sender_bot_id or "main" if selection else None
+
+    def send(row: QueuedCall, times: int) -> None:
+        for _ in range(times):
+            selection = manager.select_sender(row, 0.0).selection
+            assert manager.acquire_sender_limits(selection, 100)
+            manager.record_queued_success(row, None, selection)
+
+    assert (chosen(text), chosen(low)) == ("20", "10")
+    send(low, 12)
+    assert (chosen(text), chosen(low)) == ("20", "20")
+    send(low, 12)
+    assert (chosen(text), chosen(low)) == ("20", "main")
+    send(low, 12)
+    assert (chosen(text), chosen(low)) == ("20", None)
+    assert chosen(replace(low, overdue=True)) == "10"
+
+
 def test_animation_row_with_retry_after_goes_to_a_free_auxiliary_sender(monkeypatch: pytest.MonkeyPatch) -> None:
     auxiliary = _auxiliary(10)
     manager = _manager(auxiliary)
@@ -297,3 +331,52 @@ def test_animation_row_with_retry_after_goes_to_a_free_auxiliary_sender(monkeypa
     result = manager.select_sender(task, _now())
     assert result.selection is not None
     assert result.selection.sender_bot_id == "10"
+
+
+@pytest.mark.parametrize("wait, later, row, other, sender", [
+    (8, 8, {}, {}, "10"),
+    (8, 600, {}, {}, None),
+    (9, 9, {}, {}, None),
+    (8, 8, {}, {"membership": False}, None),
+    (8, 8, {}, {"delay": 5.0}, None),
+    (8, 8, {"required_sender_bot_id": "__main__"}, {}, None),
+    (8, 8, {"operation": "send_photo"}, {}, None),
+    (8, 8, {"operation": "send_message"}, {}, None),
+], ids=["next-gif", "ten-minutes-later", "limit", "alone-in-the-chat", "other-bot-busy", "reply", "photo", "text"])
+def test_a_failed_gif_makes_the_bot_the_last_choice_for_gifs(
+    monkeypatch: pytest.MonkeyPatch, wait: int, later: int, row: dict, other: dict, sender: str | None,
+) -> None:
+    manager = _manager(_auxiliary(10, **other))
+    monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", _now)
+    gif = {"operation": "send_animation"}
+
+    manager.record_queued_failure(_task(**gif), telegram.error.RetryAfter(wait), SenderSelection(manager._bot, None))
+
+    selection = manager.select_sender(_task(row_id=2, chat_id=200, **{**gif, **row}), _now() + later).selection
+    assert selection is not None and selection.sender_bot_id == sender
+
+
+def test_a_failed_gif_moves_gifs_away_from_the_preferred_bot_but_no_low_ones(monkeypatch: pytest.MonkeyPatch) -> None:
+    auxiliary = _auxiliary(10)
+    manager = _manager(auxiliary)
+    manager.bot_pool.record_successful_auxiliary_send("slave", 10)
+    monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", _now)
+    gif, low = (_task(operation="send_animation", slave_id="slave", priority=priority) for priority in (0, -1))
+
+    manager.record_queued_failure(gif, telegram.error.RetryAfter(8), SenderSelection(auxiliary.bot, "10"))
+
+    assert [manager.select_sender(row, _now() + 8).selection.sender_bot_id for row in (gif, low)] == [None, "10"]
+
+
+@pytest.mark.parametrize("operation", ["send_photo", "send_message"])
+def test_a_short_wait_on_anything_else_leaves_the_order_for_gifs(
+    monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    manager = _manager(_auxiliary(10))
+    monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", _now)
+
+    manager.record_queued_failure(
+        _task(operation=operation), telegram.error.RetryAfter(8), SenderSelection(manager._bot, None))
+
+    selection = manager.select_sender(_task(row_id=2, operation="send_animation"), _now() + 8).selection
+    assert selection is not None and selection.sender_bot_id is None

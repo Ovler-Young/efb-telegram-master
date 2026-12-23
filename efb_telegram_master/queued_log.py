@@ -90,8 +90,11 @@ def snapshot(message: ETMMsg) -> LogMessage:
     return result
 
 
-def encode(message: ETMMsg, old_message_id) -> bytes:
-    return b"\x02" + pickle.dumps((snapshot(message), old_message_id), protocol=5)
+def encode(message: ETMMsg, old_message_id, *, names_author: bool = False) -> bytes:
+    saved = snapshot(message)
+    if names_author:
+        saved.author.name, saved.author.alias = message.author.name, message.author.alias
+    return b"\x02" + pickle.dumps((saved, old_message_id), protocol=5)
 
 
 def decode(payload: bytes):

@@ -37,7 +37,7 @@ MODELS = migrate_db.MODELS
 
 
 @pytest.fixture(scope="session")
-def postgres_server_config():
+def postgres_server_config(request):
     pytest.importorskip("psycopg2")
     from psycopg2.extensions import parse_dsn
 
@@ -51,7 +51,9 @@ def postgres_server_config():
         }
         return
     pgserver = pytest.importorskip("pgserver", reason="Set TEST_POSTGRES_HOST or install pgserver for real PostgreSQL acceptance")
-    pg = pgserver.get_server(Path(tempfile.mkdtemp(prefix="etm-postgres-test-")))
+    folder = Path(tempfile.mkdtemp(prefix="etm-postgres-test-"))
+    request.addfinalizer(lambda: shutil.rmtree(folder, ignore_errors=True))  # also if the server does not start
+    pg = pgserver.get_server(folder)
     try:
         parameters = parse_dsn(pg.get_uri())
         yield {

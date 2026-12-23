@@ -69,13 +69,13 @@ class SlidingWindowRateLimiter:
             bucket, _limiter = self._chat_limiter(chat_id)
             return self._delay(bucket, CHAT_LIMIT, CHAT_WINDOW_SECONDS)
 
-    def peek_delay(self, chat_id: int) -> float:
-        """Return the later of the global and bot-chat availability times."""
+    def peek_delay(self, chat_id: int, spare: int = 0) -> float:
+        """Return the later of the global and bot-chat availability times, with ``spare`` more left in the chat."""
         with self._lock:
             bucket, _limiter = self._chat_limiter(chat_id)
             return max(
                 self._delay(self._global_bucket, GLOBAL_LIMIT, GLOBAL_WINDOW_SECONDS),
-                self._delay(bucket, CHAT_LIMIT, CHAT_WINDOW_SECONDS),
+                self._delay(bucket, CHAT_LIMIT - spare, CHAT_WINDOW_SECONDS),
             )
 
     def try_acquire_global(self) -> bool:

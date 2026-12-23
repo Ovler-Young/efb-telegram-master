@@ -58,6 +58,7 @@ from .msg_type import TGMsgType, get_msg_type
 from .outbound import RequiredSenderUnavailableError, SenderSelection
 from .ptb_compat import sync_reply_text
 from .queued_log import MESSAGE_PART_VENDOR_KEY, message_part
+from .transfer_timeout import media_size
 from .utils import TelegramChatID, TelegramTopicID, TelegramMessageID, OldMsgID, link_text, removal_edit
 
 if TYPE_CHECKING:
@@ -88,6 +89,8 @@ class SlaveMessageProcessor(LocaleMixin):
     SENT_TIME_VENDOR_KEY = "blueset.telegram.sent_time"
     PICTURE_FILL_VENDOR_KEY = "qqimg_fill"
     """Set by the QQ image middleware on a picture that was missing when its message was sent."""
+    LOW_FILE_BYTES = 100_000_000
+    """Files and videos from this size on are sent beside the other messages."""
     FORUM_CHAT_CACHE_TTL = 3600
     NOT_OWN_MEDIA_ERRORS = ("Message to edit not found", "Message media can't be edited")
     """Telegram's answers to a bot that edits the media of another bot's message: the second one is
@@ -411,6 +414,13 @@ class SlaveMessageProcessor(LocaleMixin):
                     else:
                         old_msg_id = utils.message_id_str_to_id(utils.TgChatMsgIDStr(old_msg.master_msg_id))
                 else:
+                    source_id = slave_origin_uid, str(msg.uid)
+                    if source_id in self.bot._outbound_queue.single_sources(low_only=True).values() and not (
+                            msg.file and self.bot.withdraw_queued_message(source_id, low_only=True)):
+                        self.logger.warning("[%s] This message is still being sent, so an edit of it is lost.", xid)
+                        if msg.file:
+                            msg.file.close()
+                        return msg
                     self.logger.info('[%s] Was supposed to edit this message, '
                                      'but it does not exist in database. Sending new message instead.',
                                      msg.uid)
@@ -1130,6 +1140,9 @@ class SlaveMessageProcessor(LocaleMixin):
                 send_mode = force_send_mode
             elif old_msg_id is not None or msg.commands:
                 send_mode = 'blocking'
+            elif qq_sticker.is_marked(msg) or (msg.type in (MsgType.File, MsgType.Video)
+                                               and media_size(msg.file) >= self.LOW_FILE_BYTES):
+                send_mode = 'low'
             else:
                 send_mode = 'eventual'
         kwargs: dict[str, object] = {
@@ -2075,12 +2088,7 @@ class SlaveMessageProcessor(LocaleMixin):
                 if restored is not None:
                     message = restored
                 else:
-                    withdrawn = self.bot.withdraw_queued_message(identity)
-                    if withdrawn:
-                        self.logger.info("Source removal withdraws a message still in the queue: %s", identity)
-                        self._remove_other_parts(status, withdrawn)
-                    else:
-                        self.logger.info("Source removal has no saved message: %s", identity)
+                    self._remove_unsent(status, identity)
                     return
             self._remove_other_parts(status, message)
             msg_template, (target, topic) = self.get_slave_msg_dest(message)
@@ -2110,12 +2118,33 @@ class SlaveMessageProcessor(LocaleMixin):
                                       reply_to_message_id=old_msg_id[1],
                                       disable_notification=True)
             else:
-                self.logger.info('Was supposed to mark a message removed, '
-                                 'but it does not exist in database: %s', status)
+                self._remove_unsent(status, identity, low_only=True)
         elif isinstance(status, MessageReactionsUpdate):
             self.update_reactions(status)
         else:
             self.logger.error('Received an unsupported type of status: %s', status)
+
+    def _remove_unsent(self, status: MessageRemoval, identity: tuple[str, str], *, low_only: bool = False):
+        """Withdraw a message that waits in the queue, or mark a sticker or large file being sent once it is out."""
+        message = self.bot.withdraw_queued_message(identity, low_only=low_only)
+        if message:
+            self.logger.info("Source removal withdraws a message still in the queue: %s", identity)
+        elif sending := self.bot.low_send_in_flight(identity):
+            row, sender_bot_id, message = sending
+            self.logger.info("Source removal waits for the send of its message: %s", identity)
+            # The queue keeps only the ID of the chat.
+            message.chat = self.chat_manager.get_chat(message.chat.module_id, message.chat.uid, build_dummy=True)
+            msg_template, _ = self.get_slave_msg_dest(message)
+            member = apply_member_event(make_source_member(
+                message, display_prefix=msg_template.removesuffix(":")), MemberEvent.REMOVE).member
+            topic = str(row.thread_id) if row.thread_id is not None else None
+            self.bot.live_aggregation.queue_deferred_update(
+                (identity[0], row.telegram_chat_id, topic), member, row.id,
+                sender=sender_bot_id or "__main__", mode="low")
+        else:
+            self.logger.info("Source removal has no saved message: %s", identity)
+            return
+        self._remove_other_parts(status, message)
 
     def _remove_other_parts(self, status: MessageRemoval, message: Message):
         """The removal of a source message names only its first part: remove the others too."""

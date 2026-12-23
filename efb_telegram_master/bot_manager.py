@@ -42,7 +42,7 @@ from .bot_pool import BotPool
 from .custom_emoji import AuthorEmojiHeader, DatedHeader, strip_custom_emoji_tag
 from .delivery_states import OPERATOR_HOLD, Event, classify, next_state
 from .locale_mixin import LocaleMixin
-from .msg_type import get_msg_type
+from .msg_type import TGMsgType, get_msg_type
 from .outbound import (
     HISTORY_REPLAY_KEY,
     NothingPostedError,
@@ -70,6 +70,7 @@ from .outbound import (
     QueuePersistenceError,
     InvalidTelegramResponseError,
     QueueRequest,
+    QueuedCall,
     RequiredSenderUnavailableError,
     SchedulerStoppedError,
     SenderSelection,
@@ -414,6 +415,12 @@ class TelegramBotManager(LocaleMixin):
     SHUTDOWN_JOIN_GRACE = 1.0
     TRANSPORT_RETRY_SECONDS = 1.0
     UNCONFIRMED_SEND_COOLDOWN_SECONDS = 60.0
+    # Low rows leave each bot this many of its sends in a chat for the other rows.
+    LOW_ROW_SPARE_SENDS = 6
+    # A wait of at most this on a GIF is no limit: the Bot API server tried for about 90 s, and Telegram failed each
+    # time. The bot's next GIFs often fail too, so the other bots in a chat come first for GIFs for a while.
+    GIF_FAILED_WAIT_SECONDS = 8.0
+    GIF_LAST_CHOICE_SECONDS = 600.0
     _bot_chat_state_lock_initialization_lock = threading.Lock()
 
     # Type declarations for instance attributes assigned in __init__
@@ -575,6 +582,7 @@ class TelegramBotManager(LocaleMixin):
         self._bot_chat_state_lock = threading.Lock()
         # A flood wait on GIFs is kept under (bot, "gif"), for every chat; any other one under (bot, chat).
         self._bot_chat_disabled_until: dict[tuple, float] = {}
+        self._gif_last_choice_until: dict[str | None, float] = {}
         self._membership_failure_affinities: dict[BotChatKey, set[str]] = {}
         self._retry_after_report_at: dict[tuple[str, str, str], float] = {}
         self._queued_completion_callbacks: dict[int, Optional[Callable[[], None]]] = {}
@@ -1003,8 +1011,8 @@ class TelegramBotManager(LocaleMixin):
         db_log_context = queued_kwargs.pop("_queued_db_log_context", None)
         if db_log_context is not None and not isinstance(db_log_context, QueuedDbLogContext):
             raise QueueEnqueueError("_queued_db_log_context must be a QueuedDbLogContext when supplied.")
-        if send_mode not in {"blocking", "eventual"}:
-            raise QueueEnqueueError("_send_mode must be 'blocking' or 'eventual'.")
+        if send_mode not in {"blocking", "eventual", "low"}:
+            raise QueueEnqueueError("_send_mode must be 'blocking', 'eventual' or 'low'.")
         quoted = None
         reply_to = queued_kwargs.get("reply_to_message_id")
         if operation in REPLY_SENDER_OPERATIONS and reply_to is not None:
@@ -1047,13 +1055,14 @@ class TelegramBotManager(LocaleMixin):
                 function, function_args, queued_kwargs, cleanup_files=cleanup_files,
                 db_log_context=db_log_context)
 
-        if eventual_capable and send_mode == "eventual" and slave_id and not has_callback:
+        if eventual_capable and send_mode != "blocking" and slave_id and not has_callback:
             return self._enqueue_eventual_send(
                 str(slave_id),
                 normalized_chat_id,
                 function,
                 function_args,
                 queued_kwargs,
+                send_mode=send_mode,
                 cleanup_files=cleanup_files,
                 db_log_context=db_log_context,
             )
@@ -1283,7 +1292,7 @@ class TelegramBotManager(LocaleMixin):
                 durable_requests, self._queue_operation, history_keys=history_keys,
                 logical_split=aggregation.source_split(),
             )
-            aggregation.note_independent_enqueued(row_id)
+            aggregation.note_independent_enqueued(row_id, low=requests[0].kwargs.get("_send_mode") == "low")
             if db_log_context is not None:
                 with self._queued_db_log_context_lock:
                     self._queued_completion_callbacks[row_id] = db_log_context.on_complete
@@ -1328,12 +1337,13 @@ class TelegramBotManager(LocaleMixin):
         args: tuple,
         kwargs: dict,
         *,
+        send_mode: str = "eventual",
         cleanup_files: Optional[list] = None,
         db_log_context: Optional[QueuedDbLogContext] = None,
     ) -> SendReceipt:
         queued_kwargs = dict(kwargs)
         queued_kwargs["_slave_id"] = slave_id
-        queued_kwargs["_send_mode"] = "eventual"
+        queued_kwargs["_send_mode"] = send_mode
         row_id = self._enqueue_send_task(
             function,
             args,
@@ -1487,12 +1497,13 @@ class TelegramBotManager(LocaleMixin):
         chat_id = row.telegram_chat_id
         operation = getattr(row, "operation", None)
         gif = operation == "send_animation" or row.id in self._outbound_queue.gif_rows
+        spare = self.LOW_ROW_SPARE_SENDS if row.priority < 0 and not row.overdue else 0
         required = row.required_sender_bot_id
         if row.slave_id and row.slave_id.startswith(HISTORY_SOURCE_PREFIX):
             # Older replays stored the acquisition bot here, not a send constraint.
             required = None
         if self._is_main_sender_id(required):
-            return self._select_available_sender(SenderSelection(self._bot, None), chat_id, now, gif)
+            return self._select_available_sender(SenderSelection(self._bot, None), chat_id, now, gif, spare)
         if required is not None:
             auxiliary = self.bot_pool.get_bot_by_id(required) if self.bot_pool else None
             if auxiliary is not None and not auxiliary.disabled:
@@ -1501,18 +1512,20 @@ class TelegramBotManager(LocaleMixin):
                     return SenderSelectionResult(retry_at=now + self.MEMBERSHIP_RECHECK_SECONDS)
                 if membership is True:
                     return self._select_available_sender(
-                        SenderSelection(auxiliary.bot, str(auxiliary.bot_id)), chat_id, now, gif
+                        SenderSelection(auxiliary.bot, str(auxiliary.bot_id)), chat_id, now, gif, spare
                     )
             if operation not in REPLY_SENDER_OPERATIONS:
                 return SenderSelectionResult(terminal_error_class="required_sender_unavailable")
 
+        # The bot that sends the source's other messages comes first for these, and later for a low row.
+        preferred_rank, main_rank, other_rank = (1, 2, 0) if row.priority < 0 else (0, 1, 2)
         candidates: list[tuple[int, str, SenderSelection, float]] = []
         main_selection = SenderSelection(self._bot, None)
-        main_result = self._select_available_sender(main_selection, chat_id, now, gif)
+        main_result = self._select_available_sender(main_selection, chat_id, now, gif, spare)
         if main_result.selection is not None:
-            candidates.append((1, "", main_selection, now))
+            candidates.append((main_rank, "", main_selection, now))
         elif main_result.retry_at is not None:
-            candidates.append((1, "", main_selection, main_result.retry_at))
+            candidates.append((main_rank, "", main_selection, main_result.retry_at))
 
         membership_retry_at: Optional[float] = None
         if self.bot_pool:
@@ -1526,7 +1539,7 @@ class TelegramBotManager(LocaleMixin):
                     )
                 elif membership:
                     selection = SenderSelection(auxiliary.bot, str(auxiliary.bot_id))
-                    candidate_result = self._select_available_sender(selection, chat_id, now, gif)
+                    candidate_result = self._select_available_sender(selection, chat_id, now, gif, spare)
                     if candidate_result.selection is not None:
                         deadline = now
                     elif candidate_result.retry_at is not None:
@@ -1534,11 +1547,16 @@ class TelegramBotManager(LocaleMixin):
                     else:
                         continue
                     preferred = self.bot_pool.preferred_sender(row.slave_id) if row.slave_id else None
-                    affinity_rank = 0 if preferred is auxiliary else 2
+                    affinity_rank = preferred_rank if preferred is auxiliary else other_rank
                     candidates.append((affinity_rank, str(auxiliary.bot_id), selection, deadline))
         selectable = [candidate for candidate in candidates if candidate[3] <= now]
         if selectable:
-            _rank, _bot_id, selection, _deadline = min(selectable, key=lambda candidate: candidate[:2])
+            with self._get_bot_chat_state_lock():
+                last = {bot_id for bot_id, until in self._gif_last_choice_until.items() if until > now}
+            if last and (row.priority < 0 or not (gif or self._is_new_message_with_gif(row))):
+                last.clear()
+            _rank, _bot_id, selection, _deadline = min(
+                selectable, key=lambda candidate: (candidate[2].sender_bot_id in last, *candidate[:2]))
             return SenderSelectionResult(selection=selection)
         if membership_retry_at is not None:
             return SenderSelectionResult(retry_at=membership_retry_at)
@@ -1546,6 +1564,14 @@ class TelegramBotManager(LocaleMixin):
         if retry_deadlines:
             return SenderSelectionResult(retry_at=min(retry_deadlines))
         return SenderSelectionResult(retry_at=now + self.MEMBERSHIP_RECHECK_SECONDS)
+
+    def _is_new_message_with_gif(self, row) -> bool:
+        """Whether the row is a combined message with GIFs that does not join a message its bot sent before."""
+        from .queued_log import decode_aggregation
+        payload = None if row.log_context is None else self._outbound_queue.aggregation_context(row.id)
+        context = decode_aggregation(payload) if payload else None
+        return (context is not None and context["kind"] == ContextKind.LOGICAL and not context.get("base")
+                and any("media" in member and member["media"][0] == TGMsgType.Animation for member in context["members"]))
 
     @staticmethod
     def _retry_after_key(sender_bot_id: Optional[str], chat_id: int, gif: bool) -> tuple:
@@ -1561,9 +1587,12 @@ class TelegramBotManager(LocaleMixin):
         with self._get_bot_chat_state_lock():
             # GIFs of all chats share one wait, which a shorter one from another chat must not end.
             self._bot_chat_disabled_until[key] = max(self._bot_chat_disabled_until.get(key, 0.0), retry_at)
+            now = time.monotonic()
+            if gif and retry_at <= now + self.GIF_FAILED_WAIT_SECONDS:
+                self._gif_last_choice_until[selection.sender_bot_id] = now + self.GIF_LAST_CHOICE_SECONDS
 
     def _select_available_sender(
-        self, selection: SenderSelection, chat_id: int, now: float, gif: bool
+        self, selection: SenderSelection, chat_id: int, now: float, gif: bool, spare: int
     ) -> SenderSelectionResult:
         with self._get_bot_chat_state_lock():
             cooldown_until = max(
@@ -1571,18 +1600,18 @@ class TelegramBotManager(LocaleMixin):
                 for key in {(selection.sender_bot_id, chat_id),
                             self._retry_after_key(selection.sender_bot_id, chat_id, gif)}
             )
-        limiter_delay = self._sender_limiter_delay(selection, chat_id)
+        limiter_delay = self._sender_limiter_delay(selection, chat_id, spare)
         retry_at = max(cooldown_until, now + limiter_delay)
         if retry_at > now:
             return SenderSelectionResult(retry_at=retry_at)
         return SenderSelectionResult(selection=selection)
 
-    def _sender_limiter_delay(self, selection: SenderSelection, chat_id: int) -> float:
+    def _sender_limiter_delay(self, selection: SenderSelection, chat_id: int, spare: int) -> float:
         if selection.sender_bot_id is None:
             peek_delay = getattr(self._rate_limiter, "peek_delay", None)
-            return 0.0 if peek_delay is None else float(peek_delay(chat_id))
+            return 0.0 if peek_delay is None else float(peek_delay(chat_id, spare))
         auxiliary = self.bot_pool.get_bot_by_id(selection.sender_bot_id) if self.bot_pool else None
-        return 0.0 if auxiliary is None else float(auxiliary.peek_delay(chat_id))
+        return 0.0 if auxiliary is None else float(auxiliary.peek_delay(chat_id, spare))
 
     def acquire_sender_limits(self, selection: SenderSelection, telegram_chat_id: int) -> bool:
         if selection.sender_bot_id is None:
@@ -1915,7 +1944,7 @@ class TelegramBotManager(LocaleMixin):
                 try:
                     self.channel.chat_binding.chat_migration_by_id(old_chat_id, error.new_chat_id)
                 except Exception as migration_error:
-                    if getattr(row, "priority", 1) == 0:
+                    if getattr(row, "priority", 1) <= 0:
                         raise QueuedChatMigrationRetry(
                             str(migration_error), self.TRANSPORT_RETRY_SECONDS
                         ) from migration_error
@@ -1924,7 +1953,7 @@ class TelegramBotManager(LocaleMixin):
                     row.operation, telegram_args, telegram_kwargs, error.new_chat_id
                 )
                 self._rewind_queued_files(telegram_args, telegram_kwargs)
-                if getattr(row, "priority", 1) == 0:
+                if getattr(row, "priority", 1) <= 0:
                     raw_args, raw_kwargs = self._outbound_queue.decode_payload_raw(row.payload)
                     raw_args, raw_kwargs = self._rewrite_queued_chat_id(
                         row.operation, raw_args, raw_kwargs, error.new_chat_id
@@ -2083,16 +2112,31 @@ class TelegramBotManager(LocaleMixin):
         finally:
             file.seek(0)  # the picture may still be sent
 
-    def withdraw_queued_message(self, identity: tuple[str, str]) -> Optional['ETMMsg']:
+    def _queued_message(self, row) -> ETMMsg:
+        """The slave message that a row delivers on its own."""
+        from .queued_log import decode_aggregation
+        assert row.log_context is not None
+        context = decode_aggregation(row.log_context)
+        return self._decode_queued_log_context(context["legacy_context"] if context else row.log_context)[0]
+
+    def low_send_in_flight(self, identity: tuple[str, str]) -> tuple[QueuedCall, str | None, ETMMsg] | None:
+        """The low row that is sending the slave message ``(chat, message ID)`` now, its bot and the message."""
+        with self._outbound_scheduler._lock:
+            for row_id, source in self._outbound_queue.single_sources(low_only=True).items():
+                submitted = self._outbound_scheduler.in_flight.get(row_id)
+                if submitted and source == identity:
+                    return submitted.row, submitted.selection.sender_bot_id, self._queued_message(submitted.row)
+        return None
+
+    def withdraw_queued_message(self, identity: tuple[str, str], *, low_only: bool = False) -> Optional['ETMMsg']:
         """Delete the queued send of the slave message ``(chat, message ID)``, unless it is sent already.
 
         Returns this message if its send was deleted.
         """
-        from .queued_log import decode_aggregation
         withdrawn = None
         queue, scheduler = self._outbound_queue, self._outbound_scheduler
         with scheduler._lock:
-            for row_id, source in queue.single_sources().items():
+            for row_id, source in queue.single_sources(low_only=low_only).items():
                 if source != identity or row_id in scheduler.in_flight:
                     continue
                 try:
@@ -2103,9 +2147,7 @@ class TelegramBotManager(LocaleMixin):
                 queue.cleanup_payload_media(row.payload)
                 self.reopen_aggregation(row)
                 self.finish_discarded_delivery(row)
-                assert row.log_context is not None
-                context = decode_aggregation(row.log_context)
-                withdrawn, _ = self._decode_queued_log_context(context["legacy_context"] if context else row.log_context)
+                withdrawn = self._queued_message(row)
             scheduler.wake_event.set()
         return withdrawn
 
@@ -2114,7 +2156,8 @@ class TelegramBotManager(LocaleMixin):
         from .queued_log import encode
 
         try:
-            return encode(context.etm_msg, context.old_msg_id)
+            # A recall after a restart needs the name for the header and the member cache.
+            return encode(context.etm_msg, context.old_msg_id, names_author=True)
         except Exception as error:
             raise QueueEnqueueError("Unable to serialize queued database log context.") from error
 
@@ -2279,7 +2322,7 @@ class TelegramBotManager(LocaleMixin):
     def record_queued_success(
         self, row, result: object, selection: SenderSelection
     ) -> QueuedCompletionDecision:
-        if selection.sender_bot_id is not None and self.bot_pool and row.slave_id:
+        if selection.sender_bot_id is not None and self.bot_pool and row.slave_id and row.priority >= 0:
             self.bot_pool.record_successful_auxiliary_send(row.slave_id, selection.sender_bot_id)
         if isinstance(result, TelegramMessage) and result.chat.is_forum:
             self.channel.chat_binding.warn_forum_limit(result.chat.id, result.message_id)
@@ -2288,7 +2331,7 @@ class TelegramBotManager(LocaleMixin):
     def record_queued_failure(
         self, row, error: BaseException, selection: SenderSelection
     ) -> QueuedCompletionDecision:
-        if row.priority == 0 and isinstance(error, QueuedChatMigrationRetry):
+        if row.priority <= 0 and isinstance(error, QueuedChatMigrationRetry):
             return QueuedCompletionDecision(
                 QueuedCompletionKind.RETRY_EVENTUAL,
                 time.monotonic() + error.retry_delay,
@@ -2329,8 +2372,15 @@ class TelegramBotManager(LocaleMixin):
         # A send whose answer was lost most often never reached the chat: it is
         # sent once more, and its sender rests in that chat so another sender can
         # take it (a hang stays with its sender). Only a second loss holds it.
-        if (operation in MESSAGE_CREATING_OPERATIONS and ambiguous_network and row.priority == 0
+        if (operation in MESSAGE_CREATING_OPERATIONS and ambiguous_network and row.priority <= 0
                 and not self._outbound_queue.earlier_try_unconfirmed(row.id)):
+            if row.priority < 0:
+                # Nothing may wait for a low row: only the row itself rests, its sender goes on in the chat.
+                return QueuedCompletionDecision(
+                    QueuedCompletionKind.RETRY_EVENTUAL,
+                    time.monotonic() + self.UNCONFIRMED_SEND_COOLDOWN_SECONDS,
+                    UNCONFIRMED_SEND_RETRY,
+                )
             key = (selection.sender_bot_id, getattr(error, "_etm_telegram_chat_id", row.telegram_chat_id))
             with self._get_bot_chat_state_lock():
                 self._bot_chat_disabled_until[key] = max(
@@ -2367,7 +2417,7 @@ class TelegramBotManager(LocaleMixin):
                     affinities = self._membership_failure_affinities = {}
                 affinities.setdefault(key, set()).add(row.slave_id)
 
-        if row.priority == 0 and isinstance(error, telegram.error.RetryAfter):
+        if row.priority <= 0 and isinstance(error, telegram.error.RetryAfter):
             retry_after = self._retry_after_seconds(error)
             retry_at = time.monotonic() + retry_after
             self._record_flood_wait(row, selection, telegram_chat_id, retry_at)
@@ -2375,7 +2425,7 @@ class TelegramBotManager(LocaleMixin):
             return QueuedCompletionDecision(QueuedCompletionKind.RETRY_EVENTUAL, retry_at)
 
         if (
-            row.priority == 0
+            row.priority <= 0
             and isinstance(error, telegram.error.NetworkError)
             and not isinstance(error, telegram.error.BadRequest)
         ):

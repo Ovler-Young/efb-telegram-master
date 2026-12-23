@@ -20,7 +20,8 @@ at the requested deadline. ConnectError/ConnectTimeout/PoolTimeout causes are
 also retryable because the HTTP request was not sent. After a read/write failure
 or another unknown network outcome, a queued message-creating call is sent once
 more after the transport retry delay; its sender rests in that chat for a minute,
-so another sender that is in the chat takes it. Most such sends never reached the
+so another sender that is in the chat takes it (a [low-priority](#low-priority) row
+rests instead of its sender). Most such sends never reached the
 chat, so a duplicate is rare. The earlier try is recorded in `unconfirmed_at`, and
 a second unknown outcome holds the row as above. The log shows `Telegram did not
 confirm the send ... sending it once more`. A call whose caller waits for the
@@ -34,7 +35,9 @@ every chat, while its texts, pictures and stickers go on. Any other wait stops
 everything the bot sends to that chat. If every bot has to wait, the row goes out
 by the first one whose wait ends, and only the later rows of its topic stay behind
 it. That a text has GIFs in it is known only once the row was tried; from then on
-it is not offered to a bot that waits for GIFs. Waits are not stored: after a
+it is not offered to a bot that waits for GIFs. After a wait of 8 seconds or less
+on a GIF, which means that Telegram failed to take it, the bot is also the last
+choice for GIFs in every chat for ten minutes. Waits are not stored: after a
 restart each bot is asked once more, which does not lengthen its wait.
 
 A text or caption edit (`edit_message_text`, `edit_message_caption`) whose
@@ -239,7 +242,8 @@ columns when this version opens it (SQLite) or at database startup
 runs on the upgraded queue and ignores the columns, but its `migrate_db` refuses to move an upgraded
 SQLite queue (`Unsupported columns`), so move a queue with the version that last
 ran the bot. Verify or finish a move with the version that started it: this
-version cannot verify a move made by a version without these columns. On a queued row `reconcile_attempts` counts its failed attempts
+version cannot verify a move made by a version without these columns. The table's rule for `priority`
+also changes once, see [Low priority](#low-priority). On a queued row `reconcile_attempts` counts its failed attempts
 in a row; from 3 on (`FAILED_ATTEMPTS_LIMIT`) it no longer holds back the rows
 ordered after it (see [Ordering links](#ordering-links)). The definition lives
 in `efb_telegram_master/delivery_states.py`: `RowState` (states), `HoldKind` (stored hold spellings), `Event`, `TRANSITIONS`
@@ -396,6 +400,7 @@ dependent's side a link is:
   Telegram message (below).
 * **void**: the predecessor is gone, is the row itself, or is held. The
   dependent is ready: waiting for it either already happened or never ends.
+  A [low-priority](#low-priority) row is never named as a predecessor.
 * **cycle**: every waiting row defers to another waiting row that has not
   failed 3 attempts in a row. The scheduler then sends the oldest row per
   destination and logs `deferred by predecessor links that never resolve`. A
@@ -462,7 +467,7 @@ run without the package (a unit test keeps the copies of `waiting_sql`,
 `barrier_sql`, `backing_off_sql` and `ready_sql` identical; `behind_barrier_sql`
 exists only there, for the report): its `dispatchable` column counts ready rows,
 `head per destination` elects among ready rows like the scheduler, passing over
-a failing row whose retry deadline is ahead, and `--lane` shows `behind
+low rows and a failing row whose retry deadline is ahead, and `--lane` shows `behind
 predecessor` for a row behind a barrier and `sendable` for a ready one. A
 deferred head is ready but waits for `retry_in_s`.
 
@@ -470,7 +475,7 @@ deferred head is ready but waits for `retry_in_s`.
 
 One worker thread delivers the queue. Each pass harvests finished calls,
 reconciles receipts, retries blocked media edits and then offers each
-destination's head a worker slot. A pass ends in one of the ways below, and the
+destination's head, and then each [low-priority](#low-priority) row, a worker slot. A pass ends in one of the ways below, and the
 way it ends decides how long the worker sleeps before the next pass. Enqueues and
 completions always wake it early. `OutboundQueueScheduler.dispatch_once` sets
 `next_deadline` and leaves calls in flight accordingly; when several apply, the
@@ -514,10 +519,57 @@ without a reservation, is never applied: it logs `Outbound worker slot release
 for queue row N has no matching reservation; ignored.` The permit_leak reset
 above is kept as a backstop for slots that nothing can free.
 
+### Low priority
+
+`priority` is 1 for a call whose caller waits for the answer, 0 for the other
+messages and -1 for a message that nothing has to wait for: a picture that QQ marks
+as a sticker, still or GIF, and a file or video of 100 MB or more
+(`SlaveMessageProcessor.LOW_FILE_BYTES`). Such a row
+
+* is sent beside its topic's other rows and beside other low rows. A sticker that is
+  still being made, a GIF that Telegram refuses for now and a long upload hold up
+  nothing, and later messages may stand above them;
+* waits for the older messages of its topic that are not low, so it never stands above
+  one, unless that message is held or failing;
+* leaves half of the worker slots to the other rows. It also leaves them the last 6 of
+  the 18 messages a minute that each bot may send to a chat (`LOW_ROW_SPARE_SENDS`), and
+  the bot that sends the source's other messages is not its first choice. In a chat that
+  is always busy, one low row a minute (`LOW_PATIENCE_SECONDS`) goes ahead of the others
+  and may use those last messages;
+* is retried, sent once more and held like a row of priority 0. But after a lost answer
+  only the row waits for a minute; its sender goes on with the chat's other messages.
+
+What arrives for such a message before it is out:
+
+* A recall withdraws a row that waits. For a row being sent, it is queued behind it as an
+  edit that marks the message as removed once it is out, also after a restart. If the row
+  ends held, the edit is held too (`aggregation_failed`).
+* An edit that brings its file takes the place of a row that waits. An edit without a file
+  or of a row being sent is lost, with `This message is still being sent, so an edit of it
+  is lost.` in the log.
+* A reply is sent at once and quotes nothing in Telegram.
+* A reaction is lost if the message is not out within 2 seconds, with `Trying to update
+  reactions of message, but message is not found in database.` in the log.
+
+The table of an earlier version refuses -1. It is changed once, without a change to its
+rows: on PostgreSQL at database startup, with one `ALTER TABLE` that waits at most 3
+seconds for the table (if a reader such as `pg_dump` keeps it longer, the startup fails
+and changes nothing), and on SQLite by a copy of the table when the queue opens.
+
+An earlier version runs on the changed table, but it does not know low rows: after a
+flood wait or a failed connection it does not try one again, and either holds it as
+`aggregation_failed` or removes it, and it holds one whose answer was lost or that a
+restart interrupted at once. So go back to an earlier version only when no low row waits:
+
+```sql
+SELECT COUNT(*) FROM outbound_queue WHERE priority < 0 AND delivery_hold IS NULL;
+```
+
 ### Head cache
 
 The scheduler keeps the last elected head of every destination instead of
-reading every waiting row on each pass. The cache is:
+reading every waiting row on each pass. Low rows are no heads; each pass reads the ready
+ones from the index. The cache is:
 
 * **fresh**: a full scan (`OutboundQueue.heads`) just elected every head;
 * **incremental**: only the destinations a queue change marked dirty

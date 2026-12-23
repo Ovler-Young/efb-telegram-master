@@ -152,9 +152,9 @@ class AuxiliaryBot:
             logger.error("Failed to initialize auxiliary bot: %s", e)
             return False
 
-    def peek_delay(self, chat_id: int) -> float:
+    def peek_delay(self, chat_id: int, spare: int = 0) -> float:
         """Check rate limit delay without reserving a slot. Thread-safe."""
-        return self._rate_limiter.peek_delay(chat_id)
+        return self._rate_limiter.peek_delay(chat_id, spare)
 
     def try_acquire_limits(self, chat_id: int) -> bool:
         """Consume global then bot-chat capacity without waiting or rollback."""

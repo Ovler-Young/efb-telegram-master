@@ -5,6 +5,8 @@ queued rows undispatched while nothing is in flight has neither, so delivery
 used to stop until the next message arrived or the process was restarted.
 """
 import logging
+import math
+import time
 
 from concurrent.futures import ThreadPoolExecutor
 
@@ -16,6 +18,7 @@ from efb_telegram_master.outbound import (
     SenderSelectionResult,
 )
 from tests.unit.test_outbound import Adapter, DurableAdapter, enqueue
+from tests.unit.test_outbound_queue_runtime_evidence import ControlledExecutor
 
 
 def _scheduler(tmp_path, adapter, make_queue, *, workers=1):
@@ -156,11 +159,11 @@ def test_a_persistent_stall_is_reported_once_per_interval(tmp_path, monkeypatch,
         queue.close()
 
 
-def _enqueue_topic(queue, thread_id, text):
+def _enqueue_topic(queue, thread_id, text, mode="eventual"):
     def send_message(chat_id: int, text: str, message_thread_id: int = 0):
         return chat_id, thread_id, text
     return queue.enqueue_many([QueueRequest(
-        "send_message", (), {"chat_id": -1001, "text": text, "message_thread_id": thread_id},
+        "send_message", (), {"chat_id": -1001, "text": text, "message_thread_id": thread_id, "_send_mode": mode},
     )], lambda _operation: send_message)
 
 
@@ -275,9 +278,10 @@ def test_a_completion_re_elects_only_its_own_destination(tmp_path, monkeypatch, 
     scans = []
     original = queue.heads
 
-    def counting_heads(**kwargs):
-        scans.append(kwargs)
-        return original(**kwargs)
+    def counting_heads(*, low=False, **kwargs):
+        if not low:
+            scans.append(kwargs)
+        return original(low=low, **kwargs)
 
     monkeypatch.setattr(queue, "heads", counting_heads)
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -417,3 +421,89 @@ def test_a_failing_sender_lookup_releases_its_slot_and_delivery_continues(tmp_pa
         finally:
             scheduler.stop_and_drain(timeout=2)
             queue.close()
+
+
+def _finish(scheduler, *row_ids):
+    """Telegram answers these calls; the next pass follows."""
+    for row_id in row_ids:
+        scheduler.in_flight[row_id].future.set_result(row_id)
+    scheduler.harvest_completed()
+    scheduler.dispatch_once()
+
+
+def test_low_rows_go_beside_everything_and_above_no_older_row(tmp_path, make_queue):
+    queue = make_queue(tmp_path)
+    scheduler = OutboundQueueScheduler(queue, Adapter(), ControlledExecutor(), worker_count=6)
+    older, _ = _enqueue_topic(queue, 11, "older")
+    sticker, _ = _enqueue_topic(queue, 11, "sticker", "low")
+    later, _ = _enqueue_topic(queue, 11, "later")
+    last, _ = _enqueue_topic(queue, 11, "last")
+    file, _ = _enqueue_topic(queue, 12, "file", "low")
+    other_file, _ = _enqueue_topic(queue, 12, "other file", "low")
+    other_topic, _ = _enqueue_topic(queue, 12, "other topic")
+    try:
+        scheduler.dispatch_once()
+        assert set(scheduler.in_flight) == {older, file, other_file, other_topic}
+        _finish(scheduler, older)
+        assert set(scheduler.in_flight) == {file, other_file, other_topic, later, sticker}
+        _finish(scheduler, sticker)
+        assert last not in scheduler.in_flight, "the end of a low row lets no second row of the topic go"
+        _finish(scheduler, later)
+        assert set(scheduler.in_flight) == {file, other_file, other_topic, last}
+    finally:
+        queue.close()
+
+
+def test_many_low_rows_leave_workers_free_and_go_out_when_the_chat_is_always_busy(
+        tmp_path, monkeypatch, caplog, make_queue):
+    clock = [time.time()]
+    monkeypatch.setattr("efb_telegram_master.outbound.time.time", lambda: clock[0])
+    queue = make_queue(tmp_path)
+    low = [_enqueue_topic(queue, 11, f"sticker {number}", "low")[0] for number in range(6)]
+    scheduler = OutboundQueueScheduler(queue, Adapter(), ControlledExecutor(), worker_count=4)
+    try:
+        scheduler.dispatch_once()
+        assert list(scheduler.in_flight) == low[:2]
+        for first in (0, 2):
+            for number in range(3):
+                text, _ = _enqueue_topic(queue, 11, f"text {first} {number}")
+                scheduler.dispatch_once()
+                assert set(scheduler.in_flight) == {*low[first:first + 2], text}
+                _finish(scheduler, text)
+            clock[0] += OutboundQueueScheduler.LOW_PATIENCE_SECONDS
+            texts = [_enqueue_topic(queue, topic, "text")[0] for topic in range(11, 15)]
+            _finish(scheduler, *low[first:first + 2])
+            assert set(scheduler.in_flight) == {low[first + 2], *texts[:3]}, "one low row goes first, not all of them"
+            _finish(scheduler, *texts[:3])
+            _finish(scheduler, texts[3])
+        assert not caplog.records
+    finally:
+        queue.close()
+
+
+def test_a_held_low_row_is_not_sent_and_holds_up_nothing(tmp_path, make_queue):
+    queue = make_queue(tmp_path)
+    held, _ = _enqueue_topic(queue, 11, "held", "low")
+    sticker, _ = _enqueue_topic(queue, 11, "sticker", "low")
+    queue.hold_uncertain_delivery(held, TimeoutError("lost"))
+    scheduler = OutboundQueueScheduler(queue, Adapter(), ControlledExecutor(), worker_count=4)
+    try:
+        scheduler.dispatch_once()
+        assert list(scheduler.in_flight) == [sticker]
+    finally:
+        queue.close()
+
+
+def test_a_low_row_that_waited_for_a_failing_message_goes_out_later(tmp_path, monkeypatch, make_queue):
+    queue, adapter = make_queue(tmp_path), Adapter()
+    deadlines = iter([math.inf])
+    monkeypatch.setattr(adapter, "queued_aggregation_deadline", lambda row: next(deadlines, None))
+    sticker, _ = _enqueue_topic(queue, 11, "sticker", "low")
+    scheduler = OutboundQueueScheduler(queue, adapter, ControlledExecutor(), worker_count=2)
+    try:
+        scheduler.dispatch_once()
+        assert not scheduler.in_flight
+        scheduler.dispatch_once()
+        assert list(scheduler.in_flight) == [sticker]
+    finally:
+        queue.close()

@@ -103,6 +103,7 @@ def runtime(tmp_path, monkeypatch, make_queue):
     manager.sender_id = None
     manager._transfer_min_mbps = None
     manager._retry_after_report_at = {}
+    manager._gif_last_choice_until = {}
     manager.bot_pool = None
     manager._bot_chat_state_lock = threading.Lock()
     manager._bot_chat_disabled_until = {}
@@ -511,6 +512,18 @@ def test_reopen_after_an_appended_member_was_withdrawn_edits_the_earlier_contain
     append(manager, "three", 3)
     complete(manager)
     assert [call[0] for call in manager.transport.calls] == ["send_message", "edit_message_text"]
+
+
+def test_a_low_row_is_no_predecessor_within_its_own_delivery(runtime):
+    manager = runtime
+    key, _ = append(manager, "one", 1)
+    with manager.live_aggregation.independent(key):
+        for mode in ("low", "eventual", "eventual"):
+            manager._enqueue_requests(
+                [QueueRequest("send_message", (), {"chat_id": -100, "text": "part", "_send_mode": mode})])
+    rows = manager._outbound_queue.aggregation_rows()
+    batch, _low, second, _third = (row.id for row in rows)
+    assert [row.predecessor_id for row in rows] == [None, batch, batch, second]
 
 
 def test_an_edit_of_a_batch_that_keeps_failing_waits_while_later_messages_go(runtime, monkeypatch):

@@ -116,11 +116,13 @@ class LiveTextAggregation:
                 self.container_tails[context["container_id"]] = row.id
                 continue
             key = tuple(logical["key"])
+            stream = self.streams.setdefault(key, _Stream())
+            stream.generation = max(stream.generation, logical.get("generation", 0))
+            if row.priority < 0:
+                continue  # Nothing is ordered behind a low row.
             publication_rows.setdefault(key, []).append((row, logical))
             if row.predecessor_id is not None:
                 predecessors.setdefault(key, set()).add(row.predecessor_id)
-            stream = self.streams.setdefault(key, _Stream())
-            stream.generation = max(stream.generation, logical.get("generation", 0))
             container_id = context.get("container_id") or logical.get("container_id")
             if container_id:
                 self.container_tails[container_id] = row.id
@@ -133,7 +135,8 @@ class LiveTextAggregation:
             row, logical = max(terminal or candidates, key=lambda item: item[0].id)
             stream = self.streams[key]
             stream.tail = row.id
-            stream.base = logical.get("base") if logical.get("appendable", True) and logical["kind"] not in _INDEPENDENT_KINDS else None
+            stream.base = (logical.get("base") if logical.get("appendable", True) and logical["kind"] not in _INDEPENDENT_KINDS
+                           and logical.get("generation", 0) == stream.generation else None)
             stream.recent = logical.get("recent", [])
             stream.last_new = logical.get("last_new", row.created_at)
             if logical["kind"] in _INDEPENDENT_KINDS and logical.get("generation", 0) < stream.generation:
@@ -465,7 +468,7 @@ class LiveTextAggregation:
         with self.scheduler._lock:
             stream = self.streams.get(tuple(key))
             idle = float(self.manager.channel.flag("text_aggregation_idle_seconds"))
-            return bool(stream and digest == stream.digest and not self.queue.held(stream.image_row)
+            return bool(stream and digest == stream.digest and not self.queue.held(stream.image_row, or_low=True)
                         and member["received_time"].timestamp() - stream.last_new < idle
                         and self.append(key, member, silent=silent))
 
@@ -492,10 +495,10 @@ class LiveTextAggregation:
             contexts.append(replace(request, predecessor_id=predecessor, log_context=encode_aggregation(context)))
         return contexts
 
-    def note_independent_enqueued(self, row_id):
+    def note_independent_enqueued(self, row_id, *, low=False):
         boundary = self._independent.get()
         if boundary is not None:
-            key, _, reserved = boundary
+            key, predecessor, reserved = boundary
             source = self._source_delivery.get()
             split = source and source.get("split")
             if split:
@@ -513,11 +516,13 @@ class LiveTextAggregation:
                     if tail and tail["kind"] in _INDEPENDENT_KINDS:
                         self.close(key, CloseReason.split_tail(str(tail["kind"])))
             else:
-                self.streams[key].tail = self.streams[key].image_row = int(row_id)
+                self.streams[key].image_row = int(row_id)
+                if not low:
+                    self.streams[key].tail = int(row_id)
             if source is not None:
                 source.pop("split", None)
-            # Additional operations in the same independent delivery stay ordered.
-            self._independent.set((key, int(row_id), reserved))
+            # Additional operations in the same independent delivery stay ordered, but wait for no low row.
+            self._independent.set((key, predecessor if low else int(row_id), reserved))
             if reserved[0]:
                 reserved[0] = False
                 self.scheduler._lock.release()
@@ -1067,14 +1072,14 @@ class LiveTextAggregation:
                     previous.update(copy.deepcopy(candidate))
         return children
 
-    def queue_deferred_update(self, key, member, predecessor):
+    def queue_deferred_update(self, key, member, predecessor, *, sender="__main__", mode="eventual"):
         """Save an edit of a first-send member until its parent has a real receipt."""
         with self.scheduler._lock:
             context = dict(format_version=1, kind=ContextKind.MEMBER_UPDATE, key=tuple(key), container_id=None,
                            updates=[member], members=[], due=time.time(), appendable=False,
                            generation=-1, recent=[], last_new=0, silent=False)
             request = QueueRequest("edit_message_text", (), {"chat_id": key[1], "message_id": 0, "text": "",
-                                   "_required_sender_bot_id": "__main__"},
+                                   "_required_sender_bot_id": sender, "_send_mode": mode},
                                    encode_aggregation(context), predecessor_id=predecessor)
             row_id, _ = self.queue.enqueue_many([request], self.manager._queue_operation)
             self.scheduler.wake_event.set()

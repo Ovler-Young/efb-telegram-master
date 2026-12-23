@@ -202,7 +202,9 @@ def make_source_member(message: ETMMsg, *, received_time: Optional[datetime.date
 
 
 def member_message(member: SourceMember) -> ETMMsg:
-    return queued_log.decode(member["snapshot"])[0]
+    message = queued_log.decode(member["snapshot"])[0]
+    message.author.name = member["author_name"]  # the snapshot has only the ID
+    return message
 
 
 def shown_media(member: SourceMember, message: ETMMsg) -> Optional[Tuple[TGMsgType, object]]:

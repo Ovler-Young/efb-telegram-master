@@ -347,7 +347,7 @@ def test_video_copy_missing_fetches_with_owner_but_sends_normally(history, auxil
     owner.file_path = sender.file_path
     if auxiliary:
         aux = SimpleNamespace(disabled=False, bot_id='aux-7', bot=owner,
-                              check_membership_tri=lambda _: False, peek_delay=lambda _: 0,
+                              check_membership_tri=lambda _: False, peek_delay=lambda *_: 0,
                               try_acquire_limits=lambda _: True)
         manager.bot_pool = SimpleNamespace(get_bot_by_id=lambda _: aux,
             candidate_bots=lambda _: [(aux, False)], record_successful_auxiliary_send=Mock())

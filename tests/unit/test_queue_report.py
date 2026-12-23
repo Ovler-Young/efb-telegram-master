@@ -72,6 +72,9 @@ def test_report_prints_depth_age_and_sources_per_destination(tmp_path, make_queu
                            lambda _operation: send_message)
     queue.enqueue_many([_request(-2002, "b", slave="__history__:slave group B")],
                        lambda _operation: send_message)
+    low = _request(-2002, "low")
+    low.kwargs["_send_mode"] = "low"
+    queue.enqueue_many([low], lambda _operation: send_message)
     queue.close()
 
     _tg_tables(tmp_path, queue_backend, """

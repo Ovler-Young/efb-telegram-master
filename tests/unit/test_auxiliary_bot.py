@@ -72,9 +72,9 @@ def test_rate_limit_peek_and_acquire_uses_auxiliary_limiter() -> None:
     limiter.try_acquire.return_value = False
     aux_bot._rate_limiter = limiter
 
-    assert aux_bot.peek_delay(100) == 1.5
+    assert aux_bot.peek_delay(100, 6) == 1.5
     assert aux_bot.try_acquire_limits(100) is False
-    limiter.peek_delay.assert_called_once_with(100)
+    limiter.peek_delay.assert_called_once_with(100, 6)
     limiter.try_acquire.assert_called_once_with(100)
 
 
