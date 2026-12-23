@@ -94,7 +94,7 @@ def test_a_send_with_a_lost_response_is_sent_once_more_then_held(tmp_path, monke
     try:
         scheduler.dispatch_once()
         scheduler.harvest_completed()
-        # Its sender rests in that chat first: the send waits rather than going straight back to it.
+        # Its sender, or a low send itself, rests in that chat first: it does not go straight back.
         clock[0] += 30.0
         scheduler.dispatch_once()
         assert len(accepted) == 1
@@ -276,6 +276,26 @@ def test_a_send_that_keeps_failing_lets_later_messages_go_and_arrives_late(tmp_p
         scheduler.harvest_completed()
         assert sender.call_count == 4 and waiter.result().message_id == 100
         assert not queue.connection.execute("SELECT id FROM outbound_queue").fetchall()
+    finally:
+        queue.close()
+
+
+def test_a_low_send_with_a_lost_response_does_not_hold_up_its_chat(tmp_path, make_queue):
+    queue = make_queue(tmp_path)
+    queue.enqueue_many(
+        [QueueRequest("send_document", (42, b"archive bytes"), {"_send_mode": "low"})], lambda _: document)
+    accepted, later_sender = [], Mock(return_value=delivered_message())
+    manager = setup_manager(queue)
+    manager._bot = SimpleNamespace(send_document=accepted_then_lost_response(accepted), send_message=later_sender)
+    scheduler = manager._outbound_scheduler
+    try:
+        scheduler.dispatch_once()
+        scheduler.harvest_completed()
+        _later_message(queue, None)
+        scheduler.dispatch_once()
+        scheduler.harvest_completed()
+        assert later_sender.call_count == 1, "the only sender of the chat rests"
+        assert len(accepted) == 1
     finally:
         queue.close()
 

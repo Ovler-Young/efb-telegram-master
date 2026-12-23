@@ -498,7 +498,7 @@ class LiveTextAggregation:
     def note_independent_enqueued(self, row_id, *, low=False):
         boundary = self._independent.get()
         if boundary is not None:
-            key, _, reserved = boundary
+            key, predecessor, reserved = boundary
             source = self._source_delivery.get()
             split = source and source.get("split")
             if split:
@@ -521,8 +521,8 @@ class LiveTextAggregation:
                     self.streams[key].tail = int(row_id)
             if source is not None:
                 source.pop("split", None)
-            # Additional operations in the same independent delivery stay ordered.
-            self._independent.set((key, int(row_id), reserved))
+            # Additional operations in the same independent delivery stay ordered, but wait for no low row.
+            self._independent.set((key, predecessor if low else int(row_id), reserved))
             if reserved[0]:
                 reserved[0] = False
                 self.scheduler._lock.release()

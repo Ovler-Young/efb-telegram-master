@@ -20,7 +20,8 @@ at the requested deadline. ConnectError/ConnectTimeout/PoolTimeout causes are
 also retryable because the HTTP request was not sent. After a read/write failure
 or another unknown network outcome, a queued message-creating call is sent once
 more after the transport retry delay; its sender rests in that chat for a minute,
-so another sender that is in the chat takes it. Most such sends never reached the
+so another sender that is in the chat takes it (a [low-priority](#low-priority) row
+rests instead of its sender). Most such sends never reached the
 chat, so a duplicate is rare. The earlier try is recorded in `unconfirmed_at`, and
 a second unknown outcome holds the row as above. The log shows `Telegram did not
 confirm the send ... sending it once more`. A call whose caller waits for the
@@ -533,7 +534,8 @@ as a sticker, still or GIF, and a file or video of 100 MB or more
   the bot that sends the source's other messages is not its first choice. In a chat that
   is always busy, one low row a minute (`LOW_PATIENCE_SECONDS`) goes ahead of the others
   and may use those last messages;
-* is retried, sent once more and held like a row of priority 0.
+* is retried, sent once more and held like a row of priority 0. But after a lost answer
+  only the row waits for a minute; its sender goes on with the chat's other messages.
 
 The table of an earlier version refuses -1. It is changed once, without a change to its
 rows: on PostgreSQL at database startup, with one `ALTER TABLE` that waits at most 3

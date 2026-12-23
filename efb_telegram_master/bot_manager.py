@@ -2338,6 +2338,13 @@ class TelegramBotManager(LocaleMixin):
         # take it (a hang stays with its sender). Only a second loss holds it.
         if (operation in MESSAGE_CREATING_OPERATIONS and ambiguous_network and row.priority <= 0
                 and not self._outbound_queue.earlier_try_unconfirmed(row.id)):
+            if row.priority < 0:
+                # Nothing may wait for a low row: only the row itself rests, its sender goes on in the chat.
+                return QueuedCompletionDecision(
+                    QueuedCompletionKind.RETRY_EVENTUAL,
+                    time.monotonic() + self.UNCONFIRMED_SEND_COOLDOWN_SECONDS,
+                    UNCONFIRMED_SEND_RETRY,
+                )
             key = (selection.sender_bot_id, getattr(error, "_etm_telegram_chat_id", row.telegram_chat_id))
             with self._get_bot_chat_state_lock():
                 self._bot_chat_disabled_until[key] = max(
