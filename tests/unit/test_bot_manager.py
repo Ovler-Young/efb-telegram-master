@@ -356,7 +356,8 @@ def test_queued_failure_decision_retries_eventual_rate_limits_and_transport_erro
     manager._bot_chat_state_lock = threading.Lock()
     manager._bot_chat_disabled_until = {("10", 100): 1_111.0}
     manager.bot_pool = None
-    task = SimpleNamespace(telegram_chat_id=100, slave_id=None, priority=0, log_context=None)
+    task = SimpleNamespace(operation="pin_chat_message", payload=b"", telegram_chat_id=100, slave_id=None, priority=0,
+                           log_context=None)
     selection = SimpleNamespace(sender_bot_id="10")
     monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", lambda: 1_000.0)
 
@@ -370,7 +371,8 @@ def test_queued_failure_decision_retries_eventual_rate_limits_and_transport_erro
         assert retry.retry_at == 1_001.0
 
     blocking = manager.record_queued_failure(
-        SimpleNamespace(telegram_chat_id=100, slave_id=None, priority=1, log_context=None),
+        SimpleNamespace(operation="pin_chat_message", payload=b"", telegram_chat_id=100, slave_id=None, priority=1,
+                        log_context=None),
         telegram.error.RetryAfter(20),
         selection,
     )
@@ -973,7 +975,7 @@ def test_cooldown_metrics_snapshot_blocks_mutation_until_iteration_is_safe(
 
     def record_cooldown() -> None:
         manager.record_queued_retry_after(
-            SimpleNamespace(telegram_chat_id=200),
+            SimpleNamespace(operation="send_message", payload=b"", telegram_chat_id=200),
             telegram.error.RetryAfter(20),
             SimpleNamespace(sender_bot_id="10"),
         )
@@ -1803,7 +1805,7 @@ def test_rate_limited_retries_are_reported_once_per_window(monkeypatch, caplog):
     manager.bot_pool = None
     now = [1_000.0]
     monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", lambda: now[0])
-    task = SimpleNamespace(id=7, telegram_chat_id=100, slave_id=None, priority=0)
+    task = SimpleNamespace(id=7, operation="send_message", payload=b"", telegram_chat_id=100, slave_id=None, priority=0)
     selection = SimpleNamespace(sender_bot_id="10")
 
     def reported():

@@ -573,7 +573,7 @@ class TelegramBotManager(LocaleMixin):
 
         self._send_worker_stop = threading.Event()
         self._bot_chat_state_lock = threading.Lock()
-        # A flood wait on a GIF is kept under (bot, chat, "send_animation"); any other one under (bot, chat).
+        # A flood wait on GIFs is kept under (bot, "gif"), for every chat; any other one under (bot, chat).
         self._bot_chat_disabled_until: dict[tuple, float] = {}
         self._membership_failure_affinities: dict[BotChatKey, set[str]] = {}
         self._retry_after_report_at: dict[tuple[str, str, str], float] = {}
@@ -1486,12 +1486,13 @@ class TelegramBotManager(LocaleMixin):
     def select_sender(self, row, now: float) -> SenderSelectionResult:
         chat_id = row.telegram_chat_id
         operation = getattr(row, "operation", None)
+        gif = operation == "send_animation" or row.id in self._outbound_queue.gif_rows
         required = row.required_sender_bot_id
         if row.slave_id and row.slave_id.startswith(HISTORY_SOURCE_PREFIX):
             # Older replays stored the acquisition bot here, not a send constraint.
             required = None
         if self._is_main_sender_id(required):
-            return self._select_available_sender(SenderSelection(self._bot, None), chat_id, now, operation)
+            return self._select_available_sender(SenderSelection(self._bot, None), chat_id, now, gif)
         if required is not None:
             auxiliary = self.bot_pool.get_bot_by_id(required) if self.bot_pool else None
             if auxiliary is not None and not auxiliary.disabled:
@@ -1500,14 +1501,14 @@ class TelegramBotManager(LocaleMixin):
                     return SenderSelectionResult(retry_at=now + self.MEMBERSHIP_RECHECK_SECONDS)
                 if membership is True:
                     return self._select_available_sender(
-                        SenderSelection(auxiliary.bot, str(auxiliary.bot_id)), chat_id, now, operation
+                        SenderSelection(auxiliary.bot, str(auxiliary.bot_id)), chat_id, now, gif
                     )
             if operation not in REPLY_SENDER_OPERATIONS:
                 return SenderSelectionResult(terminal_error_class="required_sender_unavailable")
 
         candidates: list[tuple[int, str, SenderSelection, float]] = []
         main_selection = SenderSelection(self._bot, None)
-        main_result = self._select_available_sender(main_selection, chat_id, now, operation)
+        main_result = self._select_available_sender(main_selection, chat_id, now, gif)
         if main_result.selection is not None:
             candidates.append((1, "", main_selection, now))
         elif main_result.retry_at is not None:
@@ -1525,7 +1526,7 @@ class TelegramBotManager(LocaleMixin):
                     )
                 elif membership:
                     selection = SenderSelection(auxiliary.bot, str(auxiliary.bot_id))
-                    candidate_result = self._select_available_sender(selection, chat_id, now, operation)
+                    candidate_result = self._select_available_sender(selection, chat_id, now, gif)
                     if candidate_result.selection is not None:
                         deadline = now
                     elif candidate_result.retry_at is not None:
@@ -1547,20 +1548,28 @@ class TelegramBotManager(LocaleMixin):
         return SenderSelectionResult(retry_at=now + self.MEMBERSHIP_RECHECK_SECONDS)
 
     @staticmethod
-    def _retry_after_key(sender_bot_id: Optional[str], chat_id: int, operation: Optional[str]) -> tuple:
-        """A flood wait on a GIF cools down only GIFs; any other operation cools down the whole chat."""
-        if operation == "send_animation":
-            return (sender_bot_id, chat_id, operation)
-        return (sender_bot_id, chat_id)
+    def _retry_after_key(sender_bot_id: Optional[str], chat_id: int, gif: bool) -> tuple:
+        """A flood wait on GIFs cools down the bot's GIFs in every chat; any other one cools down the bot in this chat."""
+        return (sender_bot_id, "gif" if gif else chat_id)
+
+    def _record_flood_wait(self, row, selection: SenderSelection, chat_id: int, retry_at: float) -> None:
+        """Keep the wait, and which row has GIFs: the row heads that a sender is chosen for do not show them."""
+        gif = OutboundQueue.carries_gif(row.operation, row.payload)
+        if gif:
+            self._outbound_queue.gif_rows.add(row.id)
+        key = self._retry_after_key(selection.sender_bot_id, chat_id, gif)
+        with self._get_bot_chat_state_lock():
+            # GIFs of all chats share one wait, which a shorter one from another chat must not end.
+            self._bot_chat_disabled_until[key] = max(self._bot_chat_disabled_until.get(key, 0.0), retry_at)
 
     def _select_available_sender(
-        self, selection: SenderSelection, chat_id: int, now: float, operation: Optional[str] = None
+        self, selection: SenderSelection, chat_id: int, now: float, gif: bool
     ) -> SenderSelectionResult:
         with self._get_bot_chat_state_lock():
             cooldown_until = max(
                 self._bot_chat_disabled_until.get(key, 0.0)
                 for key in {(selection.sender_bot_id, chat_id),
-                            self._retry_after_key(selection.sender_bot_id, chat_id, operation)}
+                            self._retry_after_key(selection.sender_bot_id, chat_id, gif)}
             )
         limiter_delay = self._sender_limiter_delay(selection, chat_id)
         retry_at = max(cooldown_until, now + limiter_delay)
@@ -2361,10 +2370,7 @@ class TelegramBotManager(LocaleMixin):
         if row.priority == 0 and isinstance(error, telegram.error.RetryAfter):
             retry_after = self._retry_after_seconds(error)
             retry_at = time.monotonic() + retry_after
-            with self._get_bot_chat_state_lock():
-                self._bot_chat_disabled_until[
-                    self._retry_after_key(selection.sender_bot_id, telegram_chat_id, operation)
-                ] = retry_at
+            self._record_flood_wait(row, selection, telegram_chat_id, retry_at)
             self._report_retry_after(row, operation, error, retry_after)
             return QueuedCompletionDecision(QueuedCompletionKind.RETRY_EVENTUAL, retry_at)
 
@@ -2381,8 +2387,7 @@ class TelegramBotManager(LocaleMixin):
         cooldown_seconds = self._rate_limit_retry_after_seconds(cast(Exception, error))
         cause_name = type(error.__cause__).__name__ if error.__cause__ else "none"
         if cooldown_seconds is not None:
-            with self._get_bot_chat_state_lock():
-                self._bot_chat_disabled_until[key] = time.monotonic() + cooldown_seconds
+            self._record_flood_wait(row, selection, telegram_chat_id, time.monotonic() + cooldown_seconds)
             # Dropping a retained row and cooling the whole sender/chat down must
             # never be silent: this is the only place those decisions are made.
             self.logger.warning(
@@ -2414,13 +2419,8 @@ class TelegramBotManager(LocaleMixin):
         self, row, error: telegram.error.RetryAfter, selection: SenderSelection
     ) -> None:
         """Record a sender/chat cooldown without completing the queued database update."""
-        retry_at = time.monotonic() + self._retry_after_seconds(error)
-        with self._get_bot_chat_state_lock():
-            self._bot_chat_disabled_until[
-                self._retry_after_key(
-                    selection.sender_bot_id, row.telegram_chat_id, getattr(row, "operation", None)
-                )
-            ] = retry_at
+        self._record_flood_wait(row, selection, row.telegram_chat_id,
+                                time.monotonic() + self._retry_after_seconds(error))
 
     def remove_confirmed_non_member_affinity_for_sender_chat(
         self, sender_bot_id: str, telegram_chat_id: int

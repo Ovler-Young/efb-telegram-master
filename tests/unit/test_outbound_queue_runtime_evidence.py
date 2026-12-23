@@ -149,7 +149,7 @@ def test_membership_publication_not_telegram_failure_removes_only_triggering_aff
 
 def test_main_bot_remains_a_candidate_when_no_auxiliary_is_available() -> None:
     manager = manager_adapter()
-    row = SimpleNamespace(telegram_chat_id=223, required_sender_bot_id=None, slave_id=None)
+    row = SimpleNamespace(id=1, telegram_chat_id=223, required_sender_bot_id=None, slave_id=None)
 
     decision = manager.select_sender(row, now=0.0)
 

@@ -983,6 +983,8 @@ class OutboundQueue:
         self.waiters: dict[int, Future] = {}
         # What Telegram refused of each queued text with files in it, so that a retry does not ask again.
         self.rich_media_refusals: dict[int, dict[tuple, str]] = {}
+        # Rows with GIFs that Telegram asked to wait.
+        self.gif_rows: set[int] = set()
         # Every mutation that can move a destination's head records it here, so a
         # dispatch pass can re-elect that destination alone instead of the queue.
         self._dirty_destinations: set[tuple[int, Optional[int]]] = set()
@@ -3147,6 +3149,18 @@ class OutboundQueue:
         except InvalidQueuedPayloadError:
             return False
 
+    @classmethod
+    def carries_gif(cls, operation: str, payload) -> bool:
+        """Whether the call uploads a GIF, alone or in a message. One sent by its file ID does not count for the limit."""
+        if operation == "send_animation":
+            return True
+        try:
+            args, kwargs = cls.decode_payload_raw(bytes(payload))
+        except InvalidQueuedPayloadError:
+            return False
+        return any(isinstance(item, InputMediaAnimation) and not isinstance(item.media, str)
+                   for item in (*args, kwargs.get("media"), *kwargs.get(RICH_MEDIA_KEY, ())))
+
     def earlier_try_unconfirmed(self, row_id: int) -> bool:
         """Whether Telegram did not confirm an earlier try of this row."""
         with self._lock:
@@ -3231,7 +3245,7 @@ class OutboundQueue:
         The deadline is stored once the row is failing. ``unconfirmed`` records
         that Telegram may have applied this try (its result is unknown).
 
-        Flood waits are not counted: they hold back the whole chat, not this row.
+        Flood waits are not counted: they hold back a bot, not this row.
         A row that is not waiting (its attempt was not released) is left
         unchanged and reported.
         """
@@ -3480,6 +3494,7 @@ class OutboundQueue:
                     pass
                 raise
         self.rich_media_refusals.pop(row_id, None)
+        self.gif_rows.discard(row_id)
         if payload is not None:
             self.cleanup_payload_media(payload)
 
@@ -4516,7 +4531,7 @@ class OutboundQueueScheduler:
                         try:
                             if submitted.row.operation in RETAINED_OPERATIONS:
                                 self.queue.release_delivery_attempt(row_id)
-                            # A flood wait holds back the whole chat, not only this row.
+                            # A flood wait holds back a bot, not only this row.
                             if not isinstance(error, RetryAfter):
                                 self.queue.defer_failed_send(
                                     row_id, time.time() + max(0.0, decision.retry_at - time.monotonic()),

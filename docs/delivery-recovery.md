@@ -26,6 +26,17 @@ a second unknown outcome holds the row as above. The log shows `Telegram did not
 confirm the send ... sending it once more`. A call whose caller waits for the
 answer (creating a forum topic, for example) is held at once.
 
+A flood wait (`RetryAfter`) counts for the bot that got it, and another bot in the
+chat may take the refused row at once. Telegram limits how many GIFs a bot uploads,
+over all chats together; GIFs sent by their file ID do not count. So a wait on a call
+that uploads a GIF, alone or in a message or edit, stops the GIFs of that bot in
+every chat, while its texts, pictures and stickers go on. Any other wait stops
+everything the bot sends to that chat. If every bot has to wait, the row goes out
+by the first one whose wait ends, and only the later rows of its topic stay behind
+it. That a text has GIFs in it is known only once the row was tried; from then on
+it is not offered to a bot that waits for GIFs. Waits are not stored: after a
+restart each bot is asked once more, which does not lengthen its wait.
+
 A text or caption edit (`edit_message_text`, `edit_message_caption`) whose
 result is ambiguous for the same reasons is not held, unless it appends new
 messages to an aggregated container: that edit is their only copy, so it is held
@@ -392,8 +403,8 @@ dependent's side a link is:
 
 A failed attempt is a send that failed with a retryable error (a connection
 that never reached Telegram, a chat migration) or a failed media acquisition.
-Telegram flood waits (`RetryAfter`) are not counted, because they hold back the
-whole chat, and neither are waits for a bot, a rate limit or a worker slot,
+Telegram flood waits (`RetryAfter`) are not counted, because they hold back a
+bot, not the row, and neither are waits for a bot, a rate limit or a worker slot,
 since nothing was attempted. The count resets when the row is
 delivered. When a row reaches 3 failed attempts the queue logs `Queue row N for
 chat C failed 3 attempts in a row; later rows no longer wait for it. It keeps
