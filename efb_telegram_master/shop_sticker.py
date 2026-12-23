@@ -20,6 +20,7 @@ from collections.abc import Callable, Iterable
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
+import peewee
 import requests
 import telegram
 from PIL import Image, ImageChops, ImageStat
@@ -62,6 +63,7 @@ class ShopStickerPacks:
         self._wanted = {str(one): 0.0 for one in series if self._name(str(one)) not in self._saved}
         """Series without a pack, and when each may be tried."""
         self._listed = set(self._wanted)  # those that no message has asked for
+        self._remade: set[str] = set()  # those whose incomplete pack was deleted; once in a run is enough
         self._paused_until = 0.0  # worker thread only
         self._wakeup = threading.Condition()
         self._stopping = threading.Event()
@@ -101,6 +103,8 @@ class ShopStickerPacks:
                     await self._make(bot, series)
                 except Exception as error:
                     again = getattr(error, "seconds", math.inf)  # else at the next start
+                    if isinstance(error, (TimeoutError, peewee.PeeweeException)):  # ffmpeg or the database
+                        again = qq_sticker.SET_RETRY_SECONDS
                     if isinstance(error, TelegramError):
                         pause = qq_sticker.QQStickers._set_failed(error).seconds
                         self._paused_until = time.monotonic() + pause
@@ -142,6 +146,12 @@ class ShopStickerPacks:
                 missing[sticker] = str(error)
         name = self._name(series)
         in_pack = await self._read(bot, name)
+        if in_pack and len(in_pack) != len(stickers) and series not in self._remade:
+            logger.warning("Making %s again: an earlier try left it with %d of %d stickers",
+                           name, len(in_pack), len(stickers))
+            self._remade.add(series)
+            await bot.delete_sticker_set(name)
+            in_pack = ()
         if not in_pack:
             await self._create(bot, name, listing["name"], stickers, missing)
             self._paused_until = time.monotonic() + PACK_INTERVAL
@@ -186,7 +196,7 @@ class ShopStickerPacks:
         png = self._fetch(f"{url}/300x300.png")
         if shown is None or png is None:
             return png or gif
-        image = Image.open(io.BytesIO(png)).convert("RGBA")
+        image = Image.open(io.BytesIO(png)).convert("RGBA").resize(shown.size)
         opaque = image.getchannel("A").point(lambda alpha: 255 if alpha == 255 else 0)
         difference = ImageChops.difference(shown.convert("RGB"), image.convert("RGB"))
         return png if sum(ImageStat.Stat(difference, opaque).mean) / 3 <= PNG_DIFFERENCE else gif

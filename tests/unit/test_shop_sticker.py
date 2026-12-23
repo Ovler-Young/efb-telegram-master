@@ -1,10 +1,13 @@
 import contextlib
 import io
+import itertools
 import json
+import math
 import threading
 import time
 from types import SimpleNamespace
 
+import peewee
 import pytest
 import requests
 from PIL import Image
@@ -25,9 +28,9 @@ from tests.unit.test_qq_sticker import (
 PACK = "qq_shop_{}_by_etm_bot"
 
 
-def picture(color, picture_format="PNG", mode="RGBA"):
+def picture(color, picture_format="PNG", mode="RGBA", side=30):
     out = io.BytesIO()
-    Image.new(mode, (30, 30), color).save(out, picture_format)
+    Image.new(mode, (side, side), color).save(out, picture_format)
     return out.getvalue()
 
 
@@ -37,6 +40,7 @@ class ShopBot(FakeStickerBot):
         self.request = contextlib.nullcontext()
         self.titles = {}
         self.refused = b"no such file"
+        self.add_errors = []
 
     def _check(self, files):
         if any(self.refused == one.sticker.input_file_content for one in files):
@@ -49,7 +53,13 @@ class ShopBot(FakeStickerBot):
 
     async def add_sticker_to_set(self, user_id, name, sticker):
         self._check([sticker])
+        if self.add_errors:
+            raise self.add_errors.pop()
         await super().add_sticker_to_set(user_id, name, sticker)
+
+    async def delete_sticker_set(self, name):
+        self._write("delete_sticker_set")
+        del self.sets[name]
 
 
 @pytest.fixture
@@ -205,8 +215,51 @@ def test_a_file_that_telegram_refuses_is_the_only_one_left_out(shop, monkeypatch
     assert "missing: {'12a': 'Telegram refused it: Sticker_video_long'}" in caplog.text
 
 
+@pytest.mark.parametrize("waits, saved", [(1, [None, 0, 1]), (2, [None, None, None])])
+def test_a_pack_that_was_left_incomplete_is_made_again_once(shop, monkeypatch, waits, saved):
+    files = itertools.cycle([b"one", b"two", b"three"])
+    monkeypatch.setattr(qq_sticker, "make_sticker", lambda data, must_fit: ("static", next(files), "sticker.webp"))
+    shop.bot.refused = b"one"
+    shop.bot.add_errors += [RetryAfter(800)] * waits
+    packs = shop.packs("12")
+    packs.start()
+    for _ in range(waits):
+        wait_until(lambda: packs._wanted["12"] == shop.now + 800)
+        assert len(shop.bot.sets[PACK.format(12)]) == 1 and shop.saved("12b") == [None]
+        shop.now += 800
+        packs.request("12")
+    wait_until(lambda: packs._wanted.get("12", math.inf) == math.inf)
+    assert shop.bot.calls.count("delete_sticker_set") == 1
+    assert shop.saved("12a", "12b", "12c") == [
+        None if index is None else f"{PACK.format(12)}-{index}" for index in saved]
+
+
+@pytest.mark.parametrize("failing, error", [
+    ("make_sticker", TimeoutError("ffmpeg command timed out")),
+    ("add_shop_stickers", peewee.OperationalError("server closed the connection"))])
+def test_a_series_is_tried_again_after_an_error_that_may_pass(shop, monkeypatch, failing, error):
+    owner = qq_sticker if failing == "make_sticker" else shop.db
+    original, errors = getattr(owner, failing), [error]
+
+    def fails_once(*args, **kwargs):
+        if errors:
+            raise errors.pop()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, failing, fails_once)
+    packs = shop.packs("12")
+    packs.start()
+    wait_until(lambda: packs._wanted["12"] == 1000 + qq_sticker.SET_RETRY_SECONDS)
+    shop.now += qq_sticker.SET_RETRY_SECONDS
+    packs.request("12")
+    wait_until(lambda: not packs._wanted)
+    assert shop.bot.calls.count("create_new_sticker_set") == 1
+    assert shop.saved("12c") == [f"{PACK.format(12)}-2"]
+
+
 @pytest.mark.parametrize("raw300, png, expected", [
     (picture("red", "GIF", "RGB"), picture((250, 5, 5, 255)), "png"),
+    (picture("red", "GIF", "RGB"), picture("red", side=60), "png"),
     (picture("red", "GIF", "RGB"), picture("blue"), "gif"),  # the PNG shows something else
     (picture("red", "GIF", "RGB"), None, "gif"),
     (None, picture("blue"), "png"),

@@ -70,6 +70,7 @@ def test_an_animated_gif_becomes_a_short_small_webm(frames, frame_ms, background
 def test_a_long_animation_that_must_fit_is_cut_and_a_shorter_one_is_kept_whole():
     assert qq_sticker.animation(gif(32, 100), must_fit=True) == (32, 3.2)
     assert qq_sticker.animation(gif(50, 100), must_fit=True) == (29, 2.9)
+    assert qq_sticker.animation(gif(12, [250] * 11 + [5000]), must_fit=True) == (12, 2.9)
     sticker_format, content, _ = make_sticker(gif(50, 100), must_fit=True)
     assert sticker_format == "video" and content[:4] == b"\x1a\x45\xdf\xa3"
 

@@ -21,6 +21,7 @@ import asyncio
 import datetime
 import hashlib
 import io
+import itertools
 import logging
 import math
 import os
@@ -131,7 +132,8 @@ def animation(data: bytes, must_fit: bool = False) -> tuple[int, float] | None:
     seconds = sum(durations) / 1000
     if seconds > VIDEO_SECONDS * MAX_SPEED_UP:
         if must_fit:
-            return max(1, round(frames * VIDEO_SECONDS / seconds)), VIDEO_SECONDS
+            starts = itertools.accumulate(durations[:-1], initial=0)
+            return sum(start < VIDEO_SECONDS * 1000 for start in starts), VIDEO_SECONDS
         raise NotConvertible(f"animation of {seconds:.2f} s is too long")
     return frames, seconds
 
