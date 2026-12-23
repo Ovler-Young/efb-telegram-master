@@ -4,10 +4,17 @@ from unittest.mock import Mock
 
 import pytest
 import telegram.error
+from telegram import InputMediaAnimation, InputMediaPhoto
 
 from efb_telegram_master.bot_manager import TelegramBotManager
 from efb_telegram_master.bot_pool import BotPool
-from efb_telegram_master.outbound import OutboundQueue, QueuedCall, SenderSelection
+from efb_telegram_master.outbound import (
+    HISTORY_REPLAY_KEY,
+    RICH_MEDIA_KEY,
+    OutboundQueue,
+    QueuedCall,
+    SenderSelection,
+)
 from tests.unit.test_live_aggregate import bare_manager
 
 
@@ -51,11 +58,13 @@ def _task(
     chat_id: int = 100,
     priority: int = 0,
     operation: str = 'edit_message_text',
+    row_id: int = 1,
+    **content: object,
 ) -> QueuedCall:
     return QueuedCall(
-        id=1,
+        id=row_id,
         operation=operation,
-        payload=OutboundQueue.encode_payload((), {"chat_id": chat_id, "message_id": 101, "text": "test"}),
+        payload=OutboundQueue.encode_payload((), {"chat_id": chat_id, "message_id": 101, "text": "test", **content}),
         created_at=0.0,
         log_context=None,
         delivery_state="queued",
@@ -239,29 +248,42 @@ def test_retry_after_cooldown_leaves_another_sender_for_the_same_chat_selectable
     assert selection.selection.sender_bot_id == "20"
 
 
-def test_animation_retry_after_cools_down_only_animations_of_that_chat(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("refused", [
+    _task(operation="send_animation"),
+    _task(operation="send_message", **{RICH_MEDIA_KEY: [InputMediaPhoto("photo"), InputMediaAnimation("gif")]}),
+    _task(operation="edit_message_text", **{RICH_MEDIA_KEY: [InputMediaAnimation("gif")]}),
+    _task(operation="edit_message_media", priority=1, media=InputMediaAnimation("gif")),
+    _task(operation="copy_message", **{HISTORY_REPLAY_KEY: {"fallback_operation": "send_animation"}}),
+], ids=["gif", "in-a-message", "in-an-edit", "replacing-a-file", "copied"])
+def test_retry_after_on_gifs_cools_down_only_gifs_but_in_every_chat(
+    monkeypatch: pytest.MonkeyPatch, refused: QueuedCall,
+) -> None:
     manager = _manager()
     monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", _now)
     main = SenderSelection(manager._bot, None)
+    gif, gif_elsewhere = (_task(operation="send_animation", row_id=2, chat_id=chat_id) for chat_id in (100, 200))
 
-    manager.record_queued_failure(_task(operation="send_animation"), telegram.error.RetryAfter(20), main)
+    manager.record_queued_failure(refused, telegram.error.RetryAfter(300), main)
+    manager.record_queued_failure(gif_elsewhere, telegram.error.RetryAfter(20), main)
 
-    assert manager.select_sender(_task(operation="send_animation"), _now()).retry_at == _now() + 20
+    for row in (refused, gif, gif_elsewhere):
+        assert manager.select_sender(row, _now()).retry_at == _now() + 300
     for operation in ("send_message", "send_photo", "edit_message_text"):
-        assert manager.select_sender(_task(operation=operation), _now()).selection is not None
-    assert manager.select_sender(_task(operation="send_animation", chat_id=200), _now()).selection is not None
-    assert manager._cooldown_snapshot() == {"main": 20.0, "auxiliary": 0.0}
+        assert manager.select_sender(_task(operation=operation, row_id=3), _now()).selection is not None
+    assert manager._cooldown_snapshot() == {"main": 300.0, "auxiliary": 0.0}
 
 
-def test_other_retry_after_still_cools_down_the_whole_chat(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("files", [{}, {RICH_MEDIA_KEY: [InputMediaPhoto("photo")]}], ids=["text", "picture-in-a-text"])
+def test_other_retry_after_still_cools_down_the_whole_chat(monkeypatch: pytest.MonkeyPatch, files: dict) -> None:
     manager = _manager()
     monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", _now)
     main = SenderSelection(manager._bot, None)
 
-    manager.record_queued_failure(_task(operation="send_message"), telegram.error.RetryAfter(20), main)
+    manager.record_queued_failure(_task(operation="send_message", **files), telegram.error.RetryAfter(20), main)
 
     for operation in ("send_message", "send_animation", "send_photo"):
         assert manager.select_sender(_task(operation=operation), _now()).retry_at == _now() + 20
+    assert manager.select_sender(_task(operation="send_animation", chat_id=200), _now()).selection is not None
 
 
 def test_animation_row_with_retry_after_goes_to_a_free_auxiliary_sender(monkeypatch: pytest.MonkeyPatch) -> None:
