@@ -149,7 +149,7 @@ class LiveTextAggregation:
         flag = self.manager.channel.flag
         return aggregate_fits(members, max_members=int(flag("text_aggregation_max_members")),
                               max_payload_bytes=int(flag("text_aggregation_max_payload_bytes")),
-                              # A delivered message keeps the GIFs it has.
+                              # A change of a delivered message is not cut.
                               max_animations=RICH_MEDIA_LIMIT if updating else ANIMATION_LIMIT,
                               admin_id=self.admin_id, include_redirected_payload=not updating,
                               display_timezone=self.display_timezone, confirmed=confirmed)
@@ -287,8 +287,9 @@ class LiveTextAggregation:
                         self.queue.observe_metrics(lambda metrics: metrics.record_aggregation_source())
                     self.scheduler.wake_event.set()
                     return
-            # Pending capacity becomes a publication boundary.
-            self.close(key, CloseReason.CAPACITY)
+            # Pending capacity becomes a publication boundary, but GIFs that are too many for one call join by the next edit.
+            if not self.fits(members, updating=True):
+                self.close(key, CloseReason.CAPACITY)
         predecessor = self._existing_tail(stream) or prior_tail
         inherit = bool(predecessor and context and context.get("generation") == stream.generation and not context.get("incoming_boundary"))
         # The window applies from the first member: otherwise the container is

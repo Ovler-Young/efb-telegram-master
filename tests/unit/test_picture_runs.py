@@ -11,10 +11,11 @@ from ehforwarderbot import Channel, coordinator
 from ehforwarderbot.chat import ChatMember, PrivateChat
 from ehforwarderbot.status import MessageReactionsUpdate, MessageRemoval
 from PIL import Image
-from telegram import Animation, Chat, Message, PhotoSize, Update, User
+from telegram import Animation, Chat, InputFile, Message, PhotoSize, Update, User
 from telegram.error import BadRequest, RetryAfter
 
 from efb_telegram_master import TelegramChannel
+from efb_telegram_master.aggregate import ANIMATION_LIMIT
 from efb_telegram_master.db import MsgLog
 from efb_telegram_master.qq_sticker import VENDOR_KEY
 from efb_telegram_master.slave_message import SlaveMessageProcessor
@@ -183,6 +184,26 @@ def test_a_full_message_starts_a_new_one(runtime, chat):
         post(slave_messages, uid, at)
         drain(runtime)
     assert [message.count(".png]") for message in visible(chat)] == [50, 2]
+
+
+@pytest.mark.parametrize("together", [True, False])
+def test_a_run_has_any_number_of_gifs_and_uploads_few_at_once(runtime, make_queue, chat, together):
+    slave_messages, send_request, uploads = processor(runtime), runtime.transport.do_api_request, []
+
+    def count_uploads(method, api_kwargs, **request):
+        uploads.append(sum(isinstance(value, InputFile) for value in api_kwargs.values()))
+        return send_request(method, api_kwargs, **request)
+
+    runtime.transport.do_api_request = count_uploads
+    names = [f"{number}.gif" for number in range(2 * ANIMATION_LIMIT + 2)]
+    for at, name in enumerate(names):
+        post(slave_messages, name, at, name)
+        if not together or name == names[0]:
+            drain(runtime)
+    restart(runtime, make_queue)
+    drain(runtime)
+    assert visible(chat) == ["<tg-collage>" + "".join(f"[{name}]" for name in names) + "</tg-collage>"]
+    assert uploads == ([ANIMATION_LIMIT, ANIMATION_LIMIT, 1] if together else [1] * (len(names) - 1))
 
 
 def test_a_text_and_the_same_picture_again_join_a_run(runtime, chat):

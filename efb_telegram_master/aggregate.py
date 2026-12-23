@@ -27,6 +27,7 @@ from .utils import (
 RICH_TEXT_LENGTH = 32768  # Telegram's limit for a text with files in it.
 # A bot can send about 10 GIFs in five minutes, and Telegram refuses a message with more of them every time.
 # The number is measured, Telegram does not publish it. 5 also go through if the bot sent a few GIFs just before.
+# Only uploads count, not a GIF that is sent by its file ID.
 ANIMATION_LIMIT = 5
 
 
@@ -404,6 +405,7 @@ def aggregate_fits(members: List[SourceMember], *, max_members: int = 200,
     return (len(members) <= max_members and
             # Telegram cannot turn a photo with a caption into a text with files in it.
             files <= (1 if confirmed and confirmed.get("caption") else RICH_MEDIA_LIMIT) and
-            sum(kind == TGMsgType.Animation for kind, _ in rendered.media) <= max_animations and
+            sum(kind == TGMsgType.Animation and not isinstance(file, str) for kind, file in rendered.media)
+            <= max_animations and
             len(rendered.text) <= length_limit(confirmed, files) and
             len(pickle.dumps(payload_members, protocol=5)) <= max_payload_bytes)

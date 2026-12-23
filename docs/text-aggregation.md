@@ -276,6 +276,9 @@ as before.
 - A message of another sender, a sticker, a file, a new Telegram message in the
   chat or a restart of ETM ends the run. A message that is full (50 files or
   32,768 characters) does not: the next picture starts another message.
+- One call uploads at most `ANIMATION_LIMIT` GIFs. If more of them wait, the
+  others join the message by the next edit. GIFs that Telegram already has do
+  not count, so a run can have any number of them up to the 50 files.
 - A text of the same sender joins the run if text aggregation applies to the
   chat, and ends it otherwise.
 - Pictures that wait in the queue are ordered by `sent_time`. One that comes
