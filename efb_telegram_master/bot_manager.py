@@ -2135,7 +2135,8 @@ class TelegramBotManager(LocaleMixin):
         from .queued_log import encode
 
         try:
-            return encode(context.etm_msg, context.old_msg_id)
+            # A recall after a restart needs the name for the header and the member cache.
+            return encode(context.etm_msg, context.old_msg_id, names_author=True)
         except Exception as error:
             raise QueueEnqueueError("Unable to serialize queued database log context.") from error
 

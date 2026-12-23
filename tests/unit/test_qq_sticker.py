@@ -470,7 +470,7 @@ def test_a_sticker_recalled_while_it_is_being_sent_says_so_once_it_is_out(
     manager.sender_id = sender
     manager.record_queued_success = lambda row, result, selection: senders.append(selection.sender_bot_id)
     send_images(manager, stickers.handler, ("still", "Alice", "A.png"), drain=False)
-    stickers.handler.get_slave_msg_dest = lambda msg: ("Alice:", (-100, None))  # the queue keeps no names
+    stickers.handler.get_slave_msg_dest = lambda msg: (f"{msg.author.long_name}:", (-100, None))
     submit(manager)
     for _ in range(2):  # the second one changes nothing
         remove(stickers.handler, "still")
