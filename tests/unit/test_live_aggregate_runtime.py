@@ -392,7 +392,7 @@ def observe_incoming(manager, *, topic=None, author_id=50, edited=False):
     manager.bot_pool = SimpleNamespace(bots=[SimpleNamespace(bot_id=701)])
     message = Message(900, datetime.datetime.now(datetime.timezone.utc), Chat(-100, "supergroup"),
                       from_user=User(author_id, "User", author_id in {700, 701}),
-                      text="/help", message_thread_id=topic)
+                      text="/help", message_thread_id=topic, is_topic_message=topic is not None)
     update = Update(99, edited_message=message) if edited else Update(99, message=message)
     TelegramChannel.observe_aggregation_boundary(SimpleNamespace(bot_manager=manager), update, None)
 

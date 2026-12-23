@@ -129,8 +129,10 @@ def telegram_message(manager, replied_to=None):
     chat = Chat(-100, "supergroup")
     old = Message(replied_to, datetime.datetime.now().astimezone(), chat) if replied_to else None
     manager.me = None
+    # A reply in a group without topics names the first message of its reply chain as the thread.
     TelegramChannel.observe_aggregation_boundary(SimpleNamespace(bot_manager=manager), Update(1, message=Message(
-        500, datetime.datetime.now().astimezone(), chat, from_user=User(1, "Admin", False), reply_to_message=old)), None)
+        500, datetime.datetime.now().astimezone(), chat, from_user=User(1, "Admin", False), reply_to_message=old,
+        message_thread_id=replied_to)), None)
 
 
 @pytest.mark.parametrize("between", [

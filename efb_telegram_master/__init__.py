@@ -198,7 +198,8 @@ class TelegramChannel(MasterChannel):
             own_ids.update(bot.bot_id for bot in manager.bot_pool.bots)
         if author is not None and author.id in own_ids:
             return
-        topic = str(message.message_thread_id) if message.message_thread_id is not None else None
+        # In an ordinary group a reply carries the first message of its reply chain here, not a topic.
+        topic = str(message.message_thread_id) if message.is_topic_message else None
         replied_to = getattr(message, "reply_to_message", None)
         manager.live_aggregation.close_destination(message.chat_id, topic, replied_to and replied_to.message_id)
 
