@@ -3558,12 +3558,14 @@ class OutboundQueue:
                 self._transition(row_id, Event.REMOVE, dependents=True)
                 self.connection.execute("BEGIN")
                 if successful:
-                    # The edit that waits for a low row belongs to the bot that sent it, not to one whose try failed.
+                    # The edit that waits for a low row belongs to the bot that sent it, not to one whose try failed
+                    # or to the one that sent the attachment for its long caption (that row is not low).
                     self.connection.execute(
                         "UPDATE outbound_queue SET predecessor_id=NULL, required_sender_bot_id="
-                        "CASE WHEN priority < 0 AND operation='edit_message_text' THEN COALESCE("
+                        "CASE WHEN priority < 0 AND operation='edit_message_text' "
+                        "AND (SELECT sent.priority FROM outbound_queue AS sent WHERE sent.id=?) < 0 THEN COALESCE("
                         "(SELECT sent.attempt_sender_bot_id FROM outbound_queue AS sent WHERE sent.id=?), '__main__') "
-                        "ELSE required_sender_bot_id END WHERE predecessor_id=?", (row_id, row_id))
+                        "ELSE required_sender_bot_id END WHERE predecessor_id=?", (row_id, row_id, row_id))
                 cursor = self.connection.execute("DELETE FROM outbound_queue WHERE id = ?", (row_id,))
                 if cursor.rowcount != 1:
                     raise QueuePersistenceError(f"Queued row {row_id} disappeared before deletion.")

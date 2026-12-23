@@ -492,6 +492,28 @@ def test_a_sticker_recalled_while_it_is_being_sent_says_so_once_it_is_out(
     assert log.source_member["status"] == "removed"
 
 
+def test_a_large_file_recalled_while_it_is_being_sent_is_marked_by_the_bot_that_sent_it(runtime):  # noqa: F811
+    manager, handler, senders = runtime, processor(runtime), []
+    manager.channel.flag.config["text_aggregation"] = True
+    manager.record_queued_success = lambda row, result, selection: senders.append(
+        (row.operation, selection.sender_bot_id))
+    manager.transport.send_document = lambda chat_id, document, **kwargs: manager.transport.send_photo(
+        chat_id, document, **kwargs)
+    handler.LOW_FILE_BYTES = 1
+    message = source("large", "x" * 2000)  # too long for a caption, so an attachment with all of it follows
+    message.chat.members.append(message.author)
+    message.type, message.path, message.filename = MsgType.File, MOCKS / "A.png", "A.png"
+    message.mime, message.file = "image/png", message.path.open("rb")
+    manager.sender_id = "700"
+    handler.send_message(message)
+    submit(manager)
+    remove(handler, "large")
+    manager._outbound_scheduler.harvest_completed()
+    manager.sender_id = "800"  # sends the attachment
+    drain(manager)
+    assert senders[:3] == [("send_document", "700"), ("send_document", "800"), ("edit_message_caption", "700")]
+
+
 @pytest.mark.parametrize("being_sent", [False, True])
 def test_an_edit_of_a_sticker_that_is_not_out_yet_sends_no_second_message(stickers, monkeypatch, caplog, being_sent):
     mark_images(monkeypatch)
