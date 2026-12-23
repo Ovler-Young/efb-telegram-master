@@ -479,6 +479,7 @@ def test_a_sticker_recalled_while_it_is_being_sent_says_so_once_it_is_out(
         "SELECT COUNT(*) FROM outbound_queue WHERE priority >= 0").fetchone()[0] == 0
     if restarted:
         restart(manager, make_queue=make_queue)  # a sticker whose answer was not read is sent once more
+        sender = manager.sender_id = "800"  # by another bot
     else:
         manager._outbound_scheduler.harvest_completed()
     drain(manager)
