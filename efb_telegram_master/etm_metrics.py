@@ -46,6 +46,7 @@ _DATABASE_METHODS = frozenset({
     "finalize_source_message",
     "finalize_member_redirect",
     "fill_text_message",
+    "save_photo_reactions",
     "get_container_members",
     "get_source_message_logs",
     "resolve_source_member",

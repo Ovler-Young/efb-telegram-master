@@ -27,6 +27,7 @@ from .utils import (
 RICH_TEXT_LENGTH = 32768  # Telegram's limit for a text with files in it.
 # A bot can send about 10 GIFs in five minutes, and Telegram refuses a message with more of them every time.
 # The number is measured, Telegram does not publish it. 5 also go through if the bot sent a few GIFs just before.
+# Only uploads count, not a GIF that is sent by its file ID.
 ANIMATION_LIMIT = 5
 
 
@@ -51,8 +52,9 @@ class SourceMember(TypedDict):
     source_revision: int
     status: str
     replacement_master_msg_id: Optional[str]
-    media: NotRequired[Tuple[TGMsgType, object]]  # The kind and stored file of a part Telegram does not have yet.
-    digest: NotRequired[bytes | None]  # The hash of a part's file.
+    media: NotRequired[Tuple[TGMsgType, object]]  # The kind and stored file of a picture Telegram does not have yet.
+    digest: NotRequired[bytes | None]  # The hash of this file.
+    sent_time: NotRequired[int]  # When a picture was sent, in Unix seconds. One without it stays on its own.
 
 
 class MemberRange(TypedDict):
@@ -204,8 +206,8 @@ def member_message(member: SourceMember) -> ETMMsg:
 
 
 def shown_media(member: SourceMember, message: ETMMsg) -> Optional[Tuple[TGMsgType, object]]:
-    """The kind and file of the picture or video a part shows: stored at first, a Telegram file ID once delivered."""
-    if member["status"] == MemberStatus.REDIRECTED or not message_part(message):
+    """The kind and file of the picture or video a member shows: stored at first, a Telegram file ID once delivered."""
+    if member["status"] == MemberStatus.REDIRECTED:
         return None
     return member.get("media") or ((message.type_telegram, message.file_id) if message.file_id else None)
 
@@ -268,14 +270,15 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
 
     ``author_emoji`` looks up an author's custom emoji in memory; the HTML then carries it in that
     author's header. The text and ranges are the same either way. ``hour12`` shows the times as
-    messages posted before the 24-hour format did. The parts of one source message share a header, and
-    the HTML has a slot in the place of each file.
+    messages posted before the 24-hour format did. The parts of one source message share a header, as do
+    pictures of one author that follow each other, and the HTML has a slot in the place of each file.
     """
     html_parts: List[str] = []
     text_parts: List[str] = []
     ranges: List[MemberRange] = []
     media: List[Tuple[TGMsgType, object]] = []
     messages = [member_message(member) for member in members]
+    files = [shown_media(member, message) for member, message in zip(members, messages)]
     wholes = [whole_message(member, message) for member, message in zip(members, messages)]
     worded = {whole for whole, message in zip(wholes, messages) if message.text}
     removed_displays = {}
@@ -292,7 +295,11 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
     for index, (member, message, whole) in enumerate(zip(members, messages, wholes)):
         if history and member["status"] == MemberStatus.REDIRECTED:
             continue
-        continues = whole is not None and index > 0 and wholes[index - 1] == whole
+        before = members[index - 1] if index else None
+        continues = before is not None and (whole is not None and wholes[index - 1] == whole or (
+            files[index] is not None and files[index - 1] is not None and not message.text and not member["reply"]
+            and before["author_uid"] == member["author_uid"]
+            and before["status"] == member["status"] == MemberStatus.ACTIVE))
         name = member.get("display_prefix")
         if name is None:
             name = member["author_name"]
@@ -311,7 +318,7 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
             if whole:
                 body, body_html = body.strip("\r\n"), body_html.strip("\r\n")
             if (not history and member["status"] == MemberStatus.REMOVED
-                    and (body or not continues and whole not in worded)):
+                    and (body or not continues and (whole is None or whole not in worded))):
                 body_html = removed_text(body)
                 if not body:
                     body = "[message removed]"
@@ -341,7 +348,7 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
         visible_html = prefix_html + html.escape(reply_text) + body_html
         if whole:
             visible, visible_html = visible.rstrip("\n"), visible_html.rstrip("\n")
-        shown = shown_media(member, message)
+        shown = files[index]
         if shown:
             media.append(shown)
             visible_html += RICH_MEDIA_SLOT
@@ -398,6 +405,7 @@ def aggregate_fits(members: List[SourceMember], *, max_members: int = 200,
     return (len(members) <= max_members and
             # Telegram cannot turn a photo with a caption into a text with files in it.
             files <= (1 if confirmed and confirmed.get("caption") else RICH_MEDIA_LIMIT) and
-            sum(kind == TGMsgType.Animation for kind, _ in rendered.media) <= max_animations and
+            sum(kind == TGMsgType.Animation and not isinstance(file, str) for kind, file in rendered.media)
+            <= max_animations and
             len(rendered.text) <= length_limit(confirmed, files) and
             len(pickle.dumps(payload_members, protocol=5)) <= max_payload_bytes)

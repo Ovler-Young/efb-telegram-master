@@ -406,7 +406,7 @@ NOT_MODIFIED = ("Bad Request: message is not modified: specified new message con
                 "are exactly the same as a current content and reply markup of the message")
 
 
-def standalone(manager, handler):
+def standalone(manager, handler, *, old_message_updated=True):
     """Source "one" leaves its combined message for its own message 2."""
     key, _ = append(manager, "one", 1)
     append(manager, "two", 1.1, "other saved source")
@@ -419,7 +419,8 @@ def standalone(manager, handler):
     handler.send_message(message)
     with patch("ehforwarderbot.coordinator.get_module_by_id", return_value=SimpleNamespace(action=lambda: "x")):
         complete(manager)
-        complete(manager)
+        if old_message_updated:
+            complete(manager)
     assert manager.transport.messages[2].text.endswith("body with action")
     return key
 
@@ -510,6 +511,16 @@ def test_a_removal_behind_a_standalone_send_that_ended_held_is_held_and_sending_
         assert "aggregation_failed:IllegalAggregationTransitionError" in holds
         restart(manager, make_queue=make_queue)
         queue, scheduler = manager._outbound_queue, manager._outbound_scheduler
+
+
+@pytest.mark.parametrize("change", [lambda handler: edit(handler, "one", "newest text"), lambda handler: remove(handler, "one")])
+def test_a_moved_message_takes_a_change_while_the_edit_of_the_old_one_waits(runtime, change):
+    manager, handler = runtime, processor(runtime)
+    standalone(manager, handler, old_message_updated=False)
+    change(handler)
+    run(manager)
+    assert not manager._outbound_queue.has_waiting_rows()
+    assert manager.transport.calls[-1][3]["message_id"] == 2
 
 
 def test_edits_that_no_longer_fit_their_combined_message_are_held_and_sending_goes_on(runtime, make_queue):

@@ -30,7 +30,7 @@ from typing import Callable, IO, Iterable, Mapping, Optional, Protocol, TYPE_CHE
 from urllib.parse import unquote, urlsplit
 
 from telegram import (
-    Animation, Audio, Document, InputFile, InputMedia, InputMediaAnimation, InputMediaAudio,
+    Animation, Audio, Bot, Document, InputFile, InputMedia, InputMediaAnimation, InputMediaAudio,
     InputMediaDocument, InputMediaLivePhoto, InputMediaPhoto, InputMediaVideo, PhotoSize,
     Sticker, Video, Voice,
 )
@@ -2196,6 +2196,47 @@ class OutboundQueue:
                 self._mark_row_destinations_dirty(row_id)
                 self.connection.execute("UPDATE outbound_queue SET log_context=? WHERE id=?",
                                         (encode_aggregation(context), row_id))
+
+    def keep_message(self, master_msg_id: str) -> None:
+        """Leave in the chat a photo that a message with the same picture takes the place of."""
+        from .queued_log import decode_aggregation, encode_aggregation
+        chat_id, message_id = map(int, master_msg_id.rsplit(".", 1))
+        with self._lock:
+            for row in self.aggregation_rows():
+                assert row.log_context is not None
+                context = decode_aggregation(row.log_context)
+                if context.get("replaces") == master_msg_id:
+                    context["keep_replaced"] = True
+                    if context.get("retry_context"):
+                        context["retry_context"]["lead"] = None
+                    with self.connection:
+                        self.connection.execute("UPDATE outbound_queue SET log_context=? WHERE id=?",
+                                                (encode_aggregation(context), row.id))
+            for row_id, payload in self.connection.execute(
+                    "SELECT id, payload FROM outbound_queue WHERE telegram_chat_id=? AND operation='delete_message' AND "
+                    + waiting_sql(), (chat_id,)).fetchall():
+                if self.decode_payload_raw(bytes(payload))[1].get("message_id") == message_id:
+                    self.delete(row_id)
+            self.refresh_depth()
+
+    def batch_waiting_photo(self, row_id: int, batch: Callable[[dict], bytes | None]) -> bool:
+        """Turn a photo that nobody tried to send yet into a batch, with the context ``batch`` makes of its request."""
+        with self._lock, self.connection:
+            row = self.connection.execute(
+                "SELECT payload FROM outbound_queue WHERE id=? AND operation='send_photo' AND unconfirmed_at IS NULL AND "
+                + waiting_sql(), (row_id,)).fetchone()
+            if row is None:
+                return False
+            args, kwargs = self.decode_payload_raw(bytes(row[0]))
+            request = inspect.signature(Bot.send_photo).bind(None, *args, **kwargs).arguments
+            context = batch(request)
+            if context is None:
+                return False
+            self._mark_row_destinations_dirty(row_id)
+            self.connection.execute(
+                "UPDATE outbound_queue SET operation='send_message', payload=?, log_context=?, required_sender_bot_id=NULL "
+                "WHERE id=?", (self.encode_payload((), {"chat_id": request["chat_id"], "text": ""}), context, row_id))
+            return True
 
     def replace_logical_aggregation(self, row_id: int, context: bytes, *, cancelled_member=None) -> bool:
         from .queued_log import decode_aggregation

@@ -41,7 +41,9 @@ from ehforwarderbot.message import LinkAttribute, LocationAttribute, MessageComm
 from ehforwarderbot.status import ChatUpdates, MemberUpdates, MessageRemoval, MessageReactionsUpdate
 from ehforwarderbot.types import MessageID
 from . import qq_sticker, utils
-from .aggregate import MemberEvent, SourceMember, apply_member_event, make_source_member, member_identity, member_message
+from .aggregate import (
+    MemberEvent, SourceMember, apply_member_event, make_source_member, member_identity, member_message, shown_media,
+)
 from .aggregation_states import ContextKind
 from .bot_manager import QueuedDbLogContext
 from .chat_destination_cache import ChatDestinationCache
@@ -83,6 +85,7 @@ class SlaveMessageProcessor(LocaleMixin):
     REACTION_DB_WAIT_INTERVAL = 0.05
     REMOTE_IMAGE_URL_VENDOR_KEY = "blueset.telegram.image_url"
     SOURCE_TIME_VENDOR_KEY = "blueset.telegram.source_time"
+    SENT_TIME_VENDOR_KEY = "blueset.telegram.sent_time"
     PICTURE_FILL_VENDOR_KEY = "qqimg_fill"
     """Set by the QQ image middleware on a picture that was missing when its message was sent."""
     FORUM_CHAT_CACHE_TTL = 3600
@@ -119,13 +122,44 @@ class SlaveMessageProcessor(LocaleMixin):
         seconds = (msg.vendor_specific or {}).get(cls.SOURCE_TIME_VENDOR_KEY)
         return datetime.datetime.fromtimestamp(seconds) if seconds else None
 
+    @classmethod
+    def _run_time(cls, msg: Message) -> int | None:
+        """When the picture was sent, if the slave gives it: the sender's pictures shortly after it join its message."""
+        if msg.edit or msg.commands or msg.type not in (MsgType.Image, MsgType.Animation) or qq_sticker.is_marked(msg):
+            return None
+        return (msg.vendor_specific or {}).get(cls.SENT_TIME_VENDOR_KEY)
+
     def _repeat_image(self, aggregation, key, msg: Message, msg_template: str, digest: bytes,
                       silent: bool) -> bool:
         """Join the picture as "(+1)" to the same picture just sent in this chat, if there is one."""
         source = ETMMsg.from_efbmsg(msg, self.chat_manager)
         source.type, source.text, source.mime = MsgType.Text, "(+1)", None
-        return aggregation.repeat(key, digest, make_source_member(
-            source, source_time=self._source_time(msg), display_prefix=msg_template.removesuffix(":")), silent=silent)
+        member = make_source_member(
+            source, source_time=self._source_time(msg), display_prefix=msg_template.removesuffix(":"))
+        sent_time = self._run_time(msg)
+        if sent_time is not None:
+            member["sent_time"] = sent_time
+        return aggregation.repeat(key, digest, member, silent=silent)
+
+    def _join_run(self, aggregation, key, msg: Message, msg_template: str, digest: bytes | None, silent: bool) -> bool:
+        """Add the picture to the message with the pictures its sender posted just before, if there is one.
+
+        The user's own private picture with the ID of an older one is saved as the newer of the two, also on its own.
+        """
+        sent_time = self._run_time(msg)
+        if sent_time is None or not msg.file:
+            return False
+        if not aggregation.in_run(key, str(utils.chat_id_to_str(chat=msg.author)), sent_time):
+            older = isinstance(msg.author, SelfChatMember) and self.db.resolve_source_member(
+                key[0], str(msg.uid), str(key[1]), key[2])
+            if not older or not older[1]:
+                return False
+        member = self._new_part(key, msg, msg_template)
+        joined = aggregation.join_run(key, [member], silent=silent, digest=digest) or (
+            member["source_revision"] > 1 and aggregation.send_parts(key, [member], silent=silent, digest=digest) > 0)
+        if not joined:  # The run ended meanwhile.
+            aggregation.drop_file(member, {})
+        return joined
 
     def _claim_pending_slave_message(self, key: Tuple[str, str]) -> bool:
         with self._pending_slave_messages_lock:
@@ -157,7 +191,8 @@ class SlaveMessageProcessor(LocaleMixin):
         def content(msg_type: str, text: str | None, attributes) -> tuple:
             return msg_type, text or "", getattr(attributes, "url", None)
 
-        own_part = message_part(msg) and isinstance(msg.chat, PrivateChat) and isinstance(msg.author, SelfChatMember)
+        own_part = ((message_part(msg) or self._run_time(msg) is not None)
+                    and isinstance(msg.chat, PrivateChat) and isinstance(msg.author, SelfChatMember))
         digest = self._file_digest(msg) if own_part else None
 
         def in_container(row) -> bool:
@@ -401,18 +436,27 @@ class SlaveMessageProcessor(LocaleMixin):
                     return msg
                 # It cannot be in a message with others, so it follows those before it.
                 self._send_parts(whole)
+            elif not sticker and self._join_run(aggregation, key, msg, msg_template, digest, silent):
+                assert msg.file is not None
+                msg.file.close()
+                self._release_pending_slave_message(dedupe_key)
+                return msg
 
             with self._timed_phase(xid, "Dispatch"):
                 key = (slave_origin_uid, int(tg_dest), str(thread_id) if thread_id is not None else None)
-                if (not msg.edit
-                        and (self.flag("text_aggregation") or key in aggregation.streams)):
+                sent_time = None if part else self._run_time(msg)
+                if (not msg.edit and (self.flag("text_aggregation") or key in aggregation.streams
+                                      or sent_time is not None)):
                     with aggregation.independent(key):
                         aggregation.close_source_routes(key)
                         if msg.type in (MsgType.Image, MsgType.Animation) and not msg.commands:
-                            aggregation.follow_image(key, make_source_member(
+                            member = make_source_member(
                                 ETMMsg.from_efbmsg(msg, self.chat_manager), source_time=self._source_time(msg),
-                                display_prefix=msg_template.removesuffix(":")), digest,
-                                lead=msg.type == MsgType.Image and not sticker)
+                                display_prefix=msg_template.removesuffix(":"))
+                            if sent_time is not None:
+                                member["sent_time"], member["digest"] = sent_time, digest or self._file_digest(msg)
+                            aggregation.follow_image(key, member, digest, lead=not sticker and (
+                                msg.type == MsgType.Image or sent_time is not None))
                         self.dispatch_message(msg, msg_template, old_msg_id, tg_dest, thread_id, silent,
                                               dedupe_key=dedupe_key)
                 else:
@@ -453,11 +497,7 @@ class SlaveMessageProcessor(LocaleMixin):
     def _collect_part(self, whole: tuple[str, object], key: tuple[str, int, str | None], msg: Message,
                       msg_template: str, silent: bool):
         """Keep a part until the last one of its source message comes, to send them as one Telegram message."""
-        identity = key[0], str(msg.uid)
-        # QQ reuses the IDs of the user's own private messages.
-        resolved = self.db.resolve_source_member(*identity, str(key[1]), key[2])
-        revision = resolved[1]["source_revision"] + 1 if resolved and resolved[1] else 1
-        member = self._part_member(msg, msg_template, source_time=self._source_time(msg), source_revision=revision)
+        member = self._new_part(key, msg, msg_template)
         if msg.file:
             msg.file.close()
         with self._collected_parts_lock:
@@ -470,6 +510,16 @@ class SlaveMessageProcessor(LocaleMixin):
             collected.parts.append((msg, msg_template, member))
             collected.silent = collected.silent and silent
             collected.digest = member.get("digest")
+
+    def _new_part(self, key: tuple[str, int, str | None], msg: Message, msg_template: str) -> SourceMember:
+        # QQ reuses the IDs of the user's own private messages.
+        resolved = self.db.resolve_source_member(key[0], str(msg.uid), str(key[1]), key[2])
+        revision = resolved[1]["source_revision"] + 1 if resolved and resolved[1] else 1
+        member = self._part_member(msg, msg_template, source_time=self._source_time(msg), source_revision=revision)
+        sent_time = (msg.vendor_specific or {}).get(self.SENT_TIME_VENDOR_KEY)
+        if sent_time is not None:
+            member["sent_time"] = sent_time
+        return member
 
     def _part_member(self, msg: Message, msg_template: str, **saved) -> SourceMember:
         """The source member for a part, with its file stored for the queue."""
@@ -550,8 +600,9 @@ class SlaveMessageProcessor(LocaleMixin):
         while parts:
             size = len(parts)
             try:
-                size = aggregation.send_parts(key, [member for _, _, member in parts],
-                                              silent=collected.silent, digest=collected.digest)
+                members = [member for _, _, member in parts]
+                if not aggregation.join_run(key, members, silent=collected.silent, digest=collected.digest):
+                    size = aggregation.send_parts(key, members, silent=collected.silent, digest=collected.digest)
                 if not size:
                     size = 1
                     msg, msg_template, member = parts[0]
@@ -592,7 +643,8 @@ class SlaveMessageProcessor(LocaleMixin):
         if aggregate:
             member = next(child for child in aggregate["children"] if member_identity(child) == identity)
             source = member_message(member)
-            if source.type != MsgType.Text or message_part(source):
+            if (source.type != MsgType.Text or message_part(source)
+                    or log.msg_type != MsgType.Text.name and not aggregate.get("caption")):
                 return False
         elif log.msg_type != MsgType.Text.name and not log.filled:
             return False
@@ -664,9 +716,13 @@ class SlaveMessageProcessor(LocaleMixin):
         with aggregation.scheduler._lock:
             log, previous, predecessor = aggregation.source_state(key, (key[0], str(msg.uid)))
             if previous is None:
+                aggregation.keep_photo(key, (key[0], str(msg.uid)))
                 return False
-            in_place = bool(message_part(member_message(previous)) and (msg.type == MsgType.Text or (
-                msg.edit_media and msg.file and msg.type in (MsgType.Image, MsgType.Animation, MsgType.Video))))
+            before = member_message(previous)
+            in_place = bool((message_part(before) or shown_media(previous, before)
+                             or (msg.vendor_specific or {}).get(self.PICTURE_FILL_VENDOR_KEY))
+                            and (msg.type == MsgType.Text or (msg.edit_media and msg.file and msg.type in (
+                                MsgType.Image, MsgType.Animation, MsgType.Video))))
             if in_place:
                 member = self._edited_part(previous, msg, msg_template)
             else:
@@ -698,6 +754,11 @@ class SlaveMessageProcessor(LocaleMixin):
                     if aggregation.fits(children, confirmed=initial["aggregate"]):
                         aggregation.queue_deferred_update(key, member, predecessor)
                         return True
+                elif pending and pending["kind"] == ContextKind.MEMBER_UPDATE:
+                    # The message with the picture is tried again, and an earlier change waits for it.
+                    aggregation.queue_deferred_update(key, member, predecessor)
+                    return True
+            aggregation.drop_file(member, previous)
             member.pop("media", None)
             old_id = None
             canonical_old_id = None
@@ -2120,8 +2181,14 @@ class SlaveMessageProcessor(LocaleMixin):
             _, (target, topic) = self.get_slave_msg_dest(source_msg)
             resolved = self.db.resolve_source_member(slave_origin_uid, str(status.msg_id), str(target),
                                                      str(topic) if topic is not None else None)
-            if resolved is None or resolved[0].aggregate:
+            if resolved is None or target is None:
+                return
+            if resolved[0].aggregate:
                 # Container reactions have no single source author; member sync is deferred.
+                self.db.save_photo_reactions(resolved[0].master_msg_id, status.reactions)
+                self.bot.live_aggregation.keep_photo(
+                    (slave_origin_uid, int(target), str(topic) if topic is not None else None),
+                    (slave_origin_uid, str(status.msg_id)))
                 return
             old_msg_db = resolved[0]
         old_msg: ETMMsg = old_msg_db.build_etm_msg(chat_manager=self.chat_manager)
@@ -2161,6 +2228,8 @@ class SlaveMessageProcessor(LocaleMixin):
             )
             return
 
+        aggregation.keep_photo((str(slave_origin_uid), int(tg_dest), str(thread_id) if thread_id is not None else None),
+                               (str(slave_origin_uid), str(status.msg_id)))
         try:
             self.dispatch_message(old_msg, msg_template, (chat_id, msg_id), tg_dest, thread_id)
         except telegram.error.BadRequest as error:

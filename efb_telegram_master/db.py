@@ -43,7 +43,7 @@ from typing_extensions import TypedDict
 from ehforwarderbot import Message as EFBMessage
 from ehforwarderbot import utils, Channel, coordinator, MsgType
 from ehforwarderbot.message import Substitutions, MessageCommands, MessageAttribute
-from ehforwarderbot.types import ModuleID, ChatID, MessageID, ReactionName
+from ehforwarderbot.types import ModuleID, ChatID, MessageID, ReactionName, Reactions
 from .chat_object_cache import ChatObjectCacheManager
 from .message import ETMMsg
 from .msg_type import TGMsgType
@@ -1107,11 +1107,15 @@ class DatabaseManager:
 
     @observe_database_method("finalize_aggregate_message")
     def finalize_aggregate_message(self, master_message: Message, aggregate: AggregatePayload,
-                                   sender_bot_id: Optional[str] = None) -> MsgLog:
+                                   sender_bot_id: Optional[str] = None, *,
+                                   replaces: str | None = None, keep_replaced: bool = False) -> MsgLog:
         """Apply a durable receipt and its member mappings in one transaction.
 
         Presentation is the confirmed request snapshot. Newer source routing
         survives an older snapshot, including a replacement confirmed elsewhere.
+        ``replaces`` is the ID of the message this one takes the place of: only its
+        member entry stays, which leads from its ID to this message. With ``keep_replaced``
+        that message stays in the chat, and changes of its members go to this one.
         """
         if aggregate["format_version"] != 1 or not aggregate["children"]:
             raise ValueError("A live aggregate requires format 1 and real source members.")
@@ -1171,6 +1175,16 @@ class DatabaseManager:
                            for member in saved["children"] if member_identity(member) not in previous_members]
             if new_members:
                 MsgLogMember.insert_many(new_members).on_conflict_ignore().execute()
+            kept = self._locked_message_log(replaces) if replaces and keep_replaced else None
+            if kept and kept.aggregate:
+                misc = kept._misc()
+                for member in misc["aggregate"]["children"]:
+                    member.update(status=MemberStatus.REDIRECTED, replacement_master_msg_id=master_id)
+                kept.pickle = pickle.dumps(misc, protocol=5)
+                kept.save(only=[MsgLog.pickle])
+            elif replaces and not keep_replaced:
+                self._add_member_mapping(replaces, first)
+                MsgLog.delete().where(MsgLog.master_msg_id == replaces).execute()
             return row
 
     @observe_database_method("finalize_source_message")
@@ -1252,6 +1266,17 @@ class DatabaseManager:
             row.save(only=[MsgLog.pickle, MsgLog.msg_type, MsgLog.media_type, MsgLog.file_id, MsgLog.file_unique_id,
                            MsgLog.mime, MsgLog.sender_bot_id])
 
+    @observe_database_method("save_photo_reactions")
+    def save_photo_reactions(self, master_msg_id: str, reactions: Reactions) -> None:
+        """Save the reactions to a photo that others joined, for which it stays in the chat."""
+        with database.atomic(*(() if isinstance(database.obj, PostgresqlDatabase) else ("IMMEDIATE",))):
+            row = self._locked_message_log(master_msg_id)
+            if row and row.aggregate and row.aggregate.get("caption"):
+                row.pickle = pickle.dumps({**row._misc(), "reactions": {
+                    name: tuple(chat_id_to_str(chat=member) for member in members)
+                    for name, members in reactions.items() if members}}, protocol=5)
+                row.save(only=[MsgLog.pickle])
+
     @observe_database_method("get_container_members")
     def get_container_members(self, master_msg_id: str) -> List[SourceMember]:
         row = self.get_msg_log(master_msg_id=master_msg_id)
@@ -1324,7 +1349,8 @@ class DatabaseManager:
             slave_msg_id: Slave message identifier in string
             slave_origin_uid: Slave chat identifier in string
             include_managed_alt: Resolve an independent source output's actual
-                alternate Telegram ID when its canonical ID does not match.
+                alternate Telegram ID when its canonical ID does not match, and
+                the ID of a photo to the message that took its place.
 
         Returns:
             Optional[MsgLog]: The queried entry, None if not exist.
@@ -1344,7 +1370,10 @@ class DatabaseManager:
                         .order_by(MsgLog.time.desc(nulls="LAST")):
                     if alternate.source_member is not None:
                         return alternate
-                return None
+                replaced = MsgLogMember.get_or_none(MsgLogMember.master_msg_id == master_msg_id)
+                chat_id = master_msg_id.rsplit(".", 1)[0]
+                return next((row for row in self.get_source_message_logs(replaced.slave_origin_uid, replaced.slave_message_id)
+                             if row.aggregate and row.master_msg_id.rsplit(".", 1)[0] == chat_id), None) if replaced else None
             else:
                 return MsgLog.select().where((MsgLog.slave_message_id == slave_msg_id) &
                                              (MsgLog.slave_origin_uid == slave_origin_uid)
