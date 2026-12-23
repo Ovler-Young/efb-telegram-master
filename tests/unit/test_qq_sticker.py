@@ -39,11 +39,13 @@ MOCKS = Path(__file__).parent.parent / "mocks"
 needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed")
 
 
-def gif(frames, frame_ms, size=(64, 48)):
+def gif(frames, frame_ms, size=(64, 48), background=0):
     images = [Image.new("RGB", size, (index * 10 % 256, 0, 0)) for index in range(frames)]
     out = io.BytesIO()
-    images[0].save(out, "GIF", save_all=True, append_images=images[1:], duration=frame_ms, loop=0)
-    return out.getvalue()
+    images[0].save(out, "GIF", save_all=True, append_images=images[1:], duration=frame_ms, loop=0, disposal=2)
+    content = bytearray(out.getvalue())
+    content[11] = background  # the background color index
+    return bytes(content)
 
 
 def test_a_still_picture_becomes_a_webp_with_a_512_pixel_side():
@@ -54,16 +56,19 @@ def test_a_still_picture_becomes_a_webp_with_a_512_pixel_side():
 
 
 @needs_ffmpeg
-@pytest.mark.parametrize("frames, frame_ms", [(10, 60), (32, 100)])  # 0.6 s, and 3.2 s played faster
-def test_an_animated_gif_becomes_a_short_small_webm(frames, frame_ms):
-    sticker_format, content, filename = make_sticker(gif(frames, frame_ms))
+@pytest.mark.parametrize("frames, frame_ms, background", [
+    (10, 60, 0), (32, 100, 0),  # 0.6 s, and 3.2 s played faster
+    (10, 60, 255)])  # a background color outside the palette
+def test_an_animated_gif_becomes_a_short_small_webm(frames, frame_ms, background):
+    sticker_format, content, filename = make_sticker(gif(frames, frame_ms, background=background))
     assert (sticker_format, filename) == ("video", "sticker.webm")
     assert content[:4] == b"\x1a\x45\xdf\xa3" and len(content) <= 256 * 1024
 
 
-def test_an_animation_too_long_to_speed_up_stays_a_picture():
-    with pytest.raises(NotConvertible):
-        make_sticker(gif(50, 100))
+@pytest.mark.parametrize("background", [0, 255])
+def test_an_animation_too_long_to_speed_up_stays_a_picture(background):
+    with pytest.raises(NotConvertible, match="animation of 5.00 s is too long"):
+        make_sticker(gif(50, 100, background=background))
 
 
 class FakeStickerBot:
