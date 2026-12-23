@@ -58,9 +58,10 @@ def processor(manager):
     return result
 
 
-def remove(handler, uid):
+def remove(handler, uid, *, names_author=False):
     message = source(uid)
-    message.author = None
+    if not names_author:
+        message.author = None
     handler.send_status(MessageRemoval(Mock(spec=Channel), Mock(spec=Channel), message))
 
 

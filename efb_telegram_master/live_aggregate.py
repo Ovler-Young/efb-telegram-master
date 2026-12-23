@@ -1072,14 +1072,14 @@ class LiveTextAggregation:
                     previous.update(copy.deepcopy(candidate))
         return children
 
-    def queue_deferred_update(self, key, member, predecessor):
+    def queue_deferred_update(self, key, member, predecessor, *, sender="__main__", mode="eventual"):
         """Save an edit of a first-send member until its parent has a real receipt."""
         with self.scheduler._lock:
             context = dict(format_version=1, kind=ContextKind.MEMBER_UPDATE, key=tuple(key), container_id=None,
                            updates=[member], members=[], due=time.time(), appendable=False,
                            generation=-1, recent=[], last_new=0, silent=False)
             request = QueueRequest("edit_message_text", (), {"chat_id": key[1], "message_id": 0, "text": "",
-                                   "_required_sender_bot_id": "__main__"},
+                                   "_required_sender_bot_id": sender, "_send_mode": mode},
                                    encode_aggregation(context), predecessor_id=predecessor)
             row_id, _ = self.queue.enqueue_many([request], self.manager._queue_operation)
             self.scheduler.wake_event.set()

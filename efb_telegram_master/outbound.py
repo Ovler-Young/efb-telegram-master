@@ -2156,9 +2156,10 @@ class OutboundQueue:
             ).fetchone()
         return decode_aggregation(row[0]) if row else None
 
-    def single_sources(self) -> dict[int, tuple[str, str]]:
+    def single_sources(self, *, low_only: bool = False) -> dict[int, tuple[str, str]]:
         """Chat and message ID of each stored row that is going to deliver one slave message on its own.
 
+        ``low_only`` leaves out the rows that others wait for.
         Messages with buttons are left out: different requests to join a QQ group share an ID.
         """
         from .queued_log import decode, decode_aggregation
@@ -2166,7 +2167,7 @@ class OutboundQueue:
         with self._lock:
             rows = self.connection.execute(
                 "SELECT id, log_context, delivery_state, delivery_hold FROM outbound_queue "
-                "WHERE log_context IS NOT NULL").fetchall()
+                "WHERE log_context IS NOT NULL" + (" AND priority < 0" if low_only else "")).fetchall()
         sources = {}
         for row_id, payload, state, hold in rows:
             try:

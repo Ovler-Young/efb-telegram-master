@@ -537,6 +537,18 @@ as a sticker, still or GIF, and a file or video of 100 MB or more
 * is retried, sent once more and held like a row of priority 0. But after a lost answer
   only the row waits for a minute; its sender goes on with the chat's other messages.
 
+What arrives for such a message before it is out:
+
+* A recall withdraws a row that waits. For a row being sent, it is queued behind it as an
+  edit that marks the message as removed once it is out, also after a restart. If the row
+  ends held, the edit is held too (`aggregation_failed`).
+* An edit that brings its file takes the place of a row that waits. An edit without a file
+  or of a row being sent is lost, with `This message is still being sent, so an edit of it
+  is lost.` in the log.
+* A reply is sent at once and quotes nothing in Telegram.
+* A reaction is lost if the message is not out within 2 seconds, with `Trying to update
+  reactions of message, but message is not found in database.` in the log.
+
 The table of an earlier version refuses -1. It is changed once, without a change to its
 rows: on PostgreSQL at database startup, with one `ALTER TABLE` that waits at most 3
 seconds for the table (if a reader such as `pg_dump` keeps it longer, the startup fails

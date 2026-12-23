@@ -625,6 +625,7 @@ def test_slave_message_image_edits_remote_image_url_media():
 def build_media_edit_processor() -> SlaveMessageProcessor:
     processor = build_duplicate_test_processor()
     processor._aggregate_source_edit = Mock(return_value=False)
+    processor.bot._outbound_queue = SimpleNamespace(single_sources=lambda low_only: {})
     return processor
 
 

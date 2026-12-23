@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from ehforwarderbot import MsgType
 from PIL import Image
 from telegram import Chat, Message, Sticker, StickerSet
 from telegram.error import BadRequest, Forbidden, RetryAfter, TimedOut
@@ -377,12 +378,13 @@ def test_gifs_that_come_while_one_is_being_made_are_stickers_and_no_line_stands_
 def test_no_message_waits_for_a_gif_being_made(stickers, making):
     manager = stickers.manager
     send_images(manager, stickers.handler, ("gif", "Alice", "animation_0.gif"), drain=False)
-    send_text(stickers, "behind the GIF")
+    send_text(stickers, "「Alice：[Image]」\n- - - - -\nbehind the GIF")  # a QQ reply to the GIF
     stickers.handler.get_slave_msg_dest = lambda msg: ("Alice:", (-200, None))
     send_private_text(manager, stickers.handler, "another chat")
     complete(manager)
     complete(manager)
     assert [call[:2] for call in manager.transport.calls] == [("send_message", -100), ("send_message", -200)]
+    assert "「Alice：[Image]」" in manager.transport.calls[0][2]
     manager._outbound_scheduler.dispatch_once()
     assert not manager._outbound_scheduler.in_flight
     manager._outbound_scheduler.wake_event.clear()
@@ -433,17 +435,80 @@ def test_a_gif_still_being_made_at_a_restart_is_sent_once_as_a_sticker(
     manager.channel.qq_stickers.stop()
 
 
+@pytest.mark.parametrize("names_author, restarted", [(False, False), (True, False), (False, True)])  # QQ names none
 @pytest.mark.parametrize("aggregation", [True, False])
-def test_a_gif_recalled_while_it_is_being_made_is_not_sent(stickers, making, aggregation):
+def test_a_gif_recalled_while_it_is_being_made_is_not_sent(
+        stickers, making, make_queue, aggregation, names_author, restarted):
     manager = stickers.manager
     manager.channel.flag.config["text_aggregation"] = aggregation
     send_images(manager, stickers.handler, ("gif", "Alice", "animation_0.gif"), drain=False)
-    remove(stickers.handler, "gif")
+    if restarted:
+        restart(manager, make_queue=make_queue)
+    remove(stickers.handler, "gif", names_author=names_author)
     making.set()
     assert finish(stickers) == []
     assert not list(manager._outbound_queue.media_dir.iterdir())
     assert not stickers.handler._pending_slave_messages
     assert send(stickers, ("later", "Bob", "animation_0.gif")) == ["send_sticker"]
+
+
+def submit(manager):
+    """Send the next row, but leave Telegram's answer to it unread."""
+    scheduler = manager._outbound_scheduler
+    scheduler.dispatch_once()
+    [submitted] = scheduler.in_flight.values()
+    submitted.future.result(timeout=2)
+
+
+@pytest.mark.parametrize("sender", [None, "700"])
+@pytest.mark.parametrize("aggregation, restarted", [(True, False), (False, False), (True, True)])
+def test_a_sticker_recalled_while_it_is_being_sent_says_so_once_it_is_out(
+        stickers, monkeypatch, make_queue, caplog, aggregation, restarted, sender):
+    mark_images(monkeypatch)
+    manager, senders = stickers.manager, []
+    manager.channel.flag.config["text_aggregation"] = aggregation
+    manager.sender_id = sender
+    manager.record_queued_success = lambda row, result, selection: senders.append(selection.sender_bot_id)
+    send_images(manager, stickers.handler, ("still", "Alice", "A.png"), drain=False)
+    stickers.handler.get_slave_msg_dest = lambda msg: ("Alice:", (-100, None))  # the queue keeps no names
+    submit(manager)
+    for _ in range(2):  # the second one changes nothing
+        remove(stickers.handler, "still")
+    # A later sticker waits only for rows that are not low.
+    assert manager._outbound_queue.connection.execute(
+        "SELECT COUNT(*) FROM outbound_queue WHERE priority >= 0").fetchone()[0] == 0
+    if restarted:
+        restart(manager, make_queue=make_queue)  # a sticker whose answer was not read is sent once more
+    else:
+        manager._outbound_scheduler.harvest_completed()
+    drain(manager)
+    assert [call[0] for call in manager.transport.calls] == [
+        "send_sticker"] * (1 + restarted) + ["edit_message_reply_markup"]
+    assert [row[0].text for row in manager.transport.calls[-1][2].inline_keyboard] == ["Alice:", "[message removed]"]
+    assert senders == [sender, sender]
+    assert "discarded" not in caplog.text
+    [log] = MsgLog.select()
+    assert log.source_member["status"] == "removed"
+
+
+@pytest.mark.parametrize("being_sent", [False, True])
+def test_an_edit_of_a_sticker_that_is_not_out_yet_sends_no_second_message(stickers, monkeypatch, caplog, being_sent):
+    mark_images(monkeypatch)
+    manager = stickers.manager
+    send_images(manager, stickers.handler, ("still", "Alice", "A.png"), drain=False)
+    if being_sent:
+        submit(manager)
+    with (MOCKS / "A.png").open("rb") as file:
+        message = source("still", "changed")
+        message.chat.members.append(message.author)
+        message.type, message.file, message.path = MsgType.Image, file, Path(file.name)
+        message.mime, message.filename = "image/png", "A.png"
+        message.edit = message.edit_media = True
+        stickers.handler.send_message(message)
+    manager._outbound_scheduler.harvest_completed()
+    drain(manager)
+    assert [call[0] for call in manager.transport.calls] == ["send_sticker" if being_sent else "send_photo"]
+    assert ("is still being sent" in caplog.text) == being_sent
 
 
 @pytest.mark.parametrize("fails", [False, True])

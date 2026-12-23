@@ -70,6 +70,7 @@ from .outbound import (
     QueuePersistenceError,
     InvalidTelegramResponseError,
     QueueRequest,
+    QueuedCall,
     RequiredSenderUnavailableError,
     SchedulerStoppedError,
     SenderSelection,
@@ -2090,16 +2091,31 @@ class TelegramBotManager(LocaleMixin):
         finally:
             file.seek(0)  # the picture may still be sent
 
-    def withdraw_queued_message(self, identity: tuple[str, str]) -> Optional['ETMMsg']:
+    def _queued_message(self, row) -> ETMMsg:
+        """The slave message that a row delivers on its own."""
+        from .queued_log import decode_aggregation
+        assert row.log_context is not None
+        context = decode_aggregation(row.log_context)
+        return self._decode_queued_log_context(context["legacy_context"] if context else row.log_context)[0]
+
+    def low_send_in_flight(self, identity: tuple[str, str]) -> tuple[QueuedCall, str | None, ETMMsg] | None:
+        """The low row that is sending the slave message ``(chat, message ID)`` now, its bot and the message."""
+        with self._outbound_scheduler._lock:
+            for row_id, source in self._outbound_queue.single_sources(low_only=True).items():
+                submitted = self._outbound_scheduler.in_flight.get(row_id)
+                if submitted and source == identity:
+                    return submitted.row, submitted.selection.sender_bot_id, self._queued_message(submitted.row)
+        return None
+
+    def withdraw_queued_message(self, identity: tuple[str, str], *, low_only: bool = False) -> Optional['ETMMsg']:
         """Delete the queued send of the slave message ``(chat, message ID)``, unless it is sent already.
 
         Returns this message if its send was deleted.
         """
-        from .queued_log import decode_aggregation
         withdrawn = None
         queue, scheduler = self._outbound_queue, self._outbound_scheduler
         with scheduler._lock:
-            for row_id, source in queue.single_sources().items():
+            for row_id, source in queue.single_sources(low_only=low_only).items():
                 if source != identity or row_id in scheduler.in_flight:
                     continue
                 try:
@@ -2110,9 +2126,7 @@ class TelegramBotManager(LocaleMixin):
                 queue.cleanup_payload_media(row.payload)
                 self.reopen_aggregation(row)
                 self.finish_discarded_delivery(row)
-                assert row.log_context is not None
-                context = decode_aggregation(row.log_context)
-                withdrawn, _ = self._decode_queued_log_context(context["legacy_context"] if context else row.log_context)
+                withdrawn = self._queued_message(row)
             scheduler.wake_event.set()
         return withdrawn
 
