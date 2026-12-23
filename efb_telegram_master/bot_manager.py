@@ -42,7 +42,7 @@ from .bot_pool import BotPool
 from .custom_emoji import AuthorEmojiHeader, DatedHeader, strip_custom_emoji_tag
 from .delivery_states import OPERATOR_HOLD, Event, classify, next_state
 from .locale_mixin import LocaleMixin
-from .msg_type import get_msg_type
+from .msg_type import TGMsgType, get_msg_type
 from .outbound import (
     HISTORY_REPLAY_KEY,
     NothingPostedError,
@@ -417,6 +417,10 @@ class TelegramBotManager(LocaleMixin):
     UNCONFIRMED_SEND_COOLDOWN_SECONDS = 60.0
     # Low rows leave each bot this many of its sends in a chat for the other rows.
     LOW_ROW_SPARE_SENDS = 6
+    # A wait of at most this on a GIF is no limit: the Bot API server tried for about 90 s, and Telegram failed each
+    # time. The bot's next GIFs often fail too, so the other bots in a chat come first for GIFs for a while.
+    GIF_FAILED_WAIT_SECONDS = 8.0
+    GIF_LAST_CHOICE_SECONDS = 600.0
     _bot_chat_state_lock_initialization_lock = threading.Lock()
 
     # Type declarations for instance attributes assigned in __init__
@@ -578,6 +582,7 @@ class TelegramBotManager(LocaleMixin):
         self._bot_chat_state_lock = threading.Lock()
         # A flood wait on GIFs is kept under (bot, "gif"), for every chat; any other one under (bot, chat).
         self._bot_chat_disabled_until: dict[tuple, float] = {}
+        self._gif_last_choice_until: dict[str | None, float] = {}
         self._membership_failure_affinities: dict[BotChatKey, set[str]] = {}
         self._retry_after_report_at: dict[tuple[str, str, str], float] = {}
         self._queued_completion_callbacks: dict[int, Optional[Callable[[], None]]] = {}
@@ -1546,7 +1551,12 @@ class TelegramBotManager(LocaleMixin):
                     candidates.append((affinity_rank, str(auxiliary.bot_id), selection, deadline))
         selectable = [candidate for candidate in candidates if candidate[3] <= now]
         if selectable:
-            _rank, _bot_id, selection, _deadline = min(selectable, key=lambda candidate: candidate[:2])
+            with self._get_bot_chat_state_lock():
+                last = {bot_id for bot_id, until in self._gif_last_choice_until.items() if until > now}
+            if last and (row.priority < 0 or not (gif or self._is_new_message_with_gif(row))):
+                last.clear()
+            _rank, _bot_id, selection, _deadline = min(
+                selectable, key=lambda candidate: (candidate[2].sender_bot_id in last, *candidate[:2]))
             return SenderSelectionResult(selection=selection)
         if membership_retry_at is not None:
             return SenderSelectionResult(retry_at=membership_retry_at)
@@ -1554,6 +1564,14 @@ class TelegramBotManager(LocaleMixin):
         if retry_deadlines:
             return SenderSelectionResult(retry_at=min(retry_deadlines))
         return SenderSelectionResult(retry_at=now + self.MEMBERSHIP_RECHECK_SECONDS)
+
+    def _is_new_message_with_gif(self, row) -> bool:
+        """Whether the row is a combined message with GIFs that does not join a message its bot sent before."""
+        from .queued_log import decode_aggregation
+        payload = None if row.log_context is None else self._outbound_queue.aggregation_context(row.id)
+        context = decode_aggregation(payload) if payload else None
+        return (context is not None and context["kind"] == ContextKind.LOGICAL and not context.get("base")
+                and any("media" in member and member["media"][0] == TGMsgType.Animation for member in context["members"]))
 
     @staticmethod
     def _retry_after_key(sender_bot_id: Optional[str], chat_id: int, gif: bool) -> tuple:
@@ -1569,6 +1587,9 @@ class TelegramBotManager(LocaleMixin):
         with self._get_bot_chat_state_lock():
             # GIFs of all chats share one wait, which a shorter one from another chat must not end.
             self._bot_chat_disabled_until[key] = max(self._bot_chat_disabled_until.get(key, 0.0), retry_at)
+            now = time.monotonic()
+            if gif and retry_at <= now + self.GIF_FAILED_WAIT_SECONDS:
+                self._gif_last_choice_until[selection.sender_bot_id] = now + self.GIF_LAST_CHOICE_SECONDS
 
     def _select_available_sender(
         self, selection: SenderSelection, chat_id: int, now: float, gif: bool, spare: int

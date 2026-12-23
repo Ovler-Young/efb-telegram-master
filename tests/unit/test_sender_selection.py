@@ -331,3 +331,38 @@ def test_animation_row_with_retry_after_goes_to_a_free_auxiliary_sender(monkeypa
     result = manager.select_sender(task, _now())
     assert result.selection is not None
     assert result.selection.sender_bot_id == "10"
+
+
+@pytest.mark.parametrize("wait, later, row, other, sender", [
+    (8, 8, {}, {}, "10"),
+    (8, 600, {}, {}, None),
+    (9, 9, {}, {}, None),
+    (8, 8, {}, {"membership": False}, None),
+    (8, 8, {}, {"delay": 5.0}, None),
+    (8, 8, {"required_sender_bot_id": "__main__"}, {}, None),
+    (8, 8, {"operation": "send_photo"}, {}, None),
+    (8, 8, {"operation": "send_message"}, {}, None),
+], ids=["next-gif", "ten-minutes-later", "limit", "alone-in-the-chat", "other-bot-busy", "reply", "photo", "text"])
+def test_a_failed_gif_makes_the_bot_the_last_choice_for_gifs(
+    monkeypatch: pytest.MonkeyPatch, wait: int, later: int, row: dict, other: dict, sender: str | None,
+) -> None:
+    manager = _manager(_auxiliary(10, **other))
+    monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", _now)
+    gif = {"operation": "send_animation"}
+
+    manager.record_queued_failure(_task(**gif), telegram.error.RetryAfter(wait), SenderSelection(manager._bot, None))
+
+    selection = manager.select_sender(_task(row_id=2, chat_id=200, **{**gif, **row}), _now() + later).selection
+    assert selection is not None and selection.sender_bot_id == sender
+
+
+def test_a_failed_gif_moves_gifs_away_from_the_preferred_bot_but_no_low_ones(monkeypatch: pytest.MonkeyPatch) -> None:
+    auxiliary = _auxiliary(10)
+    manager = _manager(auxiliary)
+    manager.bot_pool.record_successful_auxiliary_send("slave", 10)
+    monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", _now)
+    gif, low = (_task(operation="send_animation", slave_id="slave", priority=priority) for priority in (0, -1))
+
+    manager.record_queued_failure(gif, telegram.error.RetryAfter(8), SenderSelection(auxiliary.bot, "10"))
+
+    assert [manager.select_sender(row, _now() + 8).selection.sender_bot_id for row in (gif, low)] == [None, "10"]

@@ -51,6 +51,7 @@ def bare_manager():
     manager = object.__new__(TelegramBotManager)
     manager._transfer_min_mbps = None
     manager._retry_after_report_at = {}
+    manager._gif_last_choice_until = {}
     manager._queued_completion_callbacks = {}
     manager._queued_db_log_context_lock = threading.Lock()
     manager.live_aggregation = idle_live_aggregation()

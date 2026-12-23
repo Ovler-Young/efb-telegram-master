@@ -103,6 +103,7 @@ def runtime(tmp_path, monkeypatch, make_queue):
     manager.sender_id = None
     manager._transfer_min_mbps = None
     manager._retry_after_report_at = {}
+    manager._gif_last_choice_until = {}
     manager.bot_pool = None
     manager._bot_chat_state_lock = threading.Lock()
     manager._bot_chat_disabled_until = {}

@@ -12,12 +12,15 @@ from tests.unit.test_delivery_uncertainty import ImmediateExecutor, delivered_me
 from tests.unit.test_live_aggregate_runtime import runtime  # noqa: F401
 from tests.unit.test_live_aggregate_source import processor, restart
 from tests.unit.test_message_parts import send, shown  # noqa: F401
+from tests.unit.test_picture_runs import SENT_TIME, post
 from tests.unit.test_sender_selection import Limiter, _auxiliary
 from tests.unit.test_unconfirmed_edits import _run
 
 
 class Bot:
     """Telegram takes GIFs from it after ``wait_ends``; a refused try does not move that time."""
+
+    edit_message_text = None  # An edit that adds GIFs goes through ``do_api_request``.
 
     def __init__(self, name, wait_ends, telegram, calls):
         self.name, self.wait_ends, self.telegram, self.calls = name, wait_ends, telegram, calls
@@ -111,3 +114,40 @@ def test_a_gif_in_another_chat_goes_to_a_bot_that_does_not_wait_for_gifs(runtime
     queue(runtime, "send_message", chat_id=-200, text="its next text")
     _run(runtime, 6)
     assert calls[2:] == [("10", "gif"), ("main", "text")]
+
+
+@pytest.mark.parametrize("in_message", [False, True])
+def test_after_a_failed_gif_another_bot_sends_the_next_ones_for_ten_minutes(runtime, start, in_message):  # noqa: F811
+    clock, calls = start(1008, 0, 0)
+    slave_messages = processor(runtime)
+
+    def send_gif(uid, in_message):
+        calls.clear()
+        if in_message:
+            send(slave_messages, uid, "one", "a.gif", "b.gif")
+        else:
+            queue(runtime, "send_animation", chat_id=-200, animation=b"gif")
+        _run(runtime, 6)
+        return calls[:]
+
+    assert send_gif("m", in_message) == [("main", "refused"), ("10", "gif")]
+    clock.now = 1008.0
+    assert send_gif("n", True) == send_gif("", False) == [("10", "gif")]
+    clock.now = 1600.0
+    assert send_gif("o", True) == send_gif("", False) == [("main", "gif")]
+
+
+def test_a_gif_that_joins_a_message_keeps_the_bot_of_the_message(runtime, start, shown):  # noqa: F811
+    clock, calls = start(0, 0, 0)
+    slave_messages = processor(runtime)
+    send(slave_messages, "m", "one", "a.gif", "b.gif",
+         adapt=lambda message: message.vendor_specific.update({SENT_TIME: 1000}))
+    _run(runtime, 6)
+    runtime._bot.wait_ends = 1008
+    queue(runtime, "send_animation", chat_id=-200, animation=b"gif")
+    _run(runtime, 6)
+    clock.now = 1008.0
+    post(slave_messages, "n", 1, "c.gif")
+    _run(runtime, 6)
+    assert calls == [("main", "gif"), ("main", "refused"), ("10", "gif"), ("main", "gif")]
+    assert len(shown) == 1 and "[c.gif]" in shown[1]
