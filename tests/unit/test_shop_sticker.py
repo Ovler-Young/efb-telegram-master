@@ -41,6 +41,7 @@ class ShopBot(FakeStickerBot):
         self.titles = {}
         self.refused = b"no such file"
         self.add_errors = []
+        self.deleted_at = -math.inf
 
     def _check(self, files):
         if any(self.refused == one.sticker.input_file_content for one in files):
@@ -53,6 +54,8 @@ class ShopBot(FakeStickerBot):
 
     async def add_sticker_to_set(self, user_id, name, sticker):
         self._check([sticker])
+        if time.monotonic() - self.deleted_at < 0.05:  # a minute at Telegram
+            raise BadRequest("Stickerset_invalid")
         if self.add_errors:
             raise self.add_errors.pop()
         await super().add_sticker_to_set(user_id, name, sticker)
@@ -60,6 +63,7 @@ class ShopBot(FakeStickerBot):
     async def delete_sticker_set(self, name):
         self._write("delete_sticker_set")
         del self.sets[name]
+        self.deleted_at = time.monotonic()
 
 
 @pytest.fixture
@@ -218,6 +222,8 @@ def test_a_file_that_telegram_refuses_is_the_only_one_left_out(shop, monkeypatch
 @pytest.mark.parametrize("waits, saved", [(1, [None, 0, 1]), (2, [None, None, None])])
 def test_a_pack_that_was_left_incomplete_is_made_again_once(shop, monkeypatch, waits, saved):
     files = itertools.cycle([b"one", b"two", b"three"])
+    monkeypatch.setattr(shop_sticker, "PACK_INTERVAL", 0.1)
+    monkeypatch.setattr(qq_sticker, "WRITE_INTERVAL", 0)
     monkeypatch.setattr(qq_sticker, "make_sticker", lambda data, must_fit: ("static", next(files), "sticker.webp"))
     shop.bot.refused = b"one"
     shop.bot.add_errors += [RetryAfter(800)] * waits

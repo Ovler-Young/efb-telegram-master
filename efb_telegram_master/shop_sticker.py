@@ -151,6 +151,7 @@ class ShopStickerPacks:
                            name, len(in_pack), len(stickers))
             self._remade.add(series)
             await bot.delete_sticker_set(name)
+            self._check_stop(PACK_INTERVAL)  # for a minute Telegram refuses to add to a new set of the same name
             in_pack = ()
         if not in_pack:
             await self._create(bot, name, listing["name"], stickers, missing)
