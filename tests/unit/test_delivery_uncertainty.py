@@ -79,12 +79,13 @@ def accepted_then_lost_response(accepted, cause_type=httpx.ReadTimeout):
 
 
 @pytest.mark.parametrize("cause_type", [httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.RemoteProtocolError])
-def test_a_send_with_a_lost_response_is_sent_once_more_then_held(tmp_path, monkeypatch, cause_type, make_queue):
+@pytest.mark.parametrize("mode", ["eventual", "low"])
+def test_a_send_with_a_lost_response_is_sent_once_more_then_held(tmp_path, monkeypatch, cause_type, make_queue, mode):
     clock = [100.0]
     monkeypatch.setattr("efb_telegram_master.outbound.time.monotonic", lambda: clock[0])
     queue = make_queue(tmp_path)
     row_id, waiter = queue.enqueue_many(
-        [QueueRequest("send_document", (42, b"archive bytes"), {})], lambda _: document,
+        [QueueRequest("send_document", (42, b"archive bytes"), {"_send_mode": mode})], lambda _: document,
     )
     accepted = []
     manager = setup_manager(queue)
@@ -159,9 +160,10 @@ def test_unknown_result_survives_restart_and_other_messages_continue(tmp_path, m
     queue.close()
 
 
-def test_a_send_a_restart_interrupted_is_sent_once_more(tmp_path, make_queue):
+@pytest.mark.parametrize("mode", ["eventual", "low"])
+def test_a_send_a_restart_interrupted_is_sent_once_more(tmp_path, make_queue, mode):
     queue = make_queue(tmp_path)
-    queue.enqueue_many([QueueRequest("send_document", (42, b"archive bytes"), {})], lambda _: document)
+    queue.enqueue_many([QueueRequest("send_document", (42, b"archive bytes"), {"_send_mode": mode})], lambda _: document)
     sender = Mock(return_value=delivered_message())
     manager = setup_manager(queue)
     manager._bot = SimpleNamespace(send_document=sender)
@@ -181,9 +183,10 @@ def test_a_send_a_restart_interrupted_is_sent_once_more(tmp_path, make_queue):
 
 
 @pytest.mark.parametrize("cause_type", [httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ConnectError])
-def test_proven_presend_failure_still_retries(tmp_path, cause_type, make_queue):
+@pytest.mark.parametrize("mode", ["eventual", "low"])
+def test_proven_presend_failure_still_retries(tmp_path, cause_type, make_queue, mode):
     queue = make_queue(tmp_path)
-    _, waiter = queue.enqueue_many([QueueRequest("send_document", (42, b"archive bytes"), {})], lambda _: document)
+    _, waiter = queue.enqueue_many([QueueRequest("send_document", (42, b"archive bytes"), {"_send_mode": mode})], lambda _: document)
     failure = TimedOut()
     failure.__cause__ = cause_type("request not sent")
     sender = Mock(side_effect=[failure, delivered_message()])
@@ -198,9 +201,10 @@ def test_proven_presend_failure_still_retries(tmp_path, cause_type, make_queue):
     queue.close()
 
 
-def test_known_rate_limit_remains_retryable(tmp_path, make_queue):
+@pytest.mark.parametrize("mode", ["eventual", "low"])
+def test_known_rate_limit_remains_retryable(tmp_path, make_queue, mode):
     queue = make_queue(tmp_path)
-    _, waiter = queue.enqueue_many([QueueRequest("send_document", (42, b"archive bytes"), {})], lambda _: document)
+    _, waiter = queue.enqueue_many([QueueRequest("send_document", (42, b"archive bytes"), {"_send_mode": mode})], lambda _: document)
     sender = Mock(side_effect=[RetryAfter(0), delivered_message()])
     manager = setup_manager(queue)
     manager._bot = SimpleNamespace(send_document=sender)

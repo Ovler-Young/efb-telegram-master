@@ -1,5 +1,6 @@
 from io import BytesIO
 import os
+import tempfile
 import threading
 import time
 import pytest
@@ -19,6 +20,7 @@ from ehforwarderbot.types import MessageID, ReactionName
 from efb_telegram_master import TelegramChannel
 from efb_telegram_master.constants import Emoji
 from efb_telegram_master.outbound import RequiredSenderUnavailableError
+from efb_telegram_master.qq_sticker import VENDOR_KEY
 from efb_telegram_master.slave_message import SlaveMessageProcessor
 from tests.unit.test_live_aggregate import idle_live_aggregation
 
@@ -213,6 +215,8 @@ def test_make_send_kwargs_use_slave_target_for_new_message():
     message = SimpleNamespace(
         vendor_specific={},
         commands=[],
+        edit=False,
+        type=MsgType.Text,
         chat=SimpleNamespace(module_id="tests.mocks.slave", uid="__chat_id__"),
     )
 
@@ -222,6 +226,23 @@ def test_make_send_kwargs_use_slave_target_for_new_message():
         "_send_mode": "eventual",
         "_slave_id": "tests.mocks.slave __chat_id__",
     }
+
+
+@pytest.mark.parametrize("kind, size, marked, mode", [
+    (MsgType.File, 99_999_999, False, "eventual"), (MsgType.File, 100_000_000, False, "low"),
+    (MsgType.Video, 99_999_999, False, "eventual"), (MsgType.Video, 100_000_000, False, "low"),
+    (MsgType.Image, 1, False, "eventual"), (MsgType.Image, 1, True, "low"), (MsgType.Animation, 1, True, "low"),
+])
+def test_marked_pictures_and_large_files_get_the_low_mode(kind, size, marked, mode):
+    processor = SlaveMessageProcessor.__new__(SlaveMessageProcessor)
+    message = SimpleNamespace(
+        vendor_specific={VENDOR_KEY: marked}, commands=[], edit=False, type=kind, text="",
+        chat=SimpleNamespace(module_id="tests.mocks.slave", uid="__chat_id__"),
+    )
+    with tempfile.TemporaryFile() as message.file:
+        message.file.truncate(size)
+        assert processor._make_send_kwargs(message)["_send_mode"] == mode
+        assert processor._make_send_kwargs(message, (1, 2))["_send_mode"] == "blocking"
 
 
 def test_make_send_kwargs_preserve_forced_send_mode():
@@ -247,6 +268,8 @@ def test_make_send_kwargs_attach_db_context_when_dispatch_sets_callback():
     message = SimpleNamespace(
         vendor_specific={},
         commands=[],
+        edit=False,
+        type=MsgType.Text,
         chat=SimpleNamespace(module_id="tests.mocks.slave", uid="__chat_id__"),
     )
     etm_msg = Mock()

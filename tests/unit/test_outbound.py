@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import io
 import logging
 import os
@@ -26,6 +27,7 @@ from telegram import (
 )
 
 from efb_telegram_master import delivery_states, queue_report
+from efb_telegram_master.db_runtime import postgresql_connection
 from efb_telegram_master.delivery_states import FAILED_ATTEMPTS_LIMIT, Event, RowState, classify, next_state
 from efb_telegram_master.hold_send import hold as operator_hold
 from efb_telegram_master.outbound import (
@@ -40,6 +42,7 @@ from efb_telegram_master.outbound import (
     SchedulerStoppedError,
     SenderSelection,
     SenderSelectionResult,
+    create_postgresql_queue_tables,
 )
 from efb_telegram_master.queued_log import encode_aggregation
 from tests.unit.test_live_aggregate import bare_manager
@@ -2130,3 +2133,79 @@ def test_the_standalone_report_keeps_the_package_readiness_rule(alias):
         for predecessor in ("predecessor", "p"):
             assert queue_report.barrier_sql(predecessor) == delivery_states.barrier_sql(predecessor)
             assert queue_report.ready_sql(alias, predecessor) == delivery_states.ready_sql(alias, predecessor)
+
+
+def test_a_table_that_refuses_low_rows_is_widened_once_with_its_rows_unchanged(tmp_path, make_queue, queue_backend):
+    queue = make_queue(tmp_path)
+    ids = [enqueue(queue, QueueRequest("send_message", (), {"chat_id": 7, "text": str(number)}))[0] for number in range(4)]
+    queue.hold_uncertain_delivery(ids[0], TimeoutError("lost"))
+    queue.delete(ids[-1])
+    queue.close()
+    # Take the table back to the earlier version's rule.
+    if queue_backend is None:
+        with closing(sqlite3.connect(tmp_path / OutboundQueue.filename)) as db, db:
+            db.execute("PRAGMA writable_schema=ON")
+            db.execute("UPDATE sqlite_master SET sql = replace(sql, '(-1, 0, 1)', '(0, 1)') WHERE name = 'outbound_queue'")
+    else:
+        with closing(postgresql_connection(queue_backend)) as db, db, db.cursor() as cursor:
+            cursor.execute("ALTER TABLE outbound_queue DROP CONSTRAINT outbound_queue_priority_check, "
+                           "ADD CONSTRAINT outbound_queue_priority_check CHECK (priority IN (0, 1))")
+
+    def start():
+        """The rows after a start, and what changes with the table's definition."""
+        if queue_backend is not None:
+            with closing(postgresql_connection(queue_backend)) as db, db, db.cursor() as cursor:
+                create_postgresql_queue_tables(cursor.execute)
+                cursor.execute("SELECT current_setting('lock_timeout')")
+                assert cursor.fetchone() == ("0",)
+        queue = make_queue(tmp_path)
+        rows = queue.connection.execute("SELECT * FROM outbound_queue ORDER BY id").fetchall()
+        definition = queue.connection.execute(
+            "SELECT rootpage, sql FROM sqlite_master WHERE name LIKE 'outbound_queue%' ORDER BY name" if queue_backend is None
+            else "SELECT CAST(oid AS BIGINT) FROM pg_constraint WHERE conrelid = 'outbound_queue'::regclass ORDER BY oid"
+        ).fetchall()
+        return queue, rows, definition
+
+    def stored():
+        reader = (sqlite3.connect(tmp_path / OutboundQueue.filename) if queue_backend is None
+                  else postgresql_connection(queue_backend))
+        with closing(reader) as db, closing(db.cursor()) as cursor:
+            cursor.execute("SELECT * FROM outbound_queue ORDER BY id")
+            return [tuple(bytes(value) if isinstance(value, memoryview) else value for value in row) for row in cursor.fetchall()]
+
+    before = stored()
+    queue, rows, widened = start()
+    assert [row[0] for row in rows] == ids[:-1] and [tuple(row) for row in rows] == before
+    queue.close()
+    queue, rows, definition = start()
+    assert [tuple(row) for row in rows] == before and definition == widened
+    low, _ = enqueue(queue, QueueRequest("send_message", (), {"chat_id": 8, "text": "low", "_send_mode": "low"}))
+    assert low == ids[-1] + 1, "no ID is used again"
+    assert [row.id for row in queue.heads(ready_only=True, low=True)] == [low]
+    assert [row.id for row in queue.heads(ready_only=True)] == [ids[1]]
+
+
+def test_a_start_that_cannot_widen_the_table_changes_nothing(make_queue, queue_backend):
+    if queue_backend is None:
+        pytest.skip("Only PostgreSQL waits for the readers of a table.")
+    rule = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'outbound_queue_priority_check'" \
+           " AND conrelid = 'outbound_queue'::regclass"
+    with closing(postgresql_connection(queue_backend)) as db, closing(postgresql_connection(queue_backend)) as reader:
+        with db, db.cursor() as cursor:
+            cursor.execute("ALTER TABLE outbound_queue DROP CONSTRAINT outbound_queue_priority_check, "
+                           "ADD CONSTRAINT outbound_queue_priority_check CHECK (priority IN (0, 1))")
+        reader.cursor().execute("SELECT count(*) FROM outbound_queue")
+        with pytest.raises(Exception, match="lock timeout"), db, db.cursor() as cursor:
+            create_postgresql_queue_tables(cursor.execute)
+        reader.rollback()
+        with db, db.cursor() as cursor:
+            cursor.execute(rule)
+            assert "-1" not in cursor.fetchone()[0]
+            create_postgresql_queue_tables(cursor.execute)
+        # A table with the wide rule is not locked: the reader does not matter.
+        reader.cursor().execute("SELECT count(*) FROM outbound_queue")
+        with db, db.cursor() as cursor:
+            cursor.execute("SET LOCAL lock_timeout = '100ms'")
+            create_postgresql_queue_tables(cursor.execute)
+            cursor.execute(rule)
+            assert "-1" in cursor.fetchone()[0]

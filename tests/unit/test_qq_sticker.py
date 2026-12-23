@@ -171,7 +171,8 @@ def send(stickers, *images):
 @needs_ffmpeg
 def test_marked_pictures_are_sent_as_stickers_and_a_repeat_in_the_run_becomes_a_line(stickers, monkeypatch):
     mark_images(monkeypatch)
-    calls = send(stickers, ("photo", "Alice", "A.png"), ("again", "Bob", "A.png"), ("gif", "Carol", "animation_0.gif"))
+    send(stickers, ("photo", "Alice", "A.png"))
+    calls = send(stickers, ("again", "Bob", "A.png"), ("gif", "Carol", "animation_0.gif"))
     assert calls == ["send_sticker", "send_message", "send_sticker"]
     assert stickers.manager.transport.calls[1][2].endswith("\n(+1)")
     assert stickers.sent == ["upload", "upload"]
@@ -363,41 +364,62 @@ def test_a_still_is_a_sticker_whatever_the_background_thread_does(stickers, maki
     assert stickers.sent == ["upload"]
 
 
-def test_gifs_that_come_while_one_is_being_made_are_stickers_and_a_repeat_becomes_a_line(
+def test_gifs_that_come_while_one_is_being_made_are_stickers_and_no_line_stands_above_the_first(
         stickers, making, tmp_path):
     other = tmp_path / "other.gif"
     other.write_bytes(gif(2, 100))
     send_images(stickers.manager, stickers.handler, ("first", "Alice", "animation_0.gif"),
                 ("again", "Bob", "animation_0.gif"), ("other", "Carol", str(other)), drain=False)
     making.set()
-    assert finish(stickers) == ["send_sticker", "send_message", "send_sticker"]
-    assert stickers.manager.transport.calls[1][2].endswith("\n(+1)")
+    assert finish(stickers) == ["send_sticker"] * 3
 
 
-def test_a_gif_being_made_holds_up_its_own_chat_only(stickers, making):
+def test_no_message_waits_for_a_gif_being_made(stickers, making):
     manager = stickers.manager
     send_images(manager, stickers.handler, ("gif", "Alice", "animation_0.gif"), drain=False)
     send_text(stickers, "behind the GIF")
     stickers.handler.get_slave_msg_dest = lambda msg: ("Alice:", (-200, None))
     send_private_text(manager, stickers.handler, "another chat")
     complete(manager)
-    assert [call[:2] for call in manager.transport.calls] == [("send_message", -200)]
+    complete(manager)
+    assert [call[:2] for call in manager.transport.calls] == [("send_message", -100), ("send_message", -200)]
     manager._outbound_scheduler.dispatch_once()
     assert not manager._outbound_scheduler.in_flight
     manager._outbound_scheduler.wake_event.clear()
     making.set()
     assert manager._outbound_scheduler.wake_event.wait(10)
-    assert finish(stickers)[1:] == ["send_sticker", "send_message"]
+    assert finish(stickers)[2:] == ["send_sticker"]
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_the_texts_around_a_waiting_sticker_stay_two_messages_above_it(stickers, making, make_queue, caplog, restarted):
+    manager = stickers.manager
+    manager.channel.flag.config["text_aggregation_window_seconds"] = 0
+    send_text(stickers, "first")
+    drain(manager)
+    send_text(stickers, "before")
+    send_images(manager, stickers.handler, ("gif", "Alice", "animation_0.gif"), drain=False)
+    if restarted:
+        restart(manager, make_queue=make_queue)
+    send_text(stickers, "after")
+    send_text(stickers, "last")
+    complete(manager)
+    complete(manager)
+    assert [call[0] for call in manager.transport.calls] == ["send_message", "edit_message_text", "send_message"]
+    assert "never resolve" not in caplog.text, "a text was linked to the sticker"
+    making.set()
+    assert finish(stickers)[3:] == ["send_sticker"]
+    assert [[text for text in ("first", "before", "after", "last") if text in call[2]]
+            for call in manager.transport.calls[:3]] == [["first"], ["first", "before"], ["after", "last"]]
 
 
 @pytest.mark.parametrize("local_api", [False, True])  # a local Bot API server reads the GIF from a shared directory
-def test_a_gif_still_being_made_at_a_restart_is_sent_once_as_a_sticker_in_order(
+def test_a_gif_still_being_made_at_a_restart_is_sent_once_as_a_sticker(
         stickers, making, monkeypatch, make_queue, tmp_path, local_api):
     manager, shared = stickers.manager, tmp_path / "shared"
     shared.mkdir()
     manager.channel.flag.config.update(local_tdlib_api=local_api, api_base_file_url=shared.as_uri())
     send_images(manager, stickers.handler, ("gif", "Alice", "animation_0.gif"), drain=False)
-    send_text(stickers, "behind the GIF")
     monkeypatch.setattr(qq_sticker, "JOIN_TIMEOUT", 0)
     stickers.qq.stop()
     manager._outbound_scheduler.dispatch_once()
@@ -405,7 +427,7 @@ def test_a_gif_still_being_made_at_a_restart_is_sent_once_as_a_sticker_in_order(
     restart(manager, make_queue=make_queue)
     new_worker(manager, stickers.bot)
     drain(manager)
-    assert [call[0] for call in manager.transport.calls] == ["send_sticker", "send_message"]
+    assert [call[0] for call in manager.transport.calls] == ["send_sticker"]
     assert manager.transport.calls[0][2].input_file_content == b"webm"
     assert not [*manager._outbound_queue.media_dir.iterdir(), *shared.iterdir()]
     manager.channel.qq_stickers.stop()
@@ -425,14 +447,13 @@ def test_a_gif_recalled_while_it_is_being_made_is_not_sent(stickers, making, agg
 
 
 @pytest.mark.parametrize("fails", [False, True])
-def test_a_background_thread_that_never_finishes_holds_a_chat_only_for_a_time(
+def test_a_background_thread_that_never_finishes_holds_a_gif_only_for_a_time(
         stickers, making, monkeypatch, caplog, fails):
     manager = stickers.manager
     send_images(manager, stickers.handler, ("gif", "Alice", "animation_0.gif"), drain=False)
-    send_text(stickers, "behind the GIF")
     monkeypatch.setattr("efb_telegram_master.bot_manager.MAKING_SECONDS", 0)
     if fails:
         monkeypatch.setattr(qq_sticker, "make_sticker", Mock(side_effect=NotConvertible("video sticker over 256 KB")))
     drain(manager)
-    assert [call[0] for call in manager.transport.calls] == ["send_animation" if fails else "send_sticker", "send_message"]
+    assert [call[0] for call in manager.transport.calls] == ["send_animation" if fails else "send_sticker"]
     assert ("its sticker was not made (video sticker over 256 KB)" in caplog.text) == fails

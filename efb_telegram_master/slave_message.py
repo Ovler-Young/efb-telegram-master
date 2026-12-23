@@ -58,6 +58,7 @@ from .msg_type import TGMsgType, get_msg_type
 from .outbound import RequiredSenderUnavailableError, SenderSelection
 from .ptb_compat import sync_reply_text
 from .queued_log import MESSAGE_PART_VENDOR_KEY, message_part
+from .transfer_timeout import media_size
 from .utils import TelegramChatID, TelegramTopicID, TelegramMessageID, OldMsgID, link_text, removal_edit
 
 if TYPE_CHECKING:
@@ -88,6 +89,8 @@ class SlaveMessageProcessor(LocaleMixin):
     SENT_TIME_VENDOR_KEY = "blueset.telegram.sent_time"
     PICTURE_FILL_VENDOR_KEY = "qqimg_fill"
     """Set by the QQ image middleware on a picture that was missing when its message was sent."""
+    LOW_FILE_BYTES = 100_000_000
+    """Files and videos from this size on are sent beside the other messages."""
     FORUM_CHAT_CACHE_TTL = 3600
     NOT_OWN_MEDIA_ERRORS = ("Message to edit not found", "Message media can't be edited")
     """Telegram's answers to a bot that edits the media of another bot's message: the second one is
@@ -1130,6 +1133,9 @@ class SlaveMessageProcessor(LocaleMixin):
                 send_mode = force_send_mode
             elif old_msg_id is not None or msg.commands:
                 send_mode = 'blocking'
+            elif qq_sticker.is_marked(msg) or (msg.type in (MsgType.File, MsgType.Video)
+                                               and media_size(msg.file) >= self.LOW_FILE_BYTES):
+                send_mode = 'low'
             else:
                 send_mode = 'eventual'
         kwargs: dict[str, object] = {

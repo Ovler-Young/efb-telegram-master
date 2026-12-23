@@ -9,9 +9,9 @@ can be sent by every bot with that file ID, so no bot uploads the picture again.
 set can be written (for example after a flood limit), a later copy tries again.
 
 A still picture is converted before its message is queued. A GIF takes longer: its message
-is queued with a name for the sticker, which one background thread makes, and waits at the
-head of its chat for up to ``MAKING_SECONDS``. A sticker that is not there by then, or that
-a restart lost, is made when the message is sent.
+is queued with a name for the sticker, which one background thread makes, and waits for it
+for up to ``MAKING_SECONDS``. A sticker that is not there by then, or that a restart lost, is
+made when the message is sent. The other messages of the chat do not wait for a sticker.
 
 A picture that cannot become a sticker (too long or too large after conversion, unreadable,
 or refused by Telegram) is sent as a photo or GIF, and the reason is logged.
@@ -77,7 +77,7 @@ VIDEO_ATTEMPTS = ((40, 30), (50, 20), (58, 15))
 PENDING_PREFIX = "pending:"
 """A queued sticker that is still a GIF: this prefix and the SHA-256 of the GIF."""
 MAKING_SECONDS = 60.0
-"""How long a queued message waits for its sticker, and the later messages of its chat with it."""
+"""How long a queued message waits for its sticker."""
 KEPT_STICKERS = 32
 """Made stickers kept in memory until the messages that wait for them are sent."""
 QUEUE_SIZE = 50

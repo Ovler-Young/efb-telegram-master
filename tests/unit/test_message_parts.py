@@ -216,7 +216,7 @@ def test_what_waited_for_a_message_with_many_gifs_follows_its_last_piece(
         restart(runtime, make_queue)
     slave_messages.send_message(message_of("later", "later"))
     drain(runtime)
-    assert words(shown) == [*PIECES, ["a sticker"], ["later"]]
+    assert words(shown) == [*PIECES, ["later"], ["a sticker"]]
 
 
 def test_an_edit_and_a_text_between_the_pieces_of_a_message_with_many_gifs(
@@ -277,11 +277,11 @@ def test_the_parts_that_came_are_sent_if_the_last_one_never_comes(runtime, shown
     assert [body(message) for message in shown.values()] == ["photo a.png: one"]
 
 
-def test_a_sticker_keeps_its_place_between_the_parts(runtime, shown):  # noqa: F811
+def test_a_sticker_between_the_parts_holds_up_none_of_them(runtime, shown):  # noqa: F811
     slave_messages = processor(runtime)
     send(slave_messages, "m", "one", "a.png", "sticker b.png", "c.png", "two")
     drain(runtime)
-    assert [body(message) for message in shown.values()] == ["photo a.png: one", "a sticker", "photo c.png: two"]
+    assert [body(message) for message in shown.values()] == ["photo a.png: one", "photo c.png: two", "a sticker"]
 
 
 @pytest.mark.parametrize("state", ["waiting", "queued", "sent"])
@@ -296,7 +296,7 @@ def test_a_recall_takes_away_every_part(runtime, shown, state):  # noqa: F811
         assert not shown
         return
     assert [body(message) for message in shown.values()] == [
-        "<s>one</s><tg-collage>[a.png][b.png]</tg-collage>", "a removed sticker", "<s>two</s>"]
+        "<s>one</s><tg-collage>[a.png][b.png]</tg-collage>", "<s>two</s>", "a removed sticker"]
 
 
 def test_a_part_changes_in_its_place(runtime, shown):  # noqa: F811

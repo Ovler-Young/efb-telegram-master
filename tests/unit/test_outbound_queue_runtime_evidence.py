@@ -64,9 +64,9 @@ def edit_message_text(chat_id: int, message_id: int, text: str) -> tuple[int, in
     return chat_id, message_id, text
 
 
-def enqueue(queue: OutboundQueue, chat_id: int, text: str = "message") -> tuple[int, Future]:
+def enqueue(queue: OutboundQueue, chat_id: int, text: str = "message", **scheduling: str) -> tuple[int, Future]:
     return queue.enqueue_many(
-        [QueueRequest("send_message", (), {"chat_id": chat_id, "text": text})],
+        [QueueRequest("send_message", (), {"chat_id": chat_id, "text": text, **scheduling})],
         lambda _operation: send_message,
     )
 
@@ -149,7 +149,7 @@ def test_membership_publication_not_telegram_failure_removes_only_triggering_aff
 
 def test_main_bot_remains_a_candidate_when_no_auxiliary_is_available() -> None:
     manager = manager_adapter()
-    row = SimpleNamespace(id=1, telegram_chat_id=223, required_sender_bot_id=None, slave_id=None)
+    row = SimpleNamespace(id=1, priority=0, telegram_chat_id=223, required_sender_bot_id=None, slave_id=None)
 
     decision = manager.select_sender(row, now=0.0)
 
@@ -528,7 +528,7 @@ def _required_auxiliary(bot: object) -> SimpleNamespace:
         bot=bot,
         disabled=False,
         check_membership_tri=lambda _chat_id: True,
-        peek_delay=lambda _chat_id: 0.0,
+        peek_delay=lambda _chat_id, _spare: 0.0,
         try_acquire_limits=lambda _chat_id: True,
     )
 
@@ -1305,10 +1305,11 @@ def test_transport_retry_deadline_blocks_only_its_destination(
     queue.close()
 
 
-def test_chat_migration_redispatches_retained_row_only_after_harvest(tmp_path: Path, make_queue) -> None:
+@pytest.mark.parametrize("mode, priority", [("eventual", "normal"), ("low", "low")])
+def test_chat_migration_redispatches_retained_row_only_after_harvest(tmp_path: Path, make_queue, mode, priority) -> None:
     metrics = Metrics()
     queue = make_queue(tmp_path, metrics=metrics)
-    first_id, _waiter = enqueue(queue, 61, "first")
+    first_id, _waiter = enqueue(queue, 61, "first", _send_mode=mode)
     sender = Mock()
     sender.send_message.side_effect = [ChatMigrated(62), "sent"]
     manager = manager_adapter()
@@ -1331,7 +1332,7 @@ def test_chat_migration_redispatches_retained_row_only_after_harvest(tmp_path: P
     first_future.set_exception(caught.value)
     scheduler.harvest_completed()
     assert (
-        'etm_outbound_retries_total{operation="send_message",priority="normal",'
+        f'etm_outbound_retries_total{{operation="send_message",priority="{priority}",'
         'reason="migration"} 1.0'
         in generate_latest(metrics.registry).decode()
     )
@@ -1346,10 +1347,11 @@ def test_chat_migration_redispatches_retained_row_only_after_harvest(tmp_path: P
     queue.close()
 
 
-def test_chat_migration_binding_failure_retains_original_row(tmp_path: Path, make_queue) -> None:
+@pytest.mark.parametrize("mode", ["eventual", "low"])
+def test_chat_migration_binding_failure_retains_original_row(tmp_path: Path, make_queue, mode) -> None:
     queue = make_queue(tmp_path)
-    row_id, _waiter = enqueue(queue, 61, "first")
-    row = queue.heads()[0]
+    row_id, _waiter = enqueue(queue, 61, "first", _send_mode=mode)
+    row = queue.heads(low=mode == "low")[0]
     sender = Mock()
     sender.send_message.side_effect = ChatMigrated(62)
     manager = manager_adapter()
@@ -1370,7 +1372,7 @@ def test_chat_migration_binding_failure_retains_original_row(tmp_path: Path, mak
     assert decision.kind.name == "RETRY_EVENTUAL"
     assert decision.retry_reason == "migration"
     assert decision.retry_at == 51.0
-    retained = queue.heads()[0]
+    retained = queue.heads(low=mode == "low")[0]
     assert retained.id == row_id
     assert retained.telegram_chat_id == 61
     assert queue.decode_payload(retained.payload)[1]["chat_id"] == 61
@@ -1884,7 +1886,7 @@ def test_blocking_send_receipt_keeps_actual_auxiliary_sender_after_deferred_disp
     retained_queue: OutboundQueue,
 ) -> None:
     class DeferredMainLimiter:
-        def peek_delay(self, _chat_id: int) -> float:
+        def peek_delay(self, _chat_id: int, _spare: int = 0) -> float:
             return 1.0
 
         def try_acquire(self, _chat_id: int) -> bool:

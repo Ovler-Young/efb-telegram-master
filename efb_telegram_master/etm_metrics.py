@@ -14,7 +14,7 @@ from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metri
 from .outbound import QUEUED_OPERATIONS
 
 
-_PRIORITIES = frozenset({"blocking", "normal"})
+_PRIORITIES = frozenset({"blocking", "normal", "low"})
 _SENDER_KINDS = frozenset({"main", "auxiliary"})
 _REMOVAL_OUTCOMES = frozenset({"submitted", "terminal_discard", "cancelled", "replaced"})
 _COMPLETION_OUTCOMES = frozenset({"success", "failure"})
@@ -275,7 +275,9 @@ class Metrics:
             return "blocking"
         if priority == "normal" or priority is False or (type(priority) is int and priority == 0):
             return "normal"
-        raise ValueError("priority must be blocking or normal")
+        if priority == "low" or (type(priority) is int and priority == -1):
+            return "low"
+        raise ValueError("priority must be blocking, normal or low")
 
     @staticmethod
     def _operation(operation: str) -> str:
