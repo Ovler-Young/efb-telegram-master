@@ -157,6 +157,24 @@ def test_another_message_in_between_ends_the_run(runtime, chat, between, deliver
     assert "a.png" in messages[0] and messages[-1] == "<tg-collage>[b.png][c.png]</tg-collage>"
 
 
+def test_a_run_that_ends_while_the_next_picture_is_stored_leaves_no_file(runtime, chat):
+    slave_messages = processor(runtime)
+    post(slave_messages, "a", 0)
+    drain(runtime)
+    store = slave_messages._store_part_file
+
+    def end_the_run_meanwhile(message):
+        stored = store(message)
+        telegram_message(runtime)
+        return stored
+
+    slave_messages._store_part_file = end_the_run_meanwhile
+    post(slave_messages, "b", 1)
+    drain(runtime)
+    assert visible(chat) == ["photo a.png: Alice:\n🖼️", "photo b.png: Alice:\n🖼️"]
+    assert not list(runtime._outbound_queue.media_dir.iterdir())
+
+
 def test_a_full_message_starts_a_new_one(runtime, chat):
     slave_messages = processor(runtime)
     send(slave_messages, "m", *["m.png"] * 49, adapt=lambda message: message.vendor_specific.update({SENT_TIME: 1000}))
@@ -210,6 +228,26 @@ def test_a_photo_that_changed_or_was_answered_stays(runtime, chat, change_photo,
         assert len(visible(chat)) == 3  # The message from Telegram ended the run as well.
     else:
         assert visible(chat)[1:] == ["<tg-collage>[b.png][c.png]</tg-collage>"]
+
+
+@pytest.mark.parametrize("when", ["before the next picture", "while it is queued", "while the photo is replaced"])
+def test_a_photo_with_a_text_stays_after_a_reaction(runtime, chat, when):
+    slave_messages = processor(runtime)
+    post(slave_messages, "a", 0)
+    drain(runtime)
+    post(slave_messages, "t", 1, "one")
+    drain(runtime)
+    if when == "before the next picture":
+        react(runtime, slave_messages, "a")
+    post(slave_messages, "b", 2)
+    if when == "while it is queued":
+        react(runtime, slave_messages, "a")
+    if when == "while the photo is replaced":
+        with during_the_next_call(runtime):
+            react(runtime, slave_messages, "a")
+    drain(runtime)
+    photo, new = visible(chat)
+    assert photo.startswith("photo a.png: ") and photo.endswith("one") and "b.png" in new
 
 
 @pytest.mark.parametrize("meanwhile, expected", [
@@ -325,6 +363,31 @@ def test_the_pictures_after_a_flood_wait_go_out_as_one_message(runtime, chat, ne
     post(slave_messages, "c", 2)
     drain(runtime)
     assert visible(chat) == expected and len(chat) == 2
+
+
+@pytest.mark.parametrize("next_bot, expected", [
+    (None, ["HEADER [message removed][x.png]<br/>HEADER [z.png]"]),
+    ("700", ["photo x.png: HEADER [message removed]", "photo z.png: HEADER "]),
+])
+def test_changes_during_a_flood_wait_are_shown_where_the_picture_ends_up(runtime, chat, next_bot, expected):
+    slave_messages, send_request = processor(runtime), runtime.transport.do_api_request
+    post(slave_messages, "a", 0)
+    drain(runtime)
+
+    def flood_wait(*_, **__):
+        raise RetryAfter(0)
+
+    runtime.transport.do_api_request = flood_wait
+    post(slave_messages, "b", 1)
+    with during_the_next_call(runtime):
+        change(slave_messages, "a", "x.png")
+        change(slave_messages, "b", "y.png")
+        runtime.transport.do_api_request, runtime.sender_id = send_request, next_bot
+    remove(slave_messages, "a")
+    change(slave_messages, "b", "z.png")
+    drain(runtime)
+    assert [re.sub("Alice: <code>.*?</code>(?:<br/>|\n)?", "HEADER ", message) for message in chat.values() if message] == expected
+    assert not list(runtime._outbound_queue.media_dir.iterdir())
 
 
 def test_pictures_that_come_during_an_edit_share_the_next_one(runtime, chat):

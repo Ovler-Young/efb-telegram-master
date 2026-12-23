@@ -580,13 +580,16 @@ class LiveTextAggregation:
                 if resolved and not resolved[0].aggregate and member["status"] == MemberStatus.REMOVED:
                     # The message with this picture went out without it, so the photo stays and shows the removal.
                     return self._send_removal(row, context, resolved[0], member, selection)
-                if not resolved or not resolved[0].aggregate:
+                if not resolved or not resolved[0].aggregate and resolved[0].media_type not in [
+                        kind.value for kind in _INPUT_MEDIA]:
                     raise IllegalAggregationTransitionError(
                         row.id, context["kind"], "materialize",
                         "Deferred source update requires its confirmed container.")
                 context["container_id"] = resolved[0].master_msg_id
             log = self.manager.channel.db.get_msg_log(master_msg_id=context["container_id"], include_managed_alt=True)
-            children, apart = copy.deepcopy(log.aggregate["children"]), None
+            # A photo that the new message went out without shows its change itself.
+            saved = log.aggregate or self._photo_aggregate({**context["updates"][0], "source_revision": 0}, log)
+            children, apart = copy.deepcopy(saved["children"]), None
             updates = {member_identity(member): member for member in context["updates"]}
             for index, previous in enumerate(children):
                 update = updates.get(member_identity(previous))
@@ -595,18 +598,19 @@ class LiveTextAggregation:
                     if update["status"] == MemberStatus.REMOVED and shown_media(previous, member_message(previous)):
                         # Only the delivered member has the file ID.
                         children[index]["snapshot"] = previous["snapshot"]
-                    if (update["status"] == MemberStatus.ACTIVE and log.aggregate.get("caption")
-                            and not self.fits(children, updating=True, confirmed=log.aggregate)):
+                    if (update["status"] == MemberStatus.ACTIVE and saved.get("caption")
+                            and not self.fits(children, updating=True, confirmed=saved)):
                         # The message took this change before it became a photo, which has no room for it.
                         children[index], apart = previous, update
+                elif update:  # The message was sent with a later change already.
+                    self.drop_file(update, previous)
             if apart:
                 return self._send_apart(row, context, log.master_msg_id, apart, selection)
-            if not self.fits(children, updating=True, confirmed=log.aggregate):
+            if not self.fits(children, updating=True, confirmed=saved):
                 raise IllegalAggregationTransitionError(
                     row.id, context["kind"], "materialize",
                     "Source changes require independent output before container update.")
-            base = dict(message_id=int(log.master_msg_id.rsplit(".", 1)[1]), owner=log.sender_bot_id,
-                        aggregate=log.aggregate)
+            base = dict(message_id=int(log.master_msg_id.rsplit(".", 1)[1]), owner=log.sender_bot_id, aggregate=saved)
             members = []
         else:
             base = context.get("base")
@@ -672,12 +676,14 @@ class LiveTextAggregation:
     def _with_photo(self, key, base, members):
         """The members of a photo just sent with the pictures after it, for one new message that takes its place.
 
-        Telegram cannot add a picture to a photo. None if the photo stays: one that is older, or that gets only text.
+        Telegram cannot add a picture to a photo. None if the photo stays: one that is older, that somebody
+        reacted to, or that gets only text.
         """
         log = self.manager.channel.db.get_msg_log(master_msg_id=f"{key[1]}.{base['message_id']}")
         children = _in_order(copy.deepcopy(base["aggregate"]["children"]), members)
         return children if (
-            log and base["aggregate"].get("caption") and any("media" in member for member in members)
+            log and base["aggregate"].get("caption") and not log._misc().get("reactions")
+            and any("media" in member for member in members)
             and (datetime.datetime.now() - log.time).total_seconds() <= REPLACEMENT_SECONDS and self.fits(children)) else None
 
     def _send_removal(self, row, context, log, member, selection):
@@ -737,10 +743,15 @@ class LiveTextAggregation:
                 or log.master_msg_id_alt or (log.text or "") != (member_message(lead).text or "")
                 or log._misc().get("reactions")):
             return None  # Not sent as a photo, moved, edited or reacted to: what follows starts its own message.
+        return {"message_id": int(log.master_msg_id.rsplit(".", 1)[1]), "owner": log.sender_bot_id,
+                "aggregate": self._photo_aggregate(lead, log)}
+
+    def _photo_aggregate(self, lead, log):
+        """A photo as a message whose caption has room for others."""
         lead = {**lead, "snapshot": encode(self._with_file(member_message(lead), log), None)}
         aggregate = make_aggregate([lead], 0, admin_id=self.admin_id, display_timezone=self.display_timezone)
         aggregate["caption"] = True
-        return {"message_id": int(log.master_msg_id.rsplit(".", 1)[1]), "owner": log.sender_bot_id, "aggregate": aggregate}
+        return aggregate
 
     def reconcile(self, row, receipt, sender_bot_id, file_bot_id=None):
         context = decode_aggregation(row.log_context)
@@ -982,9 +993,11 @@ class LiveTextAggregation:
             context = decode_aggregation(row.log_context)
             if tuple(context["key"]) != key:
                 continue
-            if log is not None and log.master_msg_id in (
-                    context.get("replaces"), not log.aggregate and context.get("container_id")):
-                log = None  # It is being replaced, or gets its first caption with a text, so a change waits for that.
+            if log is not None and (log.master_msg_id == context.get("replaces") or not log.aggregate and (
+                    log.master_msg_id == context.get("container_id")
+                    or identity in map(member_identity, context.get("updates", [])))):
+                # A change waits while it is replaced, gets its first caption with a text, or has an earlier change waiting.
+                log = None
             if log is not None and log.aggregate is None and context["kind"] in {
                     ContextKind.AGGREGATE, ContextKind.MEMBER_UPDATE, ContextKind.LOGICAL}:
                 continue

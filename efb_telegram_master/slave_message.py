@@ -155,8 +155,11 @@ class SlaveMessageProcessor(LocaleMixin):
             if not older or not older[1]:
                 return False
         member = self._new_part(key, msg, msg_template)
-        return aggregation.join_run(key, [member], silent=silent, digest=digest) or (
+        joined = aggregation.join_run(key, [member], silent=silent, digest=digest) or (
             member["source_revision"] > 1 and aggregation.send_parts(key, [member], silent=silent, digest=digest) > 0)
+        if not joined:  # The run ended meanwhile.
+            aggregation.drop_file(member, {})
+        return joined
 
     def _claim_pending_slave_message(self, key: Tuple[str, str]) -> bool:
         with self._pending_slave_messages_lock:
@@ -751,6 +754,10 @@ class SlaveMessageProcessor(LocaleMixin):
                     if aggregation.fits(children, confirmed=initial["aggregate"]):
                         aggregation.queue_deferred_update(key, member, predecessor)
                         return True
+                elif pending and pending["kind"] == ContextKind.MEMBER_UPDATE:
+                    # The message with the picture is tried again, and an earlier change waits for it.
+                    aggregation.queue_deferred_update(key, member, predecessor)
+                    return True
             aggregation.drop_file(member, previous)
             member.pop("media", None)
             old_id = None
@@ -2174,8 +2181,14 @@ class SlaveMessageProcessor(LocaleMixin):
             _, (target, topic) = self.get_slave_msg_dest(source_msg)
             resolved = self.db.resolve_source_member(slave_origin_uid, str(status.msg_id), str(target),
                                                      str(topic) if topic is not None else None)
-            if resolved is None or resolved[0].aggregate:
+            if resolved is None or target is None:
+                return
+            if resolved[0].aggregate:
                 # Container reactions have no single source author; member sync is deferred.
+                self.db.save_photo_reactions(resolved[0].master_msg_id, status.reactions)
+                self.bot.live_aggregation.keep_photo(
+                    (slave_origin_uid, int(target), str(topic) if topic is not None else None),
+                    (slave_origin_uid, str(status.msg_id)))
                 return
             old_msg_db = resolved[0]
         old_msg: ETMMsg = old_msg_db.build_etm_msg(chat_manager=self.chat_manager)

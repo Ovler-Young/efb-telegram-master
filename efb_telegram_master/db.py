@@ -43,7 +43,7 @@ from typing_extensions import TypedDict
 from ehforwarderbot import Message as EFBMessage
 from ehforwarderbot import utils, Channel, coordinator, MsgType
 from ehforwarderbot.message import Substitutions, MessageCommands, MessageAttribute
-from ehforwarderbot.types import ModuleID, ChatID, MessageID, ReactionName
+from ehforwarderbot.types import ModuleID, ChatID, MessageID, ReactionName, Reactions
 from .chat_object_cache import ChatObjectCacheManager
 from .message import ETMMsg
 from .msg_type import TGMsgType
@@ -1265,6 +1265,17 @@ class DatabaseManager:
             row.sender_bot_id = sender_bot_id
             row.save(only=[MsgLog.pickle, MsgLog.msg_type, MsgLog.media_type, MsgLog.file_id, MsgLog.file_unique_id,
                            MsgLog.mime, MsgLog.sender_bot_id])
+
+    @observe_database_method("save_photo_reactions")
+    def save_photo_reactions(self, master_msg_id: str, reactions: Reactions) -> None:
+        """Save the reactions to a photo that others joined, for which it stays in the chat."""
+        with database.atomic(*(() if isinstance(database.obj, PostgresqlDatabase) else ("IMMEDIATE",))):
+            row = self._locked_message_log(master_msg_id)
+            if row and row.aggregate and row.aggregate.get("caption"):
+                row.pickle = pickle.dumps({**row._misc(), "reactions": {
+                    name: tuple(chat_id_to_str(chat=member) for member in members)
+                    for name, members in reactions.items() if members}}, protocol=5)
+                row.save(only=[MsgLog.pickle])
 
     @observe_database_method("get_container_members")
     def get_container_members(self, master_msg_id: str) -> List[SourceMember]:
