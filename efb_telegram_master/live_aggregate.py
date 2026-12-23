@@ -598,7 +598,7 @@ class LiveTextAggregation:
                     if update["status"] == MemberStatus.REMOVED and shown_media(previous, member_message(previous)):
                         # Only the delivered member has the file ID.
                         children[index]["snapshot"] = previous["snapshot"]
-                    if (update["status"] == MemberStatus.ACTIVE and saved.get("caption")
+                    if (log.aggregate and update["status"] == MemberStatus.ACTIVE and saved.get("caption")
                             and not self.fits(children, updating=True, confirmed=saved)):
                         # The message took this change before it became a photo, which has no room for it.
                         children[index], apart = previous, update
@@ -995,7 +995,7 @@ class LiveTextAggregation:
                 continue
             if log is not None and (log.master_msg_id == context.get("replaces") or not log.aggregate and (
                     log.master_msg_id == context.get("container_id")
-                    or identity in map(member_identity, context.get("updates", [])))):
+                    or not context.get("container_id") and identity in map(member_identity, context.get("updates", [])))):
                 # A change waits while it is replaced, gets its first caption with a text, or has an earlier change waiting.
                 log = None
             if log is not None and log.aggregate is None and context["kind"] in {
