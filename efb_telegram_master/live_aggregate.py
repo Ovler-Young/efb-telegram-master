@@ -16,8 +16,8 @@ from typing import Optional
 from telegram import InputMediaAnimation, InputMediaDocument, InputMediaPhoto, InputMediaVideo
 
 from .aggregate import (
-    MemberEvent, MemberStatus, aggregate_fits, apply_member_event, length_limit, make_aggregate, member_identity,
-    member_message, render_members, shown_media,
+    ANIMATION_LIMIT, MemberEvent, MemberStatus, aggregate_fits, apply_member_event, length_limit, make_aggregate,
+    member_identity, member_message, render_members, shown_media,
 )
 from .aggregation_states import CloseReason, ContextKind, ContextState, needs_delivered_predecessor
 from .msg_type import TGMsgType
@@ -128,6 +128,8 @@ class LiveTextAggregation:
         flag = self.manager.channel.flag
         return aggregate_fits(members, max_members=int(flag("text_aggregation_max_members")),
                               max_payload_bytes=int(flag("text_aggregation_max_payload_bytes")),
+                              # A delivered message keeps the GIFs it has.
+                              max_animations=RICH_MEDIA_LIMIT if updating else ANIMATION_LIMIT,
                               admin_id=self.admin_id, include_redirected_payload=not updating,
                               display_timezone=self.display_timezone, confirmed=confirmed)
 
@@ -508,6 +510,8 @@ class LiveTextAggregation:
                         aggregate=log.aggregate)
             members = []
         else:
+            if not self.fits(context["members"]):
+                self._split_batch(row, context)
             base = context.get("base")
             if base:
                 # An update confirmed after this batch was queued is the state to build on.
@@ -560,6 +564,24 @@ class LiveTextAggregation:
         if can_edit:
             self.container_tails[f"{context['key'][1]}.{base['message_id']}"] = row.id
         return result
+
+    def _split_batch(self, row, context):
+        """Keep the first members in the row, as many as one message can hold, and queue the others right behind it."""
+        size = self._fitting_parts(context["members"])
+        if not size:
+            return
+        rest = dict(context, members=context["members"][size:], base=None, inherit=False, lead=None)
+        # Later texts join the rest, not this message.
+        context.update(members=context["members"][:size], appendable=False)
+        rest_id, _ = self.queue.enqueue_many([], self.manager._queue_operation,
+                                             logical_split={"row_id": row.id, "before": context, "after": rest})
+        for member in rest["members"]:
+            self.pending_sources[member_identity(member)] = rest_id
+        stream = self.streams[tuple(context["key"])]
+        if stream.tail == row.id:
+            stream.tail = rest_id
+        if stream.image_row == row.id:
+            stream.image_row = rest_id
 
     def _send_apart(self, row, context, container_id, member, selection):
         """Send a changed member as a message of its own, and queue the other changes of the row behind it."""
@@ -614,8 +636,14 @@ class LiveTextAggregation:
                 successor["base"] = base
                 successor["inherit"] = False
             if successor["kind"] == ContextKind.MEMBER_UPDATE and not successor.get("container_id"):
-                successor["container_id"] = saved.master_msg_id
-                successor["required_sender"] = sender_bot_id or "__main__"
+                container, identity = saved, member_identity(successor["updates"][0])
+                if identity not in map(member_identity, saved.aggregate["children"]):
+                    # The batch was split while the change waited for it: its member is in an earlier message.
+                    resolved = self.manager.channel.db.resolve_source_member(*identity, str(context["key"][1]),
+                                                                             context["key"][2])
+                    container = resolved[0] if resolved else saved
+                successor["container_id"] = container.master_msg_id
+                successor["required_sender"] = container.sender_bot_id or "__main__"
             return encode_aggregation(successor)
 
         current_payload = self.queue.aggregation_context(row.id)

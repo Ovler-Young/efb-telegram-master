@@ -1991,7 +1991,7 @@ class OutboundQueue:
         *, history_keys: Iterable[str] = (), logical_split: Optional[dict] = None,
     ) -> tuple[int, Future]:
         request_list = list(requests)
-        if not request_list:
+        if not request_list and not (logical_split and logical_split.get("after")):
             raise QueueEnqueueError("Queued request sequence cannot be empty.")
         with self._lock:
             self.connection  # Reject closed queues before creating sidecars.
