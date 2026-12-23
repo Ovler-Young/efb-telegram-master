@@ -1,4 +1,5 @@
 import copy
+import os
 import pickle
 import threading
 from types import SimpleNamespace
@@ -7,8 +8,10 @@ import datetime
 from pathlib import Path
 
 import pytest
+from PIL import Image
+from telegram.constants import FileSizeLimit
 from telegram.error import BadRequest, NetworkError, TimedOut
-from telegram import Animation, Document, Message, Chat, MessageEntity, PhotoSize, Sticker
+from telegram import Animation, Document, InputMediaDocument, Message, Chat, MessageEntity, PhotoSize, Sticker
 from ehforwarderbot import MsgType, Channel
 from ehforwarderbot.chat import ChatMember, GroupChat, PrivateChat, SystemChat
 from ehforwarderbot.status import MessageRemoval
@@ -1031,11 +1034,11 @@ def test_text_after_a_photo_joins_its_caption_and_follows_edits_and_removal(runt
     assert MsgLog.select().count() == 1
 
 
-def fill(handler, uid, kind=MsgType.Image):
+def fill(handler, uid, kind=MsgType.Image, path=Path(__file__).parent.parent / "mocks" / "A.png"):
     message = source(uid, "")
     message.chat.members.append(message.author)
     message.type, message.edit, message.edit_media = kind, True, True
-    message.path = Path(__file__).parent.parent / "mocks" / "A.png"
+    message.path = path
     message.file, message.filename = message.path.open("rb"), "picture.gif"
     message.vendor_specific = {SlaveMessageProcessor.PICTURE_FILL_VENDOR_KEY: True}
     handler.send_message(message)
@@ -1051,8 +1054,9 @@ def accept_media_edits(manager, error=None):
         if error:
             raise error
         old = transport.messages[message_id]
-        transport.messages[message_id] = Message(
-            message_id, old.date, old.chat, photo=[PhotoSize("photo-file", "photo-unique", 100, 100)])
+        transport.messages[message_id] = Message(message_id, old.date, old.chat, **(
+            {"document": Document("document-file", "document-unique")} if isinstance(media, InputMediaDocument)
+            else {"photo": [PhotoSize("photo-file", "photo-unique", 100, 100)]}))
         return SendReceipt(transport.messages[message_id], sender_bot_id=_sender_bot_id)
 
     manager.edit_message_media = edit_message_media
@@ -1081,6 +1085,27 @@ def test_fill_turns_a_merged_text_into_a_picture_that_edits_and_removal_still_fo
     assert manager.transport.calls[2][0] == "edit_message_caption"
     assert "<s>first &lt;body&gt;</s>" in manager.transport.calls[2][2]
     assert manager.transport.calls[2][2].endswith("[picture missing]")
+
+
+@pytest.mark.parametrize("sides, file_size", [
+    ((8, 8), FileSizeLimit.PHOTOSIZE_UPLOAD + 1),
+    ((100, 2100), None),
+    ((5100, 5100), None),
+])
+def test_fill_with_a_picture_telegram_refuses_as_a_photo_makes_the_text_a_file(runtime, tmp_path, sides, file_size):
+    manager = runtime
+    append(manager, "one", 1, "[picture missing]")
+    complete(manager)
+    accept_media_edits(manager)
+    path = tmp_path / "picture.png"
+    Image.new("1", sides).save(path)
+    if file_size:
+        os.truncate(path, file_size)
+    fill(processor(manager), "one", path=path)
+    sent, filled = manager.transport.calls
+    assert (filled[0], filled[2]) == ("edit_message_media", sent[2])
+    row = MsgLog.get()
+    assert (row.msg_type, row.media_type, row.file_id) == ("Image", "Document", "document-file")
 
 
 @pytest.mark.parametrize("posted, caption", [

@@ -2,6 +2,7 @@
 # ruff: noqa: F811 (the fixtures from other modules)
 import contextlib
 import datetime
+import os
 import re
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,7 +12,17 @@ from ehforwarderbot import Channel, coordinator
 from ehforwarderbot.chat import ChatMember, PrivateChat
 from ehforwarderbot.status import MessageReactionsUpdate, MessageRemoval
 from PIL import Image
-from telegram import Animation, Chat, InputFile, Message, PhotoSize, Update, User
+from telegram import (
+    Animation,
+    Chat,
+    Document,
+    InputFile,
+    Message,
+    PhotoSize,
+    Update,
+    User,
+)
+from telegram.constants import FileSizeLimit
 from telegram.error import BadRequest, RetryAfter
 
 from efb_telegram_master import TelegramChannel
@@ -46,6 +57,8 @@ def chat(runtime, shown, monkeypatch):
     runtime.transport.send_animation = lambda chat_id, animation, caption, **_: answer(
         f"animation {animation.filename}: {caption}", caption="",
         animation=Animation(f"id of {animation.filename}", "u", 1, 1, 1))
+    runtime.transport.send_document = lambda chat_id, document, caption, **_: answer(
+        f"document {document.filename}: {caption}", caption="", document=Document(f"id of {document.filename}", "u"))
     runtime.transport.delete_message = lambda chat_id, message_id: shown.update({message_id: None}) or True
     return shown
 
@@ -94,6 +107,17 @@ def test_pictures_at_most_15_seconds_apart_share_a_message(runtime, chat, aggreg
         drain(runtime)
     assert visible(chat) == expected
     assert not list(runtime._outbound_queue.media_dir.iterdir())
+
+
+def test_a_run_goes_on_after_a_first_picture_too_large_for_a_photo(runtime, chat):
+    slave_messages = processor(runtime)
+    post(slave_messages, "a", 0, adapt=lambda message: os.truncate(message.path, FileSizeLimit.PHOTOSIZE_UPLOAD + 1))
+    drain(runtime)
+    assert visible(chat) == ["document a.png: Alice:\n🖼️"]
+    for uid, at in (("b", 1), ("c", 2)):
+        post(slave_messages, uid, at)
+        drain(runtime)
+    assert visible(chat) == ["[a.png]<tg-collage>[b.png][c.png]</tg-collage>"]
 
 
 def test_the_pictures_that_wait_go_out_together(runtime, make_queue, chat):

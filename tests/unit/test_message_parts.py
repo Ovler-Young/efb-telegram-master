@@ -82,7 +82,7 @@ def shown(runtime):  # noqa: F811
         if "rich_message" in api_kwargs:
             rich = api_kwargs["rich_message"]
             files = [(entry["media"]["type"], name(entry["media"]["media"], api_kwargs)) for entry in rich["media"]]
-            messages[message_id] = re.sub(r'<(\w+) src="tg://\w+\?id=(\d+)"(?:/>|></\1>)',
+            messages[message_id] = re.sub(r'<([\w-]+) src="tg://\w+\?id=(\d+)"(?:/>|></\1>)',
                                           lambda tag: f"[{files[int(tag[2])][1]}]", rich["html"])
             return {**answer, "rich_message": {"blocks": [
                 {"type": kind, kind: [{"file_id": f"id of {file}"}]} for kind, file in files]}}

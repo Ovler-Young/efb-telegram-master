@@ -1,9 +1,11 @@
 from io import BytesIO
+import os
 import threading
 import time
 import pytest
 from pytest import fixture
-from telegram import InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto
+from telegram import InlineKeyboardMarkup, InlineKeyboardButton, InputMediaDocument, InputMediaPhoto
+from telegram.constants import FileSizeLimit
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from typing import cast
 from PIL import Image
@@ -675,6 +677,33 @@ def test_refused_media_edit_in_place_sends_nothing(remote, tmp_path):
     processor.bot.send_document.assert_not_called()
     processor.bot.send_message.assert_not_called()
     processor.logger.warning.assert_called_once()
+
+
+@pytest.mark.parametrize("extra_bytes, as_file", ((0, False), (1, True)))
+def test_picture_over_the_size_limit_of_photos_goes_out_as_a_file(extra_bytes, as_file, tmp_path):
+    processor = build_slave_message_processor()
+    path = tmp_path / "image.png"
+    Image.new("RGB", (8, 8)).save(path)
+    os.truncate(path, FileSizeLimit.PHOTOSIZE_UPLOAD + extra_bytes)
+    msg = build_remote_image_message()
+    msg.vendor_specific, msg.path, msg.filename = {}, path, "image.png"
+
+    msg.file = path.open("rb")
+    processor.slave_message_image(msg, 100, None, "Alice:", "", target_msg_id=300)
+
+    sent, unused = processor.bot.send_photo, processor.bot.send_document
+    if as_file:
+        sent, unused = unused, sent
+    sent.assert_called_once()
+    unused.assert_not_called()
+    kwargs = sent.call_args.kwargs
+    assert (kwargs["prefix"], kwargs["caption"], kwargs["reply_to_message_id"]) == ("Alice:", "remote &lt;image&gt;", 300)
+
+    msg.file, msg.edit_media = path.open("rb"), True
+    processor.slave_message_image(msg, 100, None, "Alice:", "", old_msg_id=(100, 10))
+
+    media = processor.bot.edit_message_media.call_args.kwargs["media"]
+    assert isinstance(media, InputMediaDocument if as_file else InputMediaPhoto)
 
 
 def build_in_place_animation_message(tmp_path) -> SimpleNamespace:

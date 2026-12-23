@@ -561,8 +561,7 @@ class SlaveMessageProcessor(LocaleMixin):
             size = msg.file.seek(0, 2)
             if animated:
                 kind = TGMsgType.Animation if size >= self.MIN_INNER_ANIMATION_SIZE else TGMsgType.Document
-            elif (self.flag("send_image_as_file") or size > telegram.constants.FileSizeLimit.PHOTOSIZE_UPLOAD
-                    or self._too_large_for_photo(msg)):
+            elif self.flag("send_image_as_file") or self._too_large_for_photo(msg):
                 kind = TGMsgType.Document
             else:
                 kind = TGMsgType.Photo
@@ -681,7 +680,8 @@ class SlaveMessageProcessor(LocaleMixin):
                                                          for index, command in enumerate(source.commands)])
             chat_id, message_id = utils.message_id_str_to_id(
                 utils.TgChatMsgIDStr(log.master_msg_id_alt or log.master_msg_id))
-            media_type = InputMediaPhoto if msg.type == MsgType.Image else InputMediaAnimation
+            media_type = (InputMediaAnimation if msg.type == MsgType.Animation
+                          else InputMediaDocument if self._too_large_for_photo(msg) else InputMediaPhoto)
             pool = self.bot.bot_pool
             # The saved sender may be missing or wrong, and only the bot that sent a message can edit it.
             senders = list(dict.fromkeys([log.sender_bot_id, None, *(str(bot.bot_id) for bot in (pool.bots if pool else ()))]))
@@ -1329,6 +1329,10 @@ class SlaveMessageProcessor(LocaleMixin):
         #        aspect ratio (longer to shorter side ratio) is greater than IMG_SIZE_RATIO,
         #    send as file.
         # 3. If the picture is too thin -- aspect ratio grater than IMG_SIZE_MAX_RATIO, send as file.
+        # 4. If the file is larger than Telegram takes as a photo, send as file.
+        assert msg.file is not None
+        if msg.file.seek(0, 2) > telegram.constants.FileSizeLimit.PHOTOSIZE_UPLOAD:
+            return True
         if msg.path is None:  # Only a file object, whose size is not looked up.
             return False
         try:
