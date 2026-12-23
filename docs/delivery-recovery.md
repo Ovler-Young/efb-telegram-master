@@ -27,14 +27,15 @@ confirm the send ... sending it once more`. A call whose caller waits for the
 answer (creating a forum topic, for example) is held at once.
 
 A flood wait (`RetryAfter`) counts for the bot that got it, and another bot in the
-chat may take the refused row at once. Telegram limits the GIFs of a bot over all
-chats together. So a wait on a GIF, or on a message or edit with a GIF in it, stops
-the GIFs of that bot in every chat, while its texts and pictures go on. Any other
-wait stops everything the bot sends to that chat. If every bot has to wait, the row
-goes out by the first one whose wait ends, and only the later rows of its topic
-stay behind it. That a text has GIFs in it is known only once the row was tried;
-from then on it is not offered to a bot that waits for GIFs. Waits are not stored:
-after a restart each bot is asked once more, which does not lengthen its wait.
+chat may take the refused row at once. Telegram limits how many GIFs a bot uploads,
+over all chats together; GIFs sent by their file ID do not count. So a wait on a call
+that uploads a GIF, alone or in a message or edit, stops the GIFs of that bot in
+every chat, while its texts, pictures and stickers go on. Any other wait stops
+everything the bot sends to that chat. If every bot has to wait, the row goes out
+by the first one whose wait ends, and only the later rows of its topic stay behind
+it. That a text has GIFs in it is known only once the row was tried; from then on
+it is not offered to a bot that waits for GIFs. Waits are not stored: after a
+restart each bot is asked once more, which does not lengthen its wait.
 
 A text or caption edit (`edit_message_text`, `edit_message_caption`) whose
 result is ambiguous for the same reasons is not held, unless it appends new

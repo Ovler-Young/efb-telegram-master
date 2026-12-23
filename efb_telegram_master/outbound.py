@@ -3151,16 +3151,15 @@ class OutboundQueue:
 
     @classmethod
     def carries_gif(cls, operation: str, payload) -> bool:
-        """Whether the call sends a GIF, alone, in a text or as a copy, or puts one into a message."""
+        """Whether the call uploads a GIF, alone or in a message. One sent by its file ID does not count for the limit."""
         if operation == "send_animation":
             return True
         try:
             args, kwargs = cls.decode_payload_raw(bytes(payload))
         except InvalidQueuedPayloadError:
             return False
-        return (kwargs.get(HISTORY_REPLAY_KEY, {}).get("fallback_operation") == "send_animation"
-                or any(isinstance(item, InputMediaAnimation)
-                       for item in (*args, kwargs.get("media"), *kwargs.get(RICH_MEDIA_KEY, ()))))
+        return any(isinstance(item, InputMediaAnimation) and not isinstance(item.media, str)
+                   for item in (*args, kwargs.get("media"), *kwargs.get(RICH_MEDIA_KEY, ())))
 
     def earlier_try_unconfirmed(self, row_id: int) -> bool:
         """Whether Telegram did not confirm an earlier try of this row."""

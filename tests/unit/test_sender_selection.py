@@ -9,7 +9,6 @@ from telegram import InputMediaAnimation, InputMediaPhoto
 from efb_telegram_master.bot_manager import TelegramBotManager
 from efb_telegram_master.bot_pool import BotPool
 from efb_telegram_master.outbound import (
-    HISTORY_REPLAY_KEY,
     RICH_MEDIA_KEY,
     OutboundQueue,
     QueuedCall,
@@ -250,11 +249,10 @@ def test_retry_after_cooldown_leaves_another_sender_for_the_same_chat_selectable
 
 @pytest.mark.parametrize("refused", [
     _task(operation="send_animation"),
-    _task(operation="send_message", **{RICH_MEDIA_KEY: [InputMediaPhoto("photo"), InputMediaAnimation("gif")]}),
-    _task(operation="edit_message_text", **{RICH_MEDIA_KEY: [InputMediaAnimation("gif")]}),
-    _task(operation="edit_message_media", priority=1, media=InputMediaAnimation("gif")),
-    _task(operation="copy_message", **{HISTORY_REPLAY_KEY: {"fallback_operation": "send_animation"}}),
-], ids=["gif", "in-a-message", "in-an-edit", "replacing-a-file", "copied"])
+    _task(operation="send_message", **{RICH_MEDIA_KEY: [InputMediaPhoto("ID"), InputMediaAnimation(b"gif")]}),
+    _task(operation="edit_message_text", **{RICH_MEDIA_KEY: [InputMediaAnimation("ID"), InputMediaAnimation(b"gif")]}),
+    _task(operation="edit_message_media", priority=1, media=InputMediaAnimation(b"gif")),
+], ids=["gif", "in-a-message", "in-an-edit", "replacing-a-file"])
 def test_retry_after_on_gifs_cools_down_only_gifs_but_in_every_chat(
     monkeypatch: pytest.MonkeyPatch, refused: QueuedCall,
 ) -> None:
@@ -273,7 +271,9 @@ def test_retry_after_on_gifs_cools_down_only_gifs_but_in_every_chat(
     assert manager._cooldown_snapshot() == {"main": 300.0, "auxiliary": 0.0}
 
 
-@pytest.mark.parametrize("files", [{}, {RICH_MEDIA_KEY: [InputMediaPhoto("photo")]}], ids=["text", "picture-in-a-text"])
+@pytest.mark.parametrize("files", [
+    {}, {RICH_MEDIA_KEY: [InputMediaPhoto(b"photo")]}, {RICH_MEDIA_KEY: [InputMediaAnimation("ID")]},
+], ids=["text", "picture-in-a-text", "gif-by-its-file-id"])
 def test_other_retry_after_still_cools_down_the_whole_chat(monkeypatch: pytest.MonkeyPatch, files: dict) -> None:
     manager = _manager()
     monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", _now)
