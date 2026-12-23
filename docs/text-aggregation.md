@@ -229,6 +229,11 @@ part is a source member under one shared header.
 - Parts that exceed Telegram's limits (50 files or 32,768 characters) go out as
   several messages in order. The cut is between two senders of a forwarded
   record where possible.
+- The same happens to parts with more GIFs than `ANIMATION_LIMIT` in
+  `aggregate.py`. A bot can send about 10 GIFs in five minutes, and Telegram
+  refuses a message with more of them every time. A message that is already in
+  the queue is cut when it is sent. A delivered message with more GIFs keeps
+  them, and still takes edits and removals.
 - Any other part, such as a sticker or a file, is a message of its own between
   the parts before and after it.
 - If the last part has not come 60 seconds after the first one, the parts that

@@ -4,21 +4,24 @@ import re
 import tempfile
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from ehforwarderbot import MsgType, coordinator
 from ehforwarderbot.chat import PrivateChat
 from PIL import Image
 from telegram import Chat, Message, PhotoSize, Sticker
+from telegram.error import RetryAfter
 
+from efb_telegram_master.aggregate import ANIMATION_LIMIT
 from efb_telegram_master.db import MsgLog, MsgLogMember
+from efb_telegram_master.live_aggregate import LiveTextAggregation
 from efb_telegram_master.qq_sticker import VENDOR_KEY
 from efb_telegram_master.queued_log import MESSAGE_PART_VENDOR_KEY
 from efb_telegram_master.slave_message import SlaveMessageProcessor
 from tests.unit.test_live_aggregate import source
 from tests.unit.test_live_aggregate_members import click, handler, incoming  # noqa: F401
-from tests.unit.test_live_aggregate_runtime import runtime  # noqa: F401
+from tests.unit.test_live_aggregate_runtime import complete, runtime  # noqa: F401
 from tests.unit.test_live_aggregate_source import drain, processor, remove, restart
 
 KINDS = {".png": MsgType.Image, ".gif": MsgType.Animation, ".mp4": MsgType.Video}
@@ -147,6 +150,121 @@ def test_a_message_over_the_limits_becomes_several_in_order(runtime, shown):  # 
     messages = [re.findall(r"\d+\.png|Bob|Eve", message) for message in shown.values()]
     assert messages[:4] == [pictures[:50], pictures[50:], ["Bob", *pictures[:30]], ["Eve", *pictures[30:]]]
     assert [len(re.findall("[xy]", message)) for message in shown.values()][4:] == [193, 0, 28000]
+
+
+def refuse_next(runtime, meanwhile=lambda: None):  # noqa: F811
+    """Telegram answers the next message with files with a flood wait; ``meanwhile`` runs before ETM takes note of it."""
+    scheduler = runtime._outbound_scheduler
+    with patch.object(runtime.transport, "do_api_request", side_effect=RetryAfter(300)):
+        scheduler.dispatch_once()
+        assert isinstance(next(iter(scheduler.in_flight.values())).future.exception(timeout=2), RetryAfter)
+    meanwhile()
+    scheduler.harvest_completed()
+
+
+# 20 texts and 20 GIFs in turn, and a text at the end.
+GIF_RECORD = [content for number in range(10, 30) for content in (f"text {number}", f"{number}.gif")] + ["end"]
+CUT = 2 * ANIMATION_LIMIT + 1  # A message also takes the text before the GIF that is too much for it.
+PIECES = [GIF_RECORD[:CUT], *(GIF_RECORD[start:start + 2 * ANIMATION_LIMIT]
+                              for start in range(CUT, len(GIF_RECORD), 2 * ANIMATION_LIMIT))]
+
+
+def words(shown):
+    return [re.findall(r"text \d+|\d+\.gif|end|later|a sticker", message) for message in shown.values()]
+
+
+@pytest.fixture
+def without_limit(monkeypatch):
+    """Lets every message have all its GIFs, as in an earlier version, until it is undone."""
+    with monkeypatch.context() as earlier_version:
+        earlier_version.setattr(LiveTextAggregation, "fits", lambda *_, **__: True)
+        yield earlier_version
+
+
+@pytest.mark.parametrize("between", ["nothing", "a restart", "a flood wait"])
+@pytest.mark.parametrize("stored_by_an_earlier_version", [False, True])
+def test_a_message_with_many_gifs_becomes_several_in_order(
+        runtime, make_queue, shown, without_limit, stored_by_an_earlier_version, between):  # noqa: F811
+    runtime.channel.flag.config["text_aggregation"] = True
+    if not stored_by_an_earlier_version:
+        without_limit.undo()
+    send(processor(runtime), "m", *GIF_RECORD)
+    without_limit.undo()
+    for number in range(1, len(PIECES)):
+        complete(runtime)
+        if between == "a restart":
+            restart(runtime, make_queue)
+        elif between == "a flood wait":
+            refuse_next(runtime)
+        assert words(shown) == PIECES[:number]
+    processor(runtime).send_message(message_of("later", "later"))
+    drain(runtime)
+    assert words(shown) == [*PIECES[:-1], [*PIECES[-1], "later"]]
+    assert MsgLogMember.select().count() == len(GIF_RECORD) + 1
+    assert not list(runtime._outbound_queue.media_dir.iterdir())
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_what_waited_for_a_message_with_many_gifs_follows_its_last_piece(
+        runtime, make_queue, shown, without_limit, restarted):  # noqa: F811
+    runtime.channel.flag.config["text_aggregation"] = True
+    slave_messages = processor(runtime)
+    send(slave_messages, "m", *GIF_RECORD, "sticker b.png")
+    without_limit.undo()
+    complete(runtime)
+    if restarted:
+        restart(runtime, make_queue)
+    slave_messages.send_message(message_of("later", "later"))
+    drain(runtime)
+    assert words(shown) == [*PIECES, ["a sticker"], ["later"]]
+
+
+def test_an_edit_and_a_text_between_the_pieces_of_a_message_with_many_gifs(
+        runtime, shown, without_limit):  # noqa: F811
+    runtime.channel.flag.config["text_aggregation"] = True
+    slave_messages = processor(runtime)
+    send(slave_messages, "m", *GIF_RECORD)
+    without_limit.undo()
+    for _ in PIECES[:-1]:
+        complete(runtime)
+    change(slave_messages, f"m_{len(GIF_RECORD) - len(PIECES[-1]) - 1}", "text 99")
+    slave_messages.send_message(message_of("later", "later"))
+    drain(runtime)
+    assert words(shown) == [*PIECES[:-2], [*PIECES[-2][:-1], "text 99"], [*PIECES[-1], "later"]]
+
+
+def test_a_recall_stops_the_pieces_that_are_not_sent_yet(runtime, shown, without_limit):  # noqa: F811
+    slave_messages = processor(runtime)
+    send(slave_messages, "m", *GIF_RECORD)
+    without_limit.undo()
+    complete(runtime)
+    remove(slave_messages, "m")
+    drain(runtime)
+    assert words(shown) == [PIECES[0]]
+    assert "<s>text 10</s>" in shown[1]
+
+
+def test_a_change_made_before_a_message_with_many_gifs_was_split_is_not_lost(runtime, shown, without_limit):  # noqa: F811
+    slave_messages = processor(runtime)
+    runtime.sender_id = "auxiliary"
+    send(slave_messages, "m", *GIF_RECORD)
+    refuse_next(runtime, meanwhile=lambda: change(slave_messages, "m", "text 99"))
+    without_limit.undo()
+    drain(runtime)
+    assert words(shown) == [["text 99", *PIECES[0][1:]], *PIECES[1:]]
+
+
+def test_a_delivered_message_with_many_gifs_still_changes(runtime, shown, without_limit):  # noqa: F811
+    slave_messages = processor(runtime)
+    send(slave_messages, "m", *GIF_RECORD)
+    drain(runtime)
+    without_limit.undo()
+    change(slave_messages, "m", "text 99")
+    drain(runtime)
+    assert words(shown) == [["text 99", *GIF_RECORD[1:]]]
+    remove(slave_messages, "m")
+    drain(runtime)
+    assert "<s>text 99</s>" in shown[1] and "<s>end</s>" in shown[1] and len(shown) == 1
 
 
 def test_the_parts_that_came_are_sent_if_the_last_one_never_comes(runtime, shown, monkeypatch):  # noqa: F811
