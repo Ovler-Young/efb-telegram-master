@@ -1099,7 +1099,9 @@ class LiveTextAggregation:
             pending_id = self.pending_sources.get(member_identity(member))
             payload = self.queue.aggregation_context(pending_id) if pending_id else None
             pending = decode_aggregation(payload) if payload else None
-            if pending and pending["kind"] == ContextKind.LOGICAL and tuple(pending["key"]) == tuple(key):
+            # A photo that the batch was about to replace when Telegram refused it is not one of its members.
+            if (pending and pending["kind"] == ContextKind.LOGICAL and tuple(pending["key"]) == tuple(key)
+                    and member_identity(member) in map(member_identity, pending["members"])):
                 index = next(index for index, child in enumerate(pending["members"]) if member_identity(child) == member_identity(member))
                 before, after = copy.deepcopy(pending), copy.deepcopy(pending)
                 before["members"] = pending["members"][:index]

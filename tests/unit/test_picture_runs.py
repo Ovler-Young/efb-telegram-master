@@ -411,6 +411,26 @@ def test_changes_during_a_flood_wait_are_shown_where_the_picture_ends_up(runtime
     assert not list(runtime._outbound_queue.media_dir.iterdir())
 
 
+def test_a_picture_that_changes_after_a_flood_wait_on_its_replacement_is_kept(runtime, chat):
+    slave_messages, send_request = processor(runtime), runtime.transport.do_api_request
+    for uid, at, runtime.sender_id in (("a", 0, "700"), ("b", 1, None)):  # The second bot cannot replace the photo of the first.
+        post(slave_messages, uid, at)
+        drain(runtime)
+
+    def flood_wait(*_, **__):
+        raise RetryAfter(0)
+
+    runtime.transport.do_api_request = flood_wait
+    post(slave_messages, "c", 2)
+    with during_the_next_call(runtime):
+        runtime.transport.do_api_request = send_request
+    change(slave_messages, "b", "x.png")
+    drain(runtime)
+    messages = visible(chat)
+    assert len(messages) == 3 and messages[0] == "photo a.png: Alice:\n🖼️"
+    assert messages[1].startswith("photo c.png: ") and messages[2] == "photo x.png: Alice:\n🖼️"
+
+
 def test_pictures_that_come_during_an_edit_share_the_next_one(runtime, chat):
     slave_messages, send_request, requests = processor(runtime), runtime.transport.do_api_request, []
     runtime.transport.do_api_request = lambda method, **request: requests.append(method) or send_request(method, **request)
