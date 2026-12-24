@@ -1,4 +1,5 @@
 """A queued text with several pictures in it: a refused picture or message, a lost answer, the limits."""
+import time
 
 import pytest
 from telegram import InputFile, InputMediaDocument, InputMediaPhoto, InputMediaVideo
@@ -15,7 +16,9 @@ from efb_telegram_master.outbound import (
     SenderSelection,
 )
 from tests.unit.test_delivery_uncertainty import (
+    _skip_time,
     accepted_then_lost_response,
+    delivered_message,
     setup_manager,
 )
 from tests.unit.test_unconfirmed_edits import CHAT, OPERATIONS, _edit, _row, _run
@@ -29,6 +32,9 @@ class Telegram:
         self.lost_search_answers = lost_search_answers
         self.calls_before_a_wait = calls_before_a_wait
         self.send_message = self.edit_message_text = None
+
+    def refusal(self, picture):
+        return "IMAGE_PROCESS_FAILED" if picture.startswith("bad") else None
 
     def do_api_request(self, method, api_kwargs, **timeouts):
         self.timeouts.append(timeouts)
@@ -46,8 +52,8 @@ class Telegram:
             upload = next((value for value in api_kwargs.values()
                            if isinstance(value, InputFile) and value.attach_uri == source), None)
             content = upload.input_file_content.read().decode() if upload else source
-            if content.startswith("bad"):
-                raise BadRequest("IMAGE_PROCESS_FAILED")
+            if refusal := self.refusal(content):
+                raise BadRequest(refusal)
             files.append(content.removeprefix("id of "))
         if "id=none" in message["html"]:
             raise BadRequest("Bad Request: RICH_MESSAGE_PHOTO_INVALID")  # The library changes the case of this text.
@@ -80,6 +86,7 @@ def _queue(queue, operation, text, *contents, temporary=(), after=None, **kwargs
 def _manager(queue, telegram):
     manager = setup_manager(queue)
     manager.TRANSPORT_RETRY_SECONDS = 0
+    manager.REFUSED_PICTURE_WAITS = ()
     manager._bot = telegram
     return manager
 
@@ -160,6 +167,68 @@ def test_a_message_refused_only_for_a_while_still_arrives_whole(tmp_path, make_q
     row_id, _waiter = _queue(queue, "send_message", "text", b"one", b"two")
     _run(_manager(queue, telegram))
     assert [files for _html, files in telegram.posted] == [["one", "two"]] and _row(queue, row_id) is None
+
+
+class SlowTelegram(Telegram):
+    """Refuses a bad picture only for some seconds, also one that comes alone."""
+
+    def __init__(self, seconds):
+        super().__init__()
+        self.takes_it_from = time.time() + seconds
+
+    def refusal(self, picture):
+        if picture == "dead link":
+            return "Wrong type of the web page content"
+        return super().refusal(picture) if time.time() < self.takes_it_from else None
+
+    def send_photo(self, chat_id, photo):
+        picture = photo.input_file_content.read().decode()
+        if refusal := self.refusal(picture):
+            raise BadRequest(refusal)
+        self.posted.append(("", [picture]))
+        return delivered_message()
+
+    def edit_message_media(self, media, chat_id, message_id):
+        return self.send_photo(chat_id, media.media)
+
+
+def _posted_in_five_minutes(tmp_path, monkeypatch, make_queue, seconds, request, restarted=False):
+    """Queue a call with a picture that is refused for some seconds, a text behind it and one in another topic."""
+    skip, queue, telegram = _skip_time(monkeypatch), make_queue(tmp_path), SlowTelegram(seconds)
+    queue.enqueue_many([request], lambda _: lambda chat_id, **_: None)
+    _rich(queue, "send_message", "behind")
+    _rich(queue, "send_message", "elsewhere", message_thread_id=2)
+    for second in range(0, 300, 5):
+        if second == 0 or restarted and second == 10:
+            queue.close()
+            queue = make_queue(tmp_path)
+            manager = setup_manager(queue)
+            manager._bot = telegram
+        _run(manager)
+        skip(5)
+        if second == 0:
+            assert telegram.posted == [("elsewhere", [])]
+    assert telegram.posted[-1] == ("behind", []) and not list(queue.media_dir.iterdir())
+    return [files for _html, files in telegram.posted[1:-1]]
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("first, seconds, shown", [
+    ("one", 200, ["one", "bad", "three"]), ("dead link", 200, ["bad", "three"]), ("one", 1000, ["one", "three"])])
+def test_a_picture_is_left_out_only_if_telegram_still_refuses_it_minutes_later(
+        tmp_path, monkeypatch, make_queue, first, seconds, shown, restarted):
+    request = QueueRequest("send_message", (), {"chat_id": CHAT, "text": "text", RICH_MEDIA_KEY: [
+        InputMediaPhoto(content) for content in (first, b"bad", b"three")]})
+    assert _posted_in_five_minutes(tmp_path, monkeypatch, make_queue, seconds, request, restarted) == [shown]
+
+
+@pytest.mark.parametrize("seconds, shown", [(200, [["bad"]]), (1000, [])])
+@pytest.mark.parametrize("operation, kwargs", [("send_photo", {"photo": b"bad"}), ("edit_message_media", {
+    "media": InputMediaPhoto(b"bad"), "message_id": 100, "_required_sender_bot_id": "__main__"})])
+def test_a_lone_picture_is_tried_again_for_minutes(
+        tmp_path, monkeypatch, make_queue, operation, kwargs, seconds, shown):
+    request = QueueRequest(operation, (), {"chat_id": CHAT, **kwargs})
+    assert _posted_in_five_minutes(tmp_path, monkeypatch, make_queue, seconds, request) == shown
 
 
 @pytest.mark.parametrize("file_is_gone", [False, True])
