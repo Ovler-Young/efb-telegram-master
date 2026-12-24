@@ -6,6 +6,7 @@ import math
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import peewee
 import pytest
@@ -213,6 +214,23 @@ def test_another_bot_makes_the_pack_that_telegram_refuses_the_main_bot_and_still
     wait_until(lambda: not packs._wanted)
     assert list(shop.bot.titles) == [HELPER_PACK.format(12), HELPER_PACK.format(34), PACK.format(56)]
     assert shop.bot.calls.count("create_new_sticker_set") == 2
+
+
+def test_a_failed_read_does_not_shorten_the_wait_of_a_refused_bot(shop, monkeypatch):
+    shop.add_bot("helper_bot")
+    shop.bot.errors.append(RetryAfter(18878))
+    packs = shop.packs("12")
+    packs.start()
+    wait_until(lambda: not packs._wanted)
+    with monkeypatch.context() as patch:
+        patch.setattr(shop.bot, "get_sticker_set", AsyncMock(side_effect=TimedOut()))
+        packs.request("34")
+        wait_until(lambda: packs._wanted["34"])
+    shop.now += qq_sticker.SET_RETRY_SECONDS
+    packs.request("34")
+    wait_until(lambda: not packs._wanted)
+    assert list(shop.bot.titles) == [HELPER_PACK.format(12), HELPER_PACK.format(34)]
+    assert shop.bot.calls.count("create_new_sticker_set") == 1
 
 
 def test_the_pack_comes_after_the_shortest_wait_if_telegram_refuses_every_bot(shop, monkeypatch):
