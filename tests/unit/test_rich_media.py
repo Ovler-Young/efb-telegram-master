@@ -350,19 +350,25 @@ def test_a_rich_message_whose_answer_is_lost_twice_is_held(tmp_path, make_queue)
         waiter.result(timeout=1)
 
 
-@pytest.mark.parametrize("gone", [False, True])
-def test_a_rich_message_goes_out_through_the_bot_it_names_or_is_held(tmp_path, make_queue, gone):
+@pytest.mark.parametrize("bots, usable", [
+    ([_auxiliary(700)], True),
+    ([], False),
+    ([_auxiliary(700, disabled=True)], False),
+    ([_auxiliary(700, membership=False)], False),
+], ids=["usable", "did not start", "disabled", "not a member"])
+def test_rich_messages_go_out_in_order_through_the_bot_they_name_or_else_another(tmp_path, make_queue, bots, usable):
     queue, named, main = make_queue(tmp_path), Telegram(), Telegram()
-    auxiliary = _auxiliary(700, disabled=gone)
-    auxiliary.bot = named
+    for auxiliary in bots:
+        auxiliary.bot = named
     manager = _manager(queue, main)
-    manager.bot_pool = BotPool([auxiliary], manager)
-    row_id, _waiter = _rich(queue, "send_message", "text", b"one", _required_sender_bot_id="700")
+    manager.bot_pool = BotPool(bots, manager)
+    posts = [("first", [b"one"]), ("second", []), ("third", [b"two", b"three"])]
+    row_ids = [_rich(queue, "send_message", text, *contents, message_thread_id=3, _required_sender_bot_id="700")[0]
+               for text, contents in posts]
     _run(manager)
-    assert [files for _html, files in named.posted] == ([] if gone else [["one"]]) and not main.timeouts
-    assert (_row(queue, row_id) or [None])[0] == (
-        "supplement_failed:RequiredSenderUnavailableError" if gone else None)
-    assert len(list(queue.media_dir.iterdir())) == gone
+    sender, other = (named, main) if usable else (main, named)
+    assert [files for _html, files in sender.posted] == [["one"], [], ["two", "three"]] and not other.timeouts
+    assert [_row(queue, row_id) for row_id in row_ids] == [None] * 3 and not list(queue.media_dir.iterdir())
 
 
 def test_a_video_keeps_its_shape_and_length(tmp_path, make_queue):
