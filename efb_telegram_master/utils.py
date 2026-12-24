@@ -521,7 +521,7 @@ def smaller_photo(file: IO[bytes]) -> IO[bytes] | None:
             if photo.tell() <= telegram.constants.FileSizeLimit.PHOTOSIZE_UPLOAD:
                 photo.seek(0)
                 return photo
-        except Exception as error:  # Pillow raises errors of many kinds for a broken or very large picture.
+        except Exception as error:  # noqa: BLE001 - Pillow raises errors of many kinds for a broken or very large picture
             logging.getLogger(__name__).warning("Could not make a smaller copy of a picture: %r", error)
         photo.close()
         return None
