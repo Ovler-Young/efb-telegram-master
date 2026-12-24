@@ -11,9 +11,11 @@ import peewee
 import pytest
 import requests
 from PIL import Image
-from telegram.error import BadRequest, RetryAfter
+from telegram.error import BadRequest, Forbidden, RetryAfter, TimedOut
 
 from efb_telegram_master import qq_sticker, shop_sticker
+from efb_telegram_master.bot_manager import TelegramBotManager
+from efb_telegram_master.bot_pool import BotPool
 from efb_telegram_master.db import MsgLog
 from efb_telegram_master.queued_log import MESSAGE_PART_VENDOR_KEY
 from efb_telegram_master.shop_sticker import VENDOR_KEY, ShopStickerPacks
@@ -30,8 +32,10 @@ from tests.unit.test_qq_sticker import (
     send_text,
     stickers,  # noqa: F401
 )
+from tests.unit.test_sender_selection import Limiter, _auxiliary
 
 PACK = "qq_shop_{}_by_etm_bot"
+HELPER_PACK = "qq_shop_{}_by_helper_bot"
 
 
 def picture(color, picture_format="PNG", mode="RGBA", side=30):
@@ -41,10 +45,17 @@ def picture(color, picture_format="PNG", mode="RGBA", side=30):
 
 
 class ShopBot(FakeStickerBot):
-    def __init__(self):
+    """One bot; it sees the sets of all ``others`` and writes only its own."""
+
+    def __init__(self, username="etm_bot", others=None):
         super().__init__()
+        self.username = username
         self.request = contextlib.nullcontext()
         self.titles = {}
+        if others:
+            self.sets, self.titles = others.sets, others.titles
+        self.free = threading.Event()  # Telegram answers no creation before
+        self.free.set()
         self.refused = b"no such file"
         self.add_errors = []
         self.deleted_at = -math.inf
@@ -54,11 +65,13 @@ class ShopBot(FakeStickerBot):
             raise BadRequest("Sticker_video_long")
 
     async def create_new_sticker_set(self, user_id, name, title, stickers, sticker_type):  # noqa: F811
+        assert name.endswith(f"_by_{self.username}") and self.free.wait(10)
         self._check(stickers)
         await super().create_new_sticker_set(user_id, name, title, stickers, sticker_type)
         self.titles[name] = title
 
     async def add_sticker_to_set(self, user_id, name, sticker):
+        assert name.endswith(f"_by_{self.username}")
         self._check([sticker])
         if time.monotonic() - self.deleted_at < 0.05:  # a minute at Telegram
             raise BadRequest("Stickerset_invalid")
@@ -67,6 +80,7 @@ class ShopBot(FakeStickerBot):
         await super().add_sticker_to_set(user_id, name, sticker)
 
     async def delete_sticker_set(self, name):
+        assert name.endswith(f"_by_{self.username}")
         self._write("delete_sticker_set")
         del self.sets[name]
         self.deleted_at = time.monotonic()
@@ -77,6 +91,7 @@ def shop(runtime, monkeypatch):  # noqa: F811
     """QQ's servers with series of three stickers ``<series>a``, ``<series>b`` and ``<series>c``."""
     db, made = runtime.channel.db, []
     qq = SimpleNamespace(bot=ShopBot(), db=db, silent=set(), gone=set(), now=1000.0)
+    qq.bots = {"etm_bot": qq.bot}
 
     def get(url, timeout):
         name = url.split("/")[-1] if url.endswith(".json") else url.split("/")[-2]
@@ -90,10 +105,14 @@ def shop(runtime, monkeypatch):  # noqa: F811
         return SimpleNamespace(status_code=200, ok=True, content=content)
 
     def packs(*listed):
-        made.append(ShopStickerPacks(db, lambda: qq.bot, "etm_bot", 1, listed))
+        made.append(ShopStickerPacks(db, qq.bots, 1, listed))
         return made[-1]
 
-    qq.packs = packs
+    def add_bot(username):
+        qq.bots[username] = ShopBot(username, qq.bot)
+        return qq.bots[username]
+
+    qq.packs, qq.add_bot = packs, add_bot
     qq.saved = lambda *ids: [row and row.file_id for row in map(db.get_qq_sticker, ids)]
     monkeypatch.setattr(shop_sticker.requests, "get", get)
     monkeypatch.setattr(shop_sticker, "time", SimpleNamespace(monotonic=lambda: qq.now))
@@ -129,6 +148,124 @@ def test_a_new_series_becomes_one_pack_and_its_stickers_are_sent_from_it(sticker
     packs.request("12")
     assert not packs._wanted and not shop.packs("12")._wanted
     assert new_worker(stickers.manager, stickers.bot)._set_index == 1
+
+
+def test_a_series_with_a_saved_pack_of_another_bot_gets_no_second_one(stickers, shop, monkeypatch):  # noqa: F811
+    channel, other = stickers.manager.channel, "qq_shop_206879_by_other_bot"
+    channel.flag.config["text_aggregation"] = False
+    channel.db.add_shop_stickers({"206879b": "saved-file"}, other)
+    channel.shop_sticker_packs = packs = shop.packs("206879", "20687")
+    mark_images(monkeypatch, **{VENDOR_KEY: {"series": "206879", "sticker": "206879b"}})
+    send(stickers, ("first", "Alice", "A.png"))
+    assert stickers.sent == ["saved-file"]
+    packs.start()
+    wait_until(lambda: not packs._wanted)
+    assert list(shop.bot.titles) == [PACK.format(20687)]
+    row = shop.db.get_qq_sticker("206879b")
+    assert (row.file_id, row.sticker_set_name) == ("saved-file", other)
+
+
+def test_no_pack_is_made_again_for_a_series_with_saved_stickers(shop):
+    for series in range(45):
+        shop.db.add_shop_stickers({f"{series}a": f"file-{series}"}, PACK.format(series))
+    helper, packs = shop.add_bot("helper_bot"), shop.packs(*range(45))
+    for series in range(45):
+        packs.request(str(series))
+    packs.request("45")
+    packs.start()
+    wait_until(lambda: not packs._wanted)
+    assert list(shop.bot.titles) == [PACK.format(45)] and not helper.calls
+
+
+def test_another_bot_makes_the_pack_that_telegram_refuses_the_main_bot_and_still_sends_messages(
+        stickers, shop, monkeypatch):  # noqa: F811
+    manager, channel = stickers.manager, stickers.manager.channel
+    channel.flag.config["text_aggregation"] = False
+    helper = shop.add_bot("helper_bot")
+    auxiliary = _auxiliary(10)
+    auxiliary.bot = manager.transport
+    manager.bot_pool, manager._rate_limiter = BotPool([auxiliary], manager), Limiter()
+    manager.select_sender = lambda row, now: TelegramBotManager.select_sender(manager, row, now)
+    manager._bot_chat_disabled_until[None, -100] = math.inf  # so that messages go out by the other bot
+    channel.shop_sticker_packs = packs = shop.packs()
+    shop.bot.errors.append(RetryAfter(18878))
+    helper.free.clear()
+    packs.start()
+    mark_images(monkeypatch, **{VENDOR_KEY: {"series": "12", "sticker": "12b"}})
+    send(stickers, ("first", "Alice", "A.png"))
+    wait_until(lambda: packs._maker == "helper_bot")
+    send_text(stickers, "during the call")
+    assert finish(stickers) == ["send_sticker", "send_message"]
+    assert [row.sender_bot_id for row in MsgLog.select()] == ["10", "10"]
+    helper.free.set()
+    wait_until(lambda: not packs._wanted)  # the clock stands still
+    assert shop.bot.titles == {HELPER_PACK.format(12): "Series 12"}
+    rows = [shop.db.get_qq_sticker(sticker) for sticker in ("12a", "12b", "12c")]
+    assert [(row.file_id, row.sticker_set_name) for row in rows] == [
+        (f"{HELPER_PACK.format(12)}-{index}", HELPER_PACK.format(12)) for index in range(3)]
+    send(stickers, ("second", "Alice", "A.png"))
+    assert stickers.sent == ["upload", f"{HELPER_PACK.format(12)}-1"]
+
+    packs.request("34")  # the main bot still has to wait and is not asked
+    wait_until(lambda: not packs._wanted)
+    shop.now += 18878
+    packs.request("56")
+    wait_until(lambda: not packs._wanted)
+    assert list(shop.bot.titles) == [HELPER_PACK.format(12), HELPER_PACK.format(34), PACK.format(56)]
+    assert shop.bot.calls.count("create_new_sticker_set") == 2
+
+
+def test_the_pack_comes_after_the_shortest_wait_if_telegram_refuses_every_bot(shop, monkeypatch):
+    monkeypatch.setattr(shop_sticker, "time", time)
+    helper, third = shop.add_bot("helper_bot"), shop.add_bot("third_bot")
+    for bot, wait in ((shop.bot, 800), (helper, 1), (third, 900)):
+        bot.errors.append(RetryAfter(wait))
+    packs = shop.packs("12")
+    started_at = time.monotonic()
+    packs.start()
+    wait_until(lambda: not packs._wanted)
+    assert time.monotonic() - started_at >= 1
+    assert list(shop.bot.titles) == [HELPER_PACK.format(12)]
+    assert [bot.calls.count("create_new_sticker_set") for bot in (shop.bot, helper, third)] == [1, 2, 1]
+
+
+@pytest.mark.parametrize("error", [
+    BadRequest("Peer_id_invalid"), BadRequest("User not found"), Forbidden("bot was blocked by the user")])
+def test_a_bot_that_cannot_make_packs_for_the_owner_is_asked_once(shop, error):
+    shop.bot.errors.append(RetryAfter(800))
+    unable = shop.add_bot("helper_bot")
+    shop.add_bot("third_bot")
+    unable.errors.append(error)
+    packs = shop.packs("12", "34")
+    packs.start()
+    wait_until(lambda: not packs._wanted)
+    assert list(shop.bot.titles) == ["qq_shop_12_by_third_bot", "qq_shop_34_by_third_bot"]
+    assert unable.calls == ["create_new_sticker_set"] and packs._paused_until["helper_bot"] == math.inf
+
+
+def test_no_other_bot_makes_a_pack_that_may_be_there_after_a_lost_answer(shop):
+    helper, packs = shop.add_bot("helper_bot"), shop.packs("12")
+    shop.bot.errors.append(TimedOut())
+    packs.start()
+    wait_until(lambda: packs._wanted["12"])
+    shop.bot.sets[PACK.format(12)] = ["made-0", "made-1", "made-2"]
+    shop.now += qq_sticker.SET_RETRY_SECONDS
+    packs.request("12")
+    wait_until(lambda: not packs._wanted)
+    assert shop.saved("12a", "12b", "12c") == ["made-0", "made-1", "made-2"] and not helper.calls
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_a_pack_that_another_bot_began_before_a_restart_is_finished_by_it(shop, monkeypatch, complete):
+    monkeypatch.setattr(shop_sticker, "DELETION_SECONDS", 0.1)
+    helper = shop.add_bot("helper_bot")
+    shop.bot.sets[HELPER_PACK.format(12)] = ["begun-0", "begun-1", "begun-2"][:3 if complete else 1]
+    packs = shop.packs("12")
+    packs.start()
+    wait_until(lambda: not packs._wanted)
+    assert list(shop.bot.sets) == [HELPER_PACK.format(12)]
+    assert set(shop.bot.calls) == {"get_sticker_set"} and helper.calls.count("create_new_sticker_set") == (not complete)
+    assert shop.saved("12c") == ["begun-2" if complete else f"{HELPER_PACK.format(12)}-2"]
 
 
 def send_name(stickers, uid, **vendor_specific):  # noqa: F811
@@ -288,7 +425,8 @@ def test_a_file_that_telegram_refuses_is_the_only_one_left_out(shop, monkeypatch
 
 
 @pytest.mark.parametrize("waits, saved", [(1, [None, 0, 1]), (2, [None, None, None])])
-def test_a_pack_that_was_left_incomplete_is_made_again_once(shop, monkeypatch, waits, saved):
+def test_a_pack_that_was_left_incomplete_is_made_again_once_by_the_same_bot(shop, monkeypatch, waits, saved):
+    another = shop.add_bot("another_bot")
     files = itertools.cycle([b"one", b"two", b"three"])
     monkeypatch.setattr(shop_sticker, "DELETION_SECONDS", 0.1)
     monkeypatch.setattr(qq_sticker, "make_sticker", lambda data, must_fit: ("static", next(files), "sticker.webp"))
@@ -302,7 +440,7 @@ def test_a_pack_that_was_left_incomplete_is_made_again_once(shop, monkeypatch, w
         shop.now += 800
         packs.request("12")
     wait_until(lambda: packs._wanted.get("12", math.inf) == math.inf)
-    assert shop.bot.calls.count("delete_sticker_set") == 1
+    assert shop.bot.calls.count("delete_sticker_set") == 1 and not another.calls
     assert shop.saved("12a", "12b", "12c") == [
         None if index is None else f"{PACK.format(12)}-{index}" for index in saved]
 

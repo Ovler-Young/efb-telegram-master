@@ -4,9 +4,10 @@ On a picture with the sticker mark (see ``qq_sticker``) the QQ slave also names 
 series, under ``VENDOR_KEY``. A series that is seen for the first time is read from QQ's public servers
 and made into one sticker set of the main bot, owned by the first admin and titled like the series. The
 file ID of each sticker in the set is saved under the sticker's QQ ID, and the sticker is sent with it
-from then on. Until then it is sent like any other QQ sticker.
+from then on. Until then it is sent like any other QQ sticker. While Telegram lets the main bot make no
+set, the next auxiliary bot makes it.
 
-One background thread with its own bot does this, one series at a time, so no message waits for it.
+One background thread with its own bots does this, one series at a time, so no message waits for it.
 """
 
 import asyncio
@@ -16,8 +17,8 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Callable, Iterable
-from contextlib import suppress
+from collections.abc import Collection, Iterable
+from contextlib import AsyncExitStack, suppress
 from typing import TYPE_CHECKING
 
 import peewee
@@ -25,7 +26,7 @@ import requests
 import telegram
 from PIL import Image, ImageChops, ImageStat
 from telegram import InputFile, InputSticker, Sticker
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, RetryAfter, TelegramError
 
 from . import qq_sticker
 from .custom_emoji import user_emoji_set_name
@@ -54,29 +55,31 @@ SETTLE_SECONDS = 5.0
 class ShopStickerPacks:
     """Makes the packs; those of the listed ``series`` when no newly seen one waits."""
 
-    def __init__(self, db: 'DatabaseManager', bot_factory: Callable[[], telegram.Bot],
-                 bot_username: str | None, owner_user_id: int, series: Iterable[object]):
+    def __init__(self, db: 'DatabaseManager', bots: dict[str | None, telegram.Bot],
+                 owner_user_id: int, series: Iterable[object]):
         self._db = db
-        self._bot_factory = bot_factory
-        self._bot_username = bot_username
+        self._bots = bots  # by username, the main bot first
         self._owner = owner_user_id
-        self._saved = set(db.qq_sticker_set_names())
-        self._wanted = {str(one): 0.0 for one in series if self._name(str(one)) not in self._saved}
+        # Set names without the bot: a pack that another bot made is as good.
+        self._saved = {name.partition("_by_")[0] for name in db.qq_sticker_set_names()}
+        self._wanted = {str(one): 0.0 for one in series if f"qq_shop_{one}" not in self._saved}
         """Series without a pack, and when each may be tried."""
         self._listed = set(self._wanted)  # those that no message has asked for
         self._remade: set[str] = set()  # those whose incomplete pack was deleted; once in a run is enough
-        self._paused_until = 0.0  # worker thread only
+        self._paused_until = dict.fromkeys(bots, 0.0)  # worker thread only, like the next one
+        self._maker = next(iter(bots))  # the bot at work
         self._wakeup = threading.Condition()
         self._stopping = threading.Event()
         self._thread: threading.Thread | None = None
 
-    def _name(self, series: str) -> str:
-        return user_emoji_set_name(f"qq_shop_{series}", 1, self._bot_username)
+    @staticmethod
+    def _name(series: str, bot: str | None) -> str:
+        return user_emoji_set_name(f"qq_shop_{series}", 1, bot)
 
     def request(self, series: str) -> None:
         """Have the pack of this series made soon, unless there is one. Does not block."""
         with self._wakeup:
-            if self._name(series) not in self._saved:
+            if f"qq_shop_{series}" not in self._saved:
                 self._listed.discard(series)
                 self._wanted.setdefault(series, 0.0)
                 self._wakeup.notify()
@@ -97,18 +100,18 @@ class ShopStickerPacks:
     # -- worker ------------------------------------------------------------
 
     async def _run(self) -> None:
-        bot = self._bot_factory()
-        async with bot.request:
+        async with AsyncExitStack() as stack:
+            for bot in self._bots.values():
+                await stack.enter_async_context(bot.request)
             while (series := self._next()) is not None:
                 try:
-                    await self._make(bot, series)
+                    await self._make(series)
                 except Exception as error:
                     again = getattr(error, "seconds", math.inf)  # else at the next start
                     if isinstance(error, (TimeoutError, peewee.PeeweeException)):  # ffmpeg or the database
                         again = qq_sticker.SET_RETRY_SECONDS
                     if isinstance(error, TelegramError):
-                        pause = qq_sticker.QQStickers._set_failed(error).seconds
-                        self._paused_until = time.monotonic() + pause
+                        pause = self._pause(error)
                         again = math.inf if isinstance(error, BadRequest) else pause
                     logger.warning("QQ shop series %s has no sticker pack yet: %s", series, error,
                                    exc_info=not isinstance(error, (_SetFailed, TelegramError)))
@@ -119,15 +122,30 @@ class ShopStickerPacks:
         """Wait for a series that may be made now, a newly seen one first; ``None`` when the bridge stops."""
         with self._wakeup:
             while not self._stopping.is_set():
-                now = time.monotonic()
-                ready = [series for series, due in self._wanted.items() if max(due, self._paused_until) <= now]
+                now, paused_until = time.monotonic(), min(self._paused_until.values())
+                ready = [series for series, due in self._wanted.items() if max(due, paused_until) <= now]
                 if ready:
                     return min(ready, key=lambda series: (series in self._listed, self._wanted[series]))
-                due = max(self._paused_until, min(self._wanted.values(), default=math.inf))
+                due = max(paused_until, min(self._wanted.values(), default=math.inf))
                 self._wakeup.wait(min(due - now, threading.TIMEOUT_MAX))
         return None
 
-    async def _make(self, bot: telegram.Bot, series: str) -> None:
+    def _pause(self, error: TelegramError) -> float:
+        """Note how many seconds the bot at work makes no pack; without end if it cannot make any for the owner."""
+        unknown_owner = "user not found" in error.message.lower()
+        seconds = math.inf if unknown_owner else qq_sticker.QQStickers._set_failed(error).seconds
+        self._paused_until[self._maker] = time.monotonic() + seconds
+        return seconds
+
+    def _free_bot(self, bots: Collection[str | None]) -> str | None:
+        """The first of these bots that may make a pack now."""
+        now = time.monotonic()
+        bot = min(bots, key=lambda one: max(self._paused_until[one], now))
+        if self._paused_until[bot] > now:
+            raise _SetFailed("no bot may make it now", self._paused_until[bot] - now)
+        return bot
+
+    async def _make(self, series: str) -> None:
         content = self._fetch(f"https://i.gtimg.cn/club/item/parcel/{series[-1]}/{series}_android.json")
         if content is None:
             raise _SetFailed("QQ does not know it", math.inf)
@@ -145,7 +163,10 @@ class ShopStickerPacks:
                                                  [qq_sticker.STICKER_EMOJI], sticker_format)
             except NotConvertible as error:
                 missing[sticker] = str(error)
-        name = self._name(series)
+        self._maker, main_bot = next(iter(self._bots.items()))
+        begun = [one for one in self._bots if await self._read(main_bot, self._name(series, one))]
+        self._maker = self._free_bot(begun[:1] or self._bots)  # a pack is finished by the bot that began it
+        bot, name = self._bots[self._maker], self._name(series, self._maker)
         in_pack = await self._read(bot, name)
         if in_pack and len(in_pack) != len(stickers) and series not in self._remade:
             logger.warning("Making %s again: an earlier try left it with %d of %d stickers",
@@ -155,7 +176,7 @@ class ShopStickerPacks:
             self._check_stop(DELETION_SECONDS)
             in_pack = ()
         if not in_pack:
-            await self._create(bot, name, listing["name"], stickers, missing)
+            bot, name = await self._create(series, listing["name"], stickers, missing)
             in_pack = await self._read(bot, name)
         if len(in_pack) != len(stickers):
             raise _SetFailed(f"{name} has {len(in_pack)} stickers and not {len(stickers)}", math.inf)
@@ -163,7 +184,7 @@ class ShopStickerPacks:
         self._db.add_shop_stickers({sticker: one.file_id for sticker, one in zip(stickers, in_pack)}, name)
         with self._wakeup:
             del self._wanted[series]
-            self._saved.add(name)
+            self._saved.add(f"qq_shop_{series}")
         logger.log(logging.WARNING if missing else logging.INFO,
                    "Sticker pack %s has %d stickers of QQ shop series %s (%s); missing: %s",
                    name, len(stickers), series, listing["name"], missing or "none")
@@ -212,12 +233,13 @@ class ShopStickerPacks:
                 return ()
             raise
 
-    async def _create(self, bot: telegram.Bot, name: str, title: str,
-                      stickers: dict[str, InputSticker], missing: dict[str, str]) -> None:
-        """Create the pack in one call. If Telegram refuses a file, add the stickers one by one and move
-        the refused ones to ``missing``."""
+    async def _create(self, series: str, title: str, stickers: dict[str, InputSticker],
+                      missing: dict[str, str]) -> tuple[telegram.Bot, str]:
+        """Create the pack in one call, with the next bot if Telegram lets this one make none now. If Telegram
+        refuses a file, add the stickers one by one and move the refused ones to ``missing``."""
         exists, calls = False, [list(stickers)]
         while calls:
+            bot, name = self._bots[self._maker], self._name(series, self._maker)
             ids = calls.pop(0)
             files = [stickers[one] for one in ids]
             try:
@@ -228,11 +250,17 @@ class ShopStickerPacks:
                     await bot.create_new_sticker_set(user_id=self._owner, name=name, title=title, stickers=files,
                                                      sticker_type=Sticker.REGULAR)
                 exists = True
-            except BadRequest as error:
-                if not any(marker in error.message.lower() for marker in qq_sticker._PICTURE_MARKERS):
-                    raise
-                if len(ids) > 1:
+            except TelegramError as error:
+                if not (isinstance(error, BadRequest)
+                        and any(marker in error.message.lower() for marker in qq_sticker._PICTURE_MARKERS)):
+                    if exists or (self._pause(error) < math.inf and not isinstance(error, RetryAfter)):
+                        raise
+                    logger.warning("Telegram refuses to make %s: %s", name, error)
+                    self._maker = self._free_bot(self._bots)
+                    calls.insert(0, ids)
+                elif len(ids) > 1:
                     calls = [[one] for one in ids]
                 else:
                     missing[ids[0]] = f"Telegram refused it: {error}"
                     del stickers[ids[0]]
+        return bot, name

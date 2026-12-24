@@ -143,10 +143,11 @@ class TelegramChannel(MasterChannel):
             self.db, self.bot_manager.build_standalone_bot,
             self.bot_manager.me.username if self.bot_manager.me else None, self.config['admins'][0],
             self.bot_manager._outbound_scheduler.wake_event.set)
+        shop_bots = {self.bot_manager.me.username if self.bot_manager.me else None: self.bot_manager.build_standalone_bot()}
+        if self.bot_manager.bot_pool:
+            shop_bots |= {bot.username: bot._create_bot() for bot in self.bot_manager.bot_pool.bots}
         self.shop_sticker_packs: ShopStickerPacks = ShopStickerPacks(
-            self.db, self.bot_manager.build_standalone_bot,
-            self.bot_manager.me.username if self.bot_manager.me else None, self.config['admins'][0],
-            self.config.get('qq_shop_series') or [])
+            self.db, shop_bots, self.config['admins'][0], self.config.get('qq_shop_series') or [])
         self.commands: CommandsManager = CommandsManager(self)
         self.aggregation_settings = AggregationSettings(self)
         self.chat_binding: ChatBindingManager = ChatBindingManager(self)
