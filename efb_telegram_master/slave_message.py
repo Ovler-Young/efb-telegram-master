@@ -20,7 +20,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import BinaryIO, Callable, Tuple, Optional, TYPE_CHECKING, List, IO, Union, cast
+from types import SimpleNamespace
+from typing import Any, BinaryIO, Callable, Tuple, Optional, TYPE_CHECKING, List, IO, Union, cast
 
 import humanize
 import telegram  # lgtm [py/import-and-import-from]
@@ -45,7 +46,7 @@ from .aggregate import (
     MemberEvent, SourceMember, apply_member_event, make_source_member, member_identity, member_message, shown_media,
 )
 from .aggregation_states import ContextKind
-from .bot_manager import QueuedDbLogContext
+from .bot_manager import QueuedDbLogContext, SendReceipt
 from .chat_destination_cache import ChatDestinationCache
 from .chat_object_cache import ChatObjectCacheManager
 from .commands import ETMCommandMsgStorage
@@ -75,6 +76,10 @@ class _CollectedParts:
     parts: List[Tuple[Message, str, SourceMember]]
     silent: bool = True
     digest: Optional[bytes] = None
+
+
+class PictureFillError(Exception):
+    """A missing picture is not in its message yet, or it is not known; the same edit can be sent again."""
 
 
 class SlaveMessageProcessor(LocaleMixin):
@@ -260,15 +265,49 @@ class SlaveMessageProcessor(LocaleMixin):
             return {'_sender_bot_id': _sender_bot_id}
         return {}
 
-    def _edit_media(self, msg: Message, old_msg_id: OldMsgID, get_media: Callable[[], InputMedia],
-                    reply_markup: ReplyMarkup | None, edit_kwargs: dict):
-        """Replace the media of a sent message.
+    def _is_picture_fill(self, msg: Message) -> bool:
+        return bool(msg.edit_media and (msg.vendor_specific or {}).get(self.PICTURE_FILL_VENDOR_KEY))
+
+    def _edit_fill(self, chat_id: int, message_id: int, get_media: Callable[..., InputMedia], caption: str,
+                   reply_markup: ReplyMarkup | None, sender: str | None):
+        """Put a missing picture and an HTML caption into a message with one edit.
+
+        Messages that wait for the chat go first. The edit can be repeated: if the message has the picture
+        already, that counts as success.
+
+        Raises:
+            PictureFillError: Telegram did not take the edit in time, or its answer was lost.
+        """
+        if not self.bot._sender_can_send_custom_emoji(SenderSelection(None, sender)):
+            caption = strip_custom_emoji_tag(caption)
+        media = get_media(caption=caption, parse_mode="HTML")
+        try:
+            return self.bot.edit_message_media(chat_id=chat_id, message_id=message_id, media=media,
+                                               reply_markup=reply_markup, _sender_bot_id=sender, _send_mode="low")
+        except (RequiredSenderUnavailableError, telegram.error.Forbidden):
+            raise
+        except telegram.error.BadRequest as e:
+            if "message is not modified" not in e.message.lower():
+                raise
+            # An earlier try did it. This answer does not tell the ID of the file.
+            file = SimpleNamespace(file_id=None, file_unique_id=None, file_size=None, mime_type=None)
+            shown: dict[str, Any] = {media.type: [file] if media.type == "photo" else file}
+            return SendReceipt(telegram.Message(message_id, datetime.datetime.now(datetime.timezone.utc),
+                                                telegram.Chat(chat_id, "supergroup"), **shown), sender)
+        except Exception as e:
+            raise PictureFillError(f"The picture is not in message {chat_id}.{message_id} yet: {e!r}") from e
+
+    def _edit_media(self, msg: Message, old_msg_id: OldMsgID, get_media: Callable[..., InputMedia],
+                    reply_markup: ReplyMarkup | None, edit_kwargs: dict, caption: str = ""):
+        """Replace the media of a sent message, with the caption if this fills in a missing picture.
 
         A log row without a sender stands for the main bot, but some old rows lack the auxiliary bot
         that sent the message. If the main bot cannot reach a message edited in place, the auxiliary
         bots are tried; the one that can stays in ``edit_kwargs``.
         """
         def edit():
+            if self._is_picture_fill(msg):
+                return self._edit_fill(*old_msg_id, get_media, caption, reply_markup, edit_kwargs.get('_sender_bot_id'))
             return self.bot.edit_message_media(chat_id=old_msg_id[0], message_id=old_msg_id[1], media=get_media(),
                                                reply_markup=reply_markup, **edit_kwargs)
 
@@ -475,6 +514,8 @@ class SlaveMessageProcessor(LocaleMixin):
                 else:
                     self.dispatch_message(msg, msg_template, old_msg_id, tg_dest, thread_id, silent,
                                           dedupe_key=dedupe_key)
+        except PictureFillError:
+            raise  # The middleware keeps the picture and sends it again.
         except Exception as e:
             if pending_claimed:
                 self._release_pending_slave_message(dedupe_key)
@@ -705,14 +746,11 @@ class SlaveMessageProcessor(LocaleMixin):
             # The saved sender may be missing or wrong, and only the bot that sent a message can edit it.
             senders = list(dict.fromkeys([log.sender_bot_id, None, *(str(bot.bot_id) for bot in (pool.bots if pool else ()))]))
             for sender in senders:
-                emoji = self.bot._sender_can_send_custom_emoji(SenderSelection(None, sender))
                 msg.file.seek(0)
-                media = media_type(self.process_file_obj(msg.file, msg.path, msg.filename),
-                                   caption=caption if emoji else strip_custom_emoji_tag(caption), parse_mode="HTML",
-                                   filename=msg.filename)
+                get_media = partial(media_type, self.process_file_obj(msg.file, msg.path, msg.filename),
+                                    filename=msg.filename)
                 try:
-                    sent = self.bot.edit_message_media(chat_id=chat_id, message_id=message_id, media=media,
-                                                       reply_markup=reply_markup, _sender_bot_id=sender)
+                    sent = self._edit_fill(chat_id, message_id, get_media, caption, reply_markup, sender)
                     break
                 except (RequiredSenderUnavailableError, telegram.error.BadRequest) as e:
                     if sender == senders[-1] or (isinstance(e, telegram.error.BadRequest)
@@ -1455,14 +1493,15 @@ class SlaveMessageProcessor(LocaleMixin):
                 try:
                     edit_kwargs = self._get_edit_kwargs(msg)
                     if edit_media:
-                        def get_media() -> InputMedia:
+                        def get_media(**caption) -> InputMedia:
                             assert msg_file and msg.path
                             msg_file.seek(0)
                             file = self.process_file_obj(msg_file, msg.path, msg.filename)
-                            return InputMediaDocument(file) if send_as_file else InputMediaPhoto(file)
+                            return InputMediaDocument(file, **caption) if send_as_file else InputMediaPhoto(file, **caption)
 
-                        res = self._edit_media(msg, old_msg_id, get_media, reply_markup, edit_kwargs)
-                        if not text:
+                        res = self._edit_media(msg, old_msg_id, get_media, reply_markup, edit_kwargs,
+                                               self.bot._affix_queued_content(text, msg_template, reactions, "HTML"))
+                        if not text or self._is_picture_fill(msg):
                             return res
                     return self.bot.edit_message_caption(chat_id=old_msg_id[0], message_id=old_msg_id[1],
                                                          reply_markup=reply_markup,
@@ -1565,13 +1604,14 @@ class SlaveMessageProcessor(LocaleMixin):
                 edit_kwargs = self._get_edit_kwargs(msg)
                 try:
                     if edit_media:
-                        def get_media() -> InputMedia:
+                        def get_media(**caption) -> InputMedia:
                             assert msg.file and msg.path
                             msg.file.seek(0)
-                            return InputMediaAnimation(self.process_file_obj(msg.file, msg.path, msg.filename))
+                            return InputMediaAnimation(self.process_file_obj(msg.file, msg.path, msg.filename), **caption)
 
-                        res = self._edit_media(msg, old_msg_id, get_media, reply_markup, edit_kwargs)
-                        if not (text or msg_template or reactions):
+                        res = self._edit_media(msg, old_msg_id, get_media, reply_markup, edit_kwargs,
+                                               self.bot._affix_queued_content(text, msg_template, reactions, "HTML"))
+                        if not (text or msg_template or reactions) or self._is_picture_fill(msg):
                             return res
                     return self.bot.edit_message_caption(chat_id=old_msg_id[0], message_id=old_msg_id[1],
                                                          prefix=msg_template, suffix=reactions,
@@ -1798,6 +1838,10 @@ class SlaveMessageProcessor(LocaleMixin):
                 if edit_media:
                     assert msg.file is not None and msg.path is not None
                     file = self.process_file_obj(msg.file, msg.path, msg.filename)
+                    if self._is_picture_fill(msg):
+                        return self._edit_fill(*old_msg_id, partial(InputMediaDocument, file),
+                                               self.bot._affix_queued_content(text, msg_template, reactions, "HTML"),
+                                               reply_markup, edit_kwargs.get('_sender_bot_id'))
                     res = self.bot.edit_message_media(chat_id=old_msg_id[0], message_id=old_msg_id[1],
                                                       media=InputMediaDocument(file), **edit_kwargs)
                     if not text:

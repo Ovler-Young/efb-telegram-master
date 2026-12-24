@@ -1075,6 +1075,8 @@ class TelegramBotManager(LocaleMixin):
             not eventual_capable and required_sender_bot_id is None
         ):
             blocking_kwargs["_required_sender_bot_id"] = "__main__"
+        if send_mode == "low" and not eventual_capable:
+            blocking_kwargs["_send_mode"] = "low"
         return self._enqueue_blocking_send_and_wait(
             str(slave_id) if slave_id else None,
             normalized_chat_id,
@@ -1369,7 +1371,7 @@ class TelegramBotManager(LocaleMixin):
         queued_kwargs = dict(kwargs)
         if slave_id:
             queued_kwargs["_slave_id"] = slave_id
-        queued_kwargs["_send_mode"] = "blocking"
+        queued_kwargs.setdefault("_send_mode", "blocking")
         timeout = self.file_transfer_timeout(self.BLOCKING_SEND_TIMEOUT, media_size((args, kwargs)))
         try:
             row_id, queue_waiter = self._enqueue_requests([
@@ -1390,6 +1392,8 @@ class TelegramBotManager(LocaleMixin):
         try:
             result = queue_waiter.result(timeout=timeout)
         except FutureTimeoutError as error:
+            if queued_kwargs["_send_mode"] == "low":
+                self._withdraw_row(row_id)  # The caller repeats it.
             raise RuntimeError(
                 f"Blocking send to chat {chat_id} timed out after {timeout:g}s"
             ) from error
@@ -2150,6 +2154,19 @@ class TelegramBotManager(LocaleMixin):
                 withdrawn = self._queued_message(row)
             scheduler.wake_event.set()
         return withdrawn
+
+    def _withdraw_row(self, row_id) -> None:
+        """Delete a queued row, unless it is being sent or was sent already."""
+        queue, scheduler = self._outbound_queue, self._outbound_scheduler
+        with scheduler._lock:
+            if row_id in scheduler.in_flight:
+                return
+            try:
+                row = queue.load_queued(row_id)
+                queue.cancel_logical_aggregation(row_id)
+            except QueuePersistenceError:
+                return
+            queue.cleanup_payload_media(row.payload)
 
     @staticmethod
     def _encode_queued_log_context(context: QueuedDbLogContext) -> bytes:
