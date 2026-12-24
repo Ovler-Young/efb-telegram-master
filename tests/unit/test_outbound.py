@@ -918,6 +918,7 @@ def test_internal_keys_are_validated_and_absent_from_payload(tmp_path, make_queu
     for kwargs in (
         {"chat_id": 7, "text": "x", "_send_mode": "later"},
         {"chat_id": 7, "text": "x", "_slave_id": ""},
+        {"chat_id": 7, "text": "x", "_required_sender_bot_id": "bot"},
     ):
         with pytest.raises(QueueEnqueueError):
             enqueue(queue, QueueRequest("send_message", (), kwargs))
@@ -927,27 +928,25 @@ def test_internal_keys_are_validated_and_absent_from_payload(tmp_path, make_queu
         }))
 
 
-@pytest.mark.parametrize("sender", ["__main__", "auxiliary-1"])
-def test_send_message_keeps_the_bot_it_names(tmp_path, make_queue, sender):
+def test_send_message_main_bot_sentinel_persists_but_other_required_sender_is_rejected(tmp_path, make_queue):
     queue = make_queue(tmp_path)
 
     row_id, _waiter = enqueue(queue, QueueRequest("send_message", (), {
         "chat_id": 7,
         "text": "text",
-        "_required_sender_bot_id": sender,
+        "_required_sender_bot_id": "__main__",
     }))
 
     row = queue.heads()[0]
     assert row.id == row_id
-    assert row.required_sender_bot_id == sender
+    assert row.required_sender_bot_id == "__main__"
     assert queue.decode_payload(row.payload)[1] == {"chat_id": 7, "text": "text"}
-
-
-def test_a_topic_cannot_name_an_auxiliary_bot(tmp_path, make_queue):
-    with pytest.raises(QueueEnqueueError, match="cannot require a sender"):
-        make_queue(tmp_path).enqueue_many([QueueRequest("create_forum_topic", (), {
-            "chat_id": 7, "name": "topic", "_required_sender_bot_id": "auxiliary-1",
-        })], lambda _: lambda chat_id, name: None)
+    with pytest.raises(QueueEnqueueError):
+        enqueue(queue, QueueRequest("send_message", (), {
+            "chat_id": 7,
+            "text": "text",
+            "_required_sender_bot_id": "auxiliary-1",
+        }))
 
 
 def test_multi_call_is_atomic_ordered_and_returns_only_first_waiter(tmp_path, make_queue):

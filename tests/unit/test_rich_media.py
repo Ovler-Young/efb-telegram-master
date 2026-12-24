@@ -4,7 +4,6 @@ import pytest
 from telegram import InputFile, InputMediaDocument, InputMediaPhoto, InputMediaVideo
 from telegram.error import BadRequest, NetworkError, RetryAfter
 
-from efb_telegram_master.bot_pool import BotPool
 from efb_telegram_master.clear_unsendable import clear
 from efb_telegram_master.outbound import (
     RICH_MEDIA_KEY,
@@ -19,7 +18,6 @@ from tests.unit.test_delivery_uncertainty import (
     accepted_then_lost_response,
     setup_manager,
 )
-from tests.unit.test_sender_selection import _auxiliary
 from tests.unit.test_unconfirmed_edits import CHAT, OPERATIONS, _edit, _row, _run
 
 
@@ -348,27 +346,6 @@ def test_a_rich_message_whose_answer_is_lost_twice_is_held(tmp_path, make_queue)
     assert len(list(queue.media_dir.iterdir())) == 1
     with pytest.raises(DeliveryUncertainError):
         waiter.result(timeout=1)
-
-
-@pytest.mark.parametrize("bots, usable", [
-    ([_auxiliary(700)], True),
-    ([], False),
-    ([_auxiliary(700, disabled=True)], False),
-    ([_auxiliary(700, membership=False)], False),
-], ids=["usable", "did not start", "disabled", "not a member"])
-def test_rich_messages_go_out_in_order_through_the_bot_they_name_or_else_another(tmp_path, make_queue, bots, usable):
-    queue, named, main = make_queue(tmp_path), Telegram(), Telegram()
-    for auxiliary in bots:
-        auxiliary.bot = named
-    manager = _manager(queue, main)
-    manager.bot_pool = BotPool(bots, manager)
-    posts = [("first", [b"one"]), ("second", []), ("third", [b"two", b"three"])]
-    row_ids = [_rich(queue, "send_message", text, *contents, message_thread_id=3, _required_sender_bot_id="700")[0]
-               for text, contents in posts]
-    _run(manager)
-    sender, other = (named, main) if usable else (main, named)
-    assert [files for _html, files in sender.posted] == [["one"], [], ["two", "three"]] and not other.timeouts
-    assert [_row(queue, row_id) for row_id in row_ids] == [None] * 3 and not list(queue.media_dir.iterdir())
 
 
 def test_a_video_keeps_its_shape_and_length(tmp_path, make_queue):

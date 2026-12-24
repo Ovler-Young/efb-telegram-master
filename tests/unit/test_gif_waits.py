@@ -155,17 +155,3 @@ def test_a_gif_that_joins_a_message_keeps_the_bot_of_the_message(runtime, start,
     _run(runtime, 6)
     assert calls == [("main", "gif"), ("main", "refused"), ("10", "gif"), ("main", "gif")]
     assert len(shown) == 1 and "[c.gif]" in shown[1]
-
-
-def test_a_message_whose_try_a_restart_interrupted_is_held_if_its_bot_is_gone(runtime, start, make_queue):  # noqa: F811
-    _clock, calls = start(0, 0, 0)
-    runtime._rate_limiter.delay = 1  # The main bot is at its limit, so another one sends the message.
-    send(processor(runtime), "m", "one", "a.gif", "b.gif")
-    runtime._outbound_scheduler.dispatch_once()  # Its answer is never read.
-    restart(runtime, make_queue)
-    runtime._rate_limiter.delay = 0
-    runtime.bot_pool.get_bot_by_id("10").disabled = True
-    _run(runtime, 6)
-    assert calls == [("10", "gif")]
-    assert runtime._outbound_queue.connection.execute("SELECT delivery_hold FROM outbound_queue").fetchall() == [
-        ("aggregation_failed:RequiredSenderUnavailableError",)]

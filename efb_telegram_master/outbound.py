@@ -1939,7 +1939,7 @@ class OutboundQueue:
             if required_sender is None:
                 raise QueueEnqueueError(f"{operation} requires _required_sender_bot_id.")
         elif (required_sender is not None and required_sender != "__main__"
-                and operation not in REPLY_SENDER_OPERATIONS | {"copy_message", "send_message"}):
+                and operation not in REPLY_SENDER_OPERATIONS | {"copy_message"}):
             raise QueueEnqueueError(f"{operation} cannot require a sender.")
         return telegram_kwargs, priority, slave_id, required_sender
 

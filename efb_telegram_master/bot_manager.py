@@ -1515,7 +1515,7 @@ class TelegramBotManager(LocaleMixin):
                     return self._select_available_sender(
                         SenderSelection(auxiliary.bot, str(auxiliary.bot_id)), chat_id, now, gif, spare
                     )
-            if operation not in REPLY_SENDER_OPERATIONS and not self._is_new_rich_message(row):
+            if operation not in REPLY_SENDER_OPERATIONS:
                 return SenderSelectionResult(terminal_error_class="required_sender_unavailable")
 
         # The bot that sends the source's other messages comes first for these, and later for a low row.
@@ -1565,16 +1565,6 @@ class TelegramBotManager(LocaleMixin):
         if retry_deadlines:
             return SenderSelectionResult(retry_at=min(retry_deadlines))
         return SenderSelectionResult(retry_at=now + self.MEMBERSHIP_RECHECK_SECONDS)
-
-    def _is_new_rich_message(self, row) -> bool:
-        """Whether the row sends the HTML of a rich message, which any bot can. A combined message has a parse_mode."""
-        if row.operation != "send_message":
-            return False
-        try:
-            kwargs = self._outbound_queue.decode_payload_raw(self._outbound_queue.load_queued(row.id).payload)[1]
-        except QueueError:
-            return False
-        return RICH_MEDIA_KEY in kwargs and "parse_mode" not in kwargs
 
     def _is_new_message_with_gif(self, row) -> bool:
         """Whether the row is a combined message with GIFs that does not join a message its bot sent before."""
