@@ -21,7 +21,7 @@ _COMPLETION_OUTCOMES = frozenset({"success", "failure"})
 _DISPATCH_OUTCOMES = frozenset({"submitted", "deferred", "failed"})
 _RETRY_REASONS = frozenset(
     {"rate_limit", "local_limit", "membership", "migration", "transport", "worker_capacity", "acquisition",
-     "unconfirmed_edit"}
+     "unconfirmed_edit", "refused_picture"}
 )
 _FAILURE_STAGES = frozenset({"dispatch", "execution", "terminal", "uncertain"})
 _AUXILIARY_STATES = frozenset({"enabled", "disabled"})
