@@ -2,6 +2,8 @@ import copy
 import os
 import pickle
 import threading
+import time
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch, Mock
 import datetime
@@ -10,7 +12,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 from telegram.constants import FileSizeLimit
-from telegram.error import BadRequest, NetworkError, TimedOut
+from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 from telegram import Animation, Document, InputMediaAnimation, InputMediaDocument, Message, Chat, MessageEntity, PhotoSize, Sticker
 from ehforwarderbot import MsgType, Channel
 from ehforwarderbot.chat import ChatMember, GroupChat, PrivateChat, SystemChat
@@ -18,7 +20,7 @@ from ehforwarderbot.status import MessageRemoval
 from ehforwarderbot.message import LinkAttribute, MessageCommand, MessageCommands
 
 from efb_telegram_master.aggregate import MemberStatus, make_aggregate, make_source_member, member_message, utf16_length
-from efb_telegram_master.bot_manager import SendReceipt
+from efb_telegram_master.bot_manager import SendReceipt, TelegramBotManager
 from efb_telegram_master.custom_emoji import AuthorEmojiHeader, UserEmoji
 from efb_telegram_master.db import MsgLog
 from efb_telegram_master.live_aggregate import LiveTextAggregation
@@ -28,11 +30,12 @@ from efb_telegram_master.outbound import (
 )
 from efb_telegram_master.qq_sticker import VENDOR_KEY
 from efb_telegram_master.queued_log import decode_aggregation
-from efb_telegram_master.slave_message import SlaveMessageProcessor
+from efb_telegram_master.slave_message import PictureFillError, SlaveMessageProcessor
 from efb_telegram_master.utils import chat_id_to_str
 from tests.unit.test_live_aggregate import source, SourceCache
 from tests.unit.test_live_aggregate_runtime import runtime, append, complete
 from tests.unit.test_delivery_uncertainty import tried_once
+from tests.unit.test_sender_selection import Limiter
 
 
 def restart(manager, make_queue):
@@ -1050,7 +1053,7 @@ def accept_media_edits(manager, error=None):
     """Let Telegram replace a text with a picture, or refuse it with ``error``."""
     transport = manager.transport
 
-    def edit_message_media(media, chat_id, message_id, reply_markup, _sender_bot_id):
+    def edit_message_media(media, chat_id, message_id, reply_markup, _sender_bot_id, _send_mode):
         transport.calls.append(("edit_message_media", chat_id, media.caption, _sender_bot_id))
         if error:
             raise error
@@ -1197,6 +1200,140 @@ def test_refused_fill_leaves_the_text_message_and_sends_nothing(runtime, caplog)
     row = MsgLog.get()
     assert (row.msg_type, row.file_id, bytes(row.pickle)) == ("Text", None, bytes(before.pickle))
     assert "stays as it is: Message caption is too long" in caplog.text
+
+
+def post(manager, uid, kind):
+    """Log a message that waits for its picture: a text, or a grey picture in its place."""
+    message = source(uid, "[picture missing]" if kind == MsgType.Text else "")
+    content = {"text": message.text}
+    if kind == MsgType.Image:
+        message.type, message.type_telegram, message.file_id = kind, TGMsgType.Photo, "grey-file"
+        content = {"photo": [PhotoSize("grey-file", "grey-unique", 200, 30)]}
+    receipt = Message(88, datetime.datetime.now(datetime.timezone.utc), Chat(-100, "supergroup"), **content)
+    manager.channel.db.add_or_update_message_log(message, receipt)
+
+
+@contextmanager
+def queue_worker(manager, *answers, rows=1):
+    """Send what is queued as soon as it is ``rows``. Telegram takes a media edit, or answers it with an error."""
+    transport, scheduler, stop = manager.transport, manager._outbound_scheduler, threading.Event()
+    remaining = list(answers)
+
+    def edit_message_media(media, chat_id, message_id, **_):
+        transport.calls.append(("edit_message_media", chat_id, media.caption))
+        error = remaining.pop(0)
+        if error:
+            raise error
+        file = {"photo": [PhotoSize("new-file", "new-unique", 100, 100)]} if media.type == "photo" else {
+            "animation": Animation("new-file", "new-unique", 10, 10, 1)} if media.type == "animation" else {
+            "document": Document("new-file", "new-unique")}
+        return Message(message_id, datetime.datetime.now(datetime.timezone.utc), Chat(chat_id, "supergroup"), **file)
+
+    def queued():
+        queue = manager._outbound_queue
+        with queue._lock:
+            return queue.connection.execute("SELECT COUNT(*) FROM outbound_queue").fetchone()[0]
+
+    def work():
+        while not stop.is_set() and queued() < rows:
+            time.sleep(0.01)
+        while not stop.is_set():
+            scheduler.dispatch_once()
+            scheduler.harvest_completed()
+            time.sleep(0.01)
+
+    transport.edit_message_media = edit_message_media
+    manager._rate_limiter = Limiter()
+    manager.select_sender = lambda row, now: TelegramBotManager.select_sender(manager, row, now)
+    worker = threading.Thread(target=work)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join()
+
+
+@pytest.mark.parametrize("kind, as_file, shown", [
+    (MsgType.Image, False, "Photo"), (MsgType.Image, True, "Document"), (MsgType.Animation, False, "Animation"),
+])
+def test_fill_of_a_picture_edits_its_file_and_its_header_in_one_call(runtime, kind, as_file, shown):
+    manager = runtime
+    handler = processor(manager)
+    manager.channel.flag.config["send_image_as_file"] = as_file
+    manager.send_chat_action = Mock(side_effect=TimedOut())  # must not cost the picture
+    post(manager, "one", MsgType.Image)
+    with queue_worker(manager, None):
+        fill(handler, "one", kind)
+    (call,) = manager.transport.calls
+    assert call[:2] == ("edit_message_media", -100) and call[2].startswith("Alice:\n")
+    row = MsgLog.get()
+    assert (row.msg_type, row.media_type, row.file_id) == (kind.name, shown, "new-file")
+
+
+@pytest.mark.parametrize("posted, error", [(MsgType.Text, RetryAfter(1000)), (MsgType.Image, TimedOut())])
+def test_fill_that_telegram_does_not_take_in_time_is_an_error_and_is_not_sent_later(runtime, posted, error):
+    manager = runtime
+    handler = processor(manager)
+    manager.BLOCKING_SEND_TIMEOUT, manager.TRANSPORT_RETRY_SECONDS = 2, 1000
+    post(manager, "one", posted)
+    before = MsgLog.get()
+    with queue_worker(manager, error), pytest.raises(PictureFillError):
+        fill(handler, "one")
+    assert [call[0] for call in manager.transport.calls] == ["edit_message_media"]
+    assert not manager._outbound_queue.has_queued_calls()
+    assert MsgLog.get().__data__ == before.__data__
+
+
+def test_fill_whose_wait_ends_while_it_is_sent_does_not_stop_other_messages(runtime):
+    manager = runtime
+    handler = processor(manager)
+    manager.BLOCKING_SEND_TIMEOUT = 2
+    post(manager, "one", MsgType.Image)
+    wait_ended = threading.Event()
+    with queue_worker(manager, None, BadRequest("Message is not modified: specified new message content")):
+        edit = manager.transport.edit_message_media
+
+        def slow_edit(media, chat_id, message_id, **_):
+            wait_ended.wait(10)
+            return edit(media, chat_id, message_id)
+
+        manager.transport.edit_message_media = slow_edit
+        with pytest.raises(PictureFillError, match="timed out"):
+            fill(handler, "one")
+        wait_ended.set()
+        _, live = manager._enqueue_requests([QueueRequest("send_message", (), {"chat_id": -100, "text": "live"})])
+        live.result(timeout=5)
+        fill(handler, "one")
+    assert [call[0] for call in manager.transport.calls] == ["edit_message_media", "send_message", "edit_message_media"]
+    assert MsgLog.get().media_type == "Photo"
+
+
+@pytest.mark.parametrize("posted", [MsgType.Text, MsgType.Image])
+@pytest.mark.parametrize("kind, shown", [(MsgType.Image, "Photo"), (MsgType.Animation, "Animation")])
+def test_fill_that_the_message_has_already_is_recorded_and_sends_nothing(runtime, posted, kind, shown):
+    manager = runtime
+    handler = processor(manager)
+    manager.TRANSPORT_RETRY_SECONDS = 0
+    post(manager, "one", posted)
+    gif = Path(__file__).parent.parent / "mocks" / "animation_0.gif"
+    with queue_worker(manager, TimedOut(), BadRequest("Message is not modified: specified new message content")):
+        fill(handler, "one", kind, gif)
+    assert [call[0] for call in manager.transport.calls] == ["edit_message_media"] * 2
+    row = MsgLog.get()
+    assert (row.msg_type, row.media_type, row.file_id, row.sender_bot_id) == (kind.name, shown, None, None)
+    assert MsgLog.select().count() == 1
+
+
+@pytest.mark.parametrize("posted", [MsgType.Text, MsgType.Image])
+def test_fill_goes_after_a_message_that_waits_for_the_chat(runtime, posted):
+    manager = runtime
+    handler = processor(manager)
+    post(manager, "one", posted)
+    manager._enqueue_requests([QueueRequest("send_message", (), {"chat_id": -100, "text": "live"})])
+    with queue_worker(manager, None, rows=2):
+        fill(handler, "one")
+    assert [call[0] for call in manager.transport.calls] == ["send_message", "edit_message_media"]
 
 
 @pytest.mark.parametrize("case", ["idle", "restart"])
