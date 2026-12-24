@@ -166,6 +166,7 @@ def build_duplicate_test_message(uid: str = "__msg_id__") -> SimpleNamespace:
         type=MsgType.Text,
         commands=None,
         chat=SimpleNamespace(module_id="tests.mocks.slave", uid="__chat_id__"),
+        vendor_specific={},
     )
 
 
