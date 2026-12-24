@@ -405,20 +405,21 @@ def test_a_name_that_came_twice_is_still_edited_and_gets_its_picture(stickers, a
     assert finish(stickers) == ["send_message", "edit_message_text", "edit_message_media"]
 
 
-def test_a_sticker_with_the_id_of_an_older_private_message_of_the_user_is_sent(stickers):  # noqa: F811
-    def from_the_user(message):
+@pytest.mark.parametrize("author", ["self", "other"])
+def test_a_sticker_with_the_id_of_an_older_private_message_is_sent(stickers, author):  # noqa: F811
+    def private(message):
         message.chat = PrivateChat(module_id="tests.source", uid="alice", name="Alice", with_self=True)
-        message.author = message.chat.self
+        message.author = getattr(message.chat, author)
 
     def older(message):
-        from_the_user(message)
+        private(message)
         message.text, message.vendor_specific = "an older message", {}
 
     stickers.manager.channel.flag.config["text_aggregation"] = False
     stickers.manager.channel.db.add_shop_stickers({"12b": "saved-file"}, PACK.format(12))
     send_name(stickers, "same ID", older)
     assert finish(stickers) == ["send_message"]
-    send_name(stickers, "same ID", from_the_user)
+    send_name(stickers, "same ID", private)
     assert finish(stickers) == ["send_message", "send_sticker"]
 
 

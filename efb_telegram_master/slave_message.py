@@ -192,17 +192,17 @@ class SlaveMessageProcessor(LocaleMixin):
         """Whether the log has this message, delivered to Telegram before.
 
         Its ID alone does not tell: the articles of one WeChat push share an ID, QQ reuses the IDs
-        of the user's own private messages, and messages sent from Telegram are logged as well.
+        of private messages, and messages sent from Telegram are logged as well.
         A message with buttons is always new: the requests to join a QQ group share an ID, and two
         of them can have the same text.
-        A shop sticker of anyone else is known by its ID: it can come as a picture first and as its name later.
+        Outside private chats, a shop sticker is known by its ID: it can come as a picture first and as its name later.
         """
         def content(msg_type: str, text: str | None, attributes) -> tuple:
             return msg_type, text or "", getattr(attributes, "url", None)
 
-        own_private = isinstance(msg.chat, PrivateChat) and isinstance(msg.author, SelfChatMember)
-        own_part = (message_part(msg) or self._run_time(msg) is not None) and own_private
-        any_content = shop_sticker.VENDOR_KEY in (msg.vendor_specific or {}) and not own_private
+        own_part = ((message_part(msg) or self._run_time(msg) is not None)
+                    and isinstance(msg.chat, PrivateChat) and isinstance(msg.author, SelfChatMember))
+        any_content = shop_sticker.VENDOR_KEY in (msg.vendor_specific or {}) and not isinstance(msg.chat, PrivateChat)
         digest = self._file_digest(msg) if own_part else None
 
         def in_container(row) -> bool:
