@@ -44,8 +44,8 @@ FETCH_TIMEOUT = (5, 10)
 FETCH_TRIES = 8
 PNG_DIFFERENCE = 20
 """How much the PNG of a still sticker may differ from its GIF (0 to 255); beyond that it shows something else."""
-PACK_INTERVAL = 100.0
-"""Seconds between two packs; Telegram answers many new packs in a row with a long wait."""
+DELETION_SECONDS = 100.0
+"""How long to wait after deleting a pack; for about a minute Telegram refuses to add to a new one of its name."""
 SETTLE_SECONDS = 5.0
 """How long a new pack is not used; at first Telegram may refuse its stickers to the other bots."""
 
@@ -151,11 +151,10 @@ class ShopStickerPacks:
                            name, len(in_pack), len(stickers))
             self._remade.add(series)
             await bot.delete_sticker_set(name)
-            self._check_stop(PACK_INTERVAL)  # for a minute Telegram refuses to add to a new set of the same name
+            self._check_stop(DELETION_SECONDS)
             in_pack = ()
         if not in_pack:
             await self._create(bot, name, listing["name"], stickers, missing)
-            self._paused_until = time.monotonic() + PACK_INTERVAL
             in_pack = await self._read(bot, name)
         if len(in_pack) != len(stickers):
             raise _SetFailed(f"{name} has {len(in_pack)} stickers and not {len(stickers)}", math.inf)
@@ -222,7 +221,7 @@ class ShopStickerPacks:
             files = [stickers[one] for one in ids]
             try:
                 if exists:
-                    self._check_stop(qq_sticker.WRITE_INTERVAL)
+                    self._check_stop()
                     await bot.add_sticker_to_set(user_id=self._owner, name=name, sticker=files[0])
                 else:
                     await bot.create_new_sticker_set(user_id=self._owner, name=name, title=title, stickers=files,
