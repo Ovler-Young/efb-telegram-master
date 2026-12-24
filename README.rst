@@ -1084,6 +1084,10 @@ Development notes (CI and tooling)
   GIFs, and a warning in the log says why. Each picture is saved by its SHA-256
   in the ``qqstickercache`` table; a deleted set must also have its rows deleted
   there, or its stickers are sent as pictures.
+- **Stickers to slave channels**: animated and video stickers from Telegram
+  reach a slave channel as GIFs in ``MsgType.Animation`` messages, like Telegram
+  GIFs. ETM sets ``msg.vendor_specific["blueset.telegram.sticker"] = True`` on
+  them, so that a slave channel can send them as stickers.
 - **QQ shop stickers**: with ``qq_sticker``, a slave channel may set
   ``msg.vendor_specific["blueset.telegram.qq_shop_sticker"]`` to the QQ IDs of a
   shop sticker and its series, as ``{"series": "248511", "sticker": "926c…"}``.

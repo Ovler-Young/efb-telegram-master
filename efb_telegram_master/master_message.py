@@ -48,6 +48,9 @@ class MasterMessageProcessor(LocaleMixin):
 
     DELETE_FLAG = 'rm`'
 
+    STICKER_VENDOR_KEY = "blueset.telegram.sticker"
+    """Set to ``True`` in ``vendor_specific`` of a moving sticker, which slaves get as an animation like a GIF."""
+
     # Constants
     TYPE_DICT = {
         TGMsgType.Text: MsgType.Text,
@@ -442,6 +445,9 @@ class MasterMessageProcessor(LocaleMixin):
                 if m.file_unique_id and m.file_unique_id != edited.file_unique_id:
                     self.logger.debug("[%s] Message media is edited (%s -> %s)", m.uid, edited.file_unique_id, m.file_unique_id)
                     m.edit_media = True
+
+            if mtype in (TGMsgType.AnimatedSticker, TGMsgType.VideoSticker):
+                m.vendor_specific[self.STICKER_VENDOR_KEY] = True
 
             # Enclose message as a Message object by message type.
             if mtype is TGMsgType.Text:
