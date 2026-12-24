@@ -91,7 +91,6 @@ def shop(runtime, monkeypatch):  # noqa: F811
     qq.saved = lambda *ids: [row and row.file_id for row in map(db.get_qq_sticker, ids)]
     monkeypatch.setattr(shop_sticker.requests, "get", get)
     monkeypatch.setattr(shop_sticker, "time", SimpleNamespace(monotonic=lambda: qq.now))
-    monkeypatch.setattr(shop_sticker, "PACK_INTERVAL", 0)
     monkeypatch.setattr(shop_sticker, "SETTLE_SECONDS", 0)
     yield qq
     for one in made:
@@ -178,12 +177,12 @@ def test_only_a_sticker_that_qq_does_not_have_is_left_out(shop, caplog):
     assert "2 stickers of QQ shop series 12 (Series 12); missing: {'12a': 'QQ has no picture'}" in caplog.text
 
 
-def test_a_newly_seen_series_goes_before_the_listed_ones(shop):
+def test_packs_are_made_without_a_pause_and_a_newly_seen_series_goes_before_the_listed_ones(shop):
     packs = shop.packs(12, 34, 56)
     packs.request("78")
     packs.request("56")
     packs.start()
-    wait_until(lambda: not packs._wanted)
+    wait_until(lambda: not packs._wanted)  # the clock stands still
     assert [title[-2:] for title in shop.bot.titles.values()] == ["56", "78", "12", "34"]
 
 
@@ -222,8 +221,7 @@ def test_a_file_that_telegram_refuses_is_the_only_one_left_out(shop, monkeypatch
 @pytest.mark.parametrize("waits, saved", [(1, [None, 0, 1]), (2, [None, None, None])])
 def test_a_pack_that_was_left_incomplete_is_made_again_once(shop, monkeypatch, waits, saved):
     files = itertools.cycle([b"one", b"two", b"three"])
-    monkeypatch.setattr(shop_sticker, "PACK_INTERVAL", 0.1)
-    monkeypatch.setattr(qq_sticker, "WRITE_INTERVAL", 0)
+    monkeypatch.setattr(shop_sticker, "DELETION_SECONDS", 0.1)
     monkeypatch.setattr(qq_sticker, "make_sticker", lambda data, must_fit: ("static", next(files), "sticker.webp"))
     shop.bot.refused = b"one"
     shop.bot.add_errors += [RetryAfter(800)] * waits
