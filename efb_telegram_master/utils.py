@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import urllib.parse
 from collections.abc import Callable
 from io import BytesIO
@@ -17,7 +18,7 @@ from typing import Any, Dict, NamedTuple, Optional, Tuple, TYPE_CHECKING, Binary
 
 import ffmpeg
 import telegram
-from PIL import Image
+from PIL import Image, ImageOps
 from ffmpeg._utils import convert_kwargs_to_cmd_line_args
 from typing_extensions import NewType
 
@@ -491,6 +492,39 @@ def _run_ffmpeg_stream_command(args, input_stream: IO[bytes]) -> bytes:
     if process.returncode != 0:
         raise ffmpeg.Error(args[0], out, err)
     return out
+
+
+PHOTO_SIDE = 2560
+"""Telegram makes any photo at most this wide and high."""
+_smaller_photo_lock = threading.Lock()
+
+
+def smaller_photo(file: IO[bytes]) -> IO[bytes] | None:
+    """A copy of a picture that is small enough for a Telegram photo, or None if it cannot be made.
+
+    Only one is made at a time, as each needs the memory for all the pixels of the picture.
+    """
+    with _smaller_photo_lock:
+        photo = NamedTemporaryFile(suffix=".jpg")
+        try:
+            file.seek(0)
+            image: Image.Image = Image.open(file)
+            profile = image.info.get("icc_profile")
+            if image.mode in ("1", "P", "LA", "PA") or "transparency" in image.info:
+                image = image.convert("RGBA")
+            image.thumbnail((PHOTO_SIDE, PHOTO_SIDE))
+            image = ImageOps.exif_transpose(image)
+            if image.mode == "RGBA":
+                image = Image.alpha_composite(Image.new("RGBA", image.size, "white"), image).convert("RGB")
+            # Telegram makes a JPEG of any photo: it refuses AVIF, and a WebP looks no better and takes longer to make.
+            image.save(photo, "JPEG", quality=90, icc_profile=profile)
+            if photo.tell() <= telegram.constants.FileSizeLimit.PHOTOSIZE_UPLOAD:
+                photo.seek(0)
+                return photo
+        except Exception as error:  # Pillow raises errors of many kinds for a broken or very large picture.
+            logging.getLogger(__name__).warning("Could not make a smaller copy of a picture: %r", error)
+        photo.close()
+        return None
 
 
 def export_gif(animation, fp, dpi=96, skip_frames=5):

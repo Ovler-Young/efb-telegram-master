@@ -60,9 +60,10 @@ def send(slave_messages, uid, *contents, total=None, adapt=lambda message: None)
         slave_messages.send_message(message)
 
 
-def change(slave_messages, uid, content):
+def change(slave_messages, uid, content, adapt=lambda message: None):
     message = message_of(uid, content)
     message.edit, message.edit_media = True, content[-4:] in KINDS
+    adapt(message)
     slave_messages.send_message(message)
 
 
