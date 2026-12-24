@@ -35,7 +35,7 @@ def file_of(name):
         Image.new("RGB", (40, 40), tuple(name.encode()[:3])).save(file, "PNG")
     elif name.endswith(".gif"):  # Noise, for a size above Telegram's lower limit.
         first, second = (Image.effect_noise((160, 160), spread) for spread in (80, 90))
-        first.save(file, "GIF", save_all=True, append_images=[second])
+        first.save(file, "GIF", save_all=True, append_images=[] if name == "still.gif" else [second])
     file.seek(0)
     return file
 
@@ -307,10 +307,10 @@ def test_a_part_changes_in_its_place(runtime, shown):  # noqa: F811
     change(slave_messages, "m_2", "b.png")
     change(slave_messages, "m", "c.png")
     change(slave_messages, "m_3", "three")
-    change(slave_messages, "n_1", "d.png")
+    change(slave_messages, "n_1", "still.gif")
     drain(runtime)
     assert [body(message) for message in shown.values()] == [
-        "<tg-collage>[c.png][a.png][b.png]</tg-collage>three", "photo d.png: one"]
+        "<tg-collage>[c.png][a.png][b.png]</tg-collage>three", "photo still.gif: one"]
 
 
 def test_a_second_picture_for_a_photo_with_a_caption_is_a_message_of_its_own(runtime, shown):  # noqa: F811
