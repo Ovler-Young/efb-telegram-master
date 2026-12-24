@@ -2,13 +2,19 @@ import re
 import datetime
 import time
 import os
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from io import BytesIO
+from unittest.mock import Mock
 
 import pytest
+from ehforwarderbot import coordinator
+from PIL import Image
 from pytest import raises
 
+from efb_telegram_master.message import ETMMsg
+from efb_telegram_master.msg_type import TGMsgType
 from efb_telegram_master.utils import b64de, b64en, message_id_to_str, \
     message_id_str_to_id, chat_id_str_to_id, chat_id_to_str, convert_tgs_to_gif, \
     ExperimentalFlagsManager, format_message_time
@@ -157,9 +163,67 @@ def _load_windows_utils(monkeypatch):
     return module
 
 
+def _slave_file(monkeypatch, path, type_telegram):
+    """The file a slave gets for a Telegram message with the file at ``path``."""
+    manager = Mock(_transfer_min_mbps=None)
+    manager.get_file.return_value = Mock(
+        file_path=str(path), download_to_memory=lambda out: out.write(path.read_bytes()))
+    manager._runtime.call = lambda result, timeout: result
+    monkeypatch.setattr(coordinator, "master", Mock(bot_manager=manager), raising=False)
+    message = ETMMsg(deliver_to=Mock(channel_id="tests.slave"))
+    message.file_id, message.type_telegram = "file-id", type_telegram
+    return message.file
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed")
+def test_a_webm_sticker_keeps_its_transparent_background(monkeypatch, tmp_path):
+    from efb_telegram_master import utils
+
+    frames = [Image.new("RGBA", (64, 64)) for _ in range(30)]
+    for index, frame in enumerate(frames):
+        frame.paste((255, 0, 0, 255), (index, 20, index + 20, 40))
+    source = tmp_path / "sticker.webm"
+    utils._run_ffmpeg_command(
+        ["ffmpeg", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "64x64", "-r", "30", "-i", "pipe:",
+         "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", str(source)],
+        input_data=b"".join(frame.tobytes() for frame in frames))
+
+    corner, start, milliseconds = [], [], 0
+    with _slave_file(monkeypatch, source, TGMsgType.VideoSticker) as output, Image.open(output) as image:
+        for index in range(image.n_frames):
+            image.seek(index)
+            milliseconds += image.info["duration"]
+            alpha = image.convert("RGBA").getchannel("A")
+            corner.append(alpha.getpixel((0, 0)))
+            start.append(alpha.getpixel((5, 30)))
+    assert len(corner) > 1 and set(corner) == {0}
+    assert (start[0], start[-1]) == (255, 0)  # the square moves on and leaves no trail
+    assert milliseconds == pytest.approx(1000, abs=10)
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Uses the non-Windows file conversion path")
+def test_a_telegram_gif_is_converted_by_the_plain_command(monkeypatch, tmp_path):
+    from efb_telegram_master import utils
+
+    source = tmp_path / "animation.mp4"
+    source.write_bytes(b"video input")
+    conversions = []
+
+    def run(args, **kwargs):
+        conversions.append(args)
+        return SimpleNamespace(returncode=0, stdout=b"{}", stderr=b"")
+
+    monkeypatch.setattr(utils.subprocess, "run", run)
+    output = _slave_file(monkeypatch, source, TGMsgType.Animation)
+    downloaded = conversions[0][-1]
+    assert conversions[1:] == [["ffmpeg", "-i", downloaded, output.name, "-y"]]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Uses the non-Windows file conversion path")
+@pytest.mark.parametrize("webm_sticker", [False, True])
 @pytest.mark.parametrize("first_size, retried", [(1_000_001, True), (1_000_000, False)])
-def test_gif_conversion_retries_once_at_12_fps_only_when_over_limit(monkeypatch, tmp_path, first_size, retried):
+def test_gif_conversion_retries_once_at_12_fps_only_when_over_limit(
+        monkeypatch, tmp_path, first_size, retried, webm_sticker):
     from efb_telegram_master import utils
 
     source = tmp_path / "animation.mp4"
@@ -175,7 +239,7 @@ def test_gif_conversion_retries_once_at_12_fps_only_when_over_limit(monkeypatch,
         return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(utils.subprocess, "run", run)
-    with source.open("rb") as input_file, utils.gif_conversion(input_file, "tests.slave") as output:
+    with source.open("rb") as input_file, utils.gif_conversion(input_file, "tests.slave", webm_sticker) as output:
         assert len(output.read()) == (10 if retried else first_size)
 
     assert len(conversions) == (2 if retried else 1)
