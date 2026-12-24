@@ -131,6 +131,21 @@ def test_a_new_series_becomes_one_pack_and_its_stickers_are_sent_from_it(sticker
     assert new_worker(stickers.manager, stickers.bot)._set_index == 1
 
 
+def test_a_series_with_a_saved_pack_of_another_bot_gets_no_second_one(stickers, shop, monkeypatch):  # noqa: F811
+    channel, other = stickers.manager.channel, "qq_shop_206879_by_other_bot"
+    channel.flag.config["text_aggregation"] = False
+    channel.db.add_shop_stickers({"206879b": "saved-file"}, other)
+    channel.shop_sticker_packs = packs = shop.packs("206879", "20687")
+    mark_images(monkeypatch, **{VENDOR_KEY: {"series": "206879", "sticker": "206879b"}})
+    send(stickers, ("first", "Alice", "A.png"))
+    assert stickers.sent == ["saved-file"]
+    packs.start()
+    wait_until(lambda: not packs._wanted)
+    assert list(shop.bot.titles) == [PACK.format(20687)]
+    row = shop.db.get_qq_sticker("206879b")
+    assert (row.file_id, row.sticker_set_name) == ("saved-file", other)
+
+
 def send_name(stickers, uid, **vendor_specific):  # noqa: F811
     """A shop sticker without its picture."""
     message = source(uid, "[Hello]")

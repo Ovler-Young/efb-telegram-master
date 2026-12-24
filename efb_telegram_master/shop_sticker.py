@@ -60,8 +60,9 @@ class ShopStickerPacks:
         self._bot_factory = bot_factory
         self._bot_username = bot_username
         self._owner = owner_user_id
-        self._saved = set(db.qq_sticker_set_names())
-        self._wanted = {str(one): 0.0 for one in series if self._name(str(one)) not in self._saved}
+        # Set names without the bot: a pack that another bot made is as good.
+        self._saved = {name.partition("_by_")[0] for name in db.qq_sticker_set_names()}
+        self._wanted = {str(one): 0.0 for one in series if f"qq_shop_{one}" not in self._saved}
         """Series without a pack, and when each may be tried."""
         self._listed = set(self._wanted)  # those that no message has asked for
         self._remade: set[str] = set()  # those whose incomplete pack was deleted; once in a run is enough
@@ -76,7 +77,7 @@ class ShopStickerPacks:
     def request(self, series: str) -> None:
         """Have the pack of this series made soon, unless there is one. Does not block."""
         with self._wakeup:
-            if self._name(series) not in self._saved:
+            if f"qq_shop_{series}" not in self._saved:
                 self._listed.discard(series)
                 self._wanted.setdefault(series, 0.0)
                 self._wakeup.notify()
@@ -163,7 +164,7 @@ class ShopStickerPacks:
         self._db.add_shop_stickers({sticker: one.file_id for sticker, one in zip(stickers, in_pack)}, name)
         with self._wakeup:
             del self._wanted[series]
-            self._saved.add(name)
+            self._saved.add(f"qq_shop_{series}")
         logger.log(logging.WARNING if missing else logging.INFO,
                    "Sticker pack %s has %d stickers of QQ shop series %s (%s); missing: %s",
                    name, len(stickers), series, listing["name"], missing or "none")
