@@ -2,8 +2,9 @@
 
 import pytest
 from telegram import InputFile, InputMediaDocument, InputMediaPhoto, InputMediaVideo
-from telegram.error import BadRequest, RetryAfter
+from telegram.error import BadRequest, NetworkError, RetryAfter
 
+from efb_telegram_master.bot_pool import BotPool
 from efb_telegram_master.clear_unsendable import clear
 from efb_telegram_master.outbound import (
     RICH_MEDIA_KEY,
@@ -18,6 +19,7 @@ from tests.unit.test_delivery_uncertainty import (
     accepted_then_lost_response,
     setup_manager,
 )
+from tests.unit.test_sender_selection import _auxiliary
 from tests.unit.test_unconfirmed_edits import CHAT, OPERATIONS, _edit, _row, _run
 
 
@@ -268,3 +270,110 @@ def test_the_time_limits_count_every_file_and_an_incapable_bot_sends_plain_emoji
     assert telegram.timeouts == [{"read_timeout": 18, "write_timeout": 23}]
     assert queue.blocking_timeout(row.payload) == 303
     assert telegram.posted[0][0].startswith("🙂<tg-collage><img")
+
+
+def _rich(queue, operation, text, *contents, **kwargs):
+    """Queue a text that is the HTML of a rich message."""
+    if operation == "edit_message_text":
+        kwargs = {"message_id": 100, "_required_sender_bot_id": "__main__", **kwargs}
+    return queue.enqueue_many([QueueRequest(operation, (), {
+        "chat_id": CHAT, "text": text, "_send_mode": "eventual",
+        RICH_MEDIA_KEY: [InputMediaPhoto(content) for content in contents], **kwargs,
+    })], OPERATIONS.__getitem__)
+
+
+@pytest.mark.parametrize("operation", ["send_message", "edit_message_text"])
+def test_a_text_without_parse_mode_is_a_rich_message_with_any_number_of_files(tmp_path, make_queue, operation):
+    queue, telegram, picture = make_queue(tmp_path), Telegram(), '<img src="tg://photo?id={}"/>'.format
+    for contents in ([], [b"one"], [b"one", b"two"]):
+        _rich(queue, operation, f"<h3>title</h3>{RICH_MEDIA_SLOT * len(contents)}<p>text</p>", *contents)
+        _run(_manager(queue, telegram))
+    assert telegram.posted == [
+        ("<h3>title</h3><p>text</p>", []),
+        (f"<h3>title</h3>{picture(0)}<p>text</p>", ["one"]),
+        (f"<h3>title</h3><tg-collage>{picture(0)}{picture(1)}</tg-collage><p>text</p>", ["one", "two"])]
+
+
+def test_a_text_that_telegram_cannot_parse_stays_a_caption(tmp_path, make_queue):
+    queue, telegram = make_queue(tmp_path), Telegram()
+
+    def parse(method, api_kwargs, **timeouts):
+        if "rich_message" in api_kwargs or api_kwargs["parse_mode"]:
+            raise BadRequest("Can't parse entities: unsupported start tag")
+        return Telegram.do_api_request(telegram, method, api_kwargs, **timeouts)
+    telegram.do_api_request = parse
+    _queue(queue, "send_message", "<h3>text</h3>", b"one")
+    _run(_manager(queue, telegram))
+    assert telegram.posted == [("<h3>text</h3>", ["one"])]
+
+
+@pytest.mark.parametrize("contents", [[], [b"one", b"two"]], ids=["no files", "two files"])
+def test_a_rich_message_that_telegram_refuses_is_held_with_its_files(tmp_path, make_queue, contents):
+    queue, telegram = make_queue(tmp_path), Telegram()
+    row_id, _waiter = _rich(queue, "send_message", "x" * 32769, *contents)
+    _rich(queue, "send_message", "next")
+    _run(_manager(queue, telegram))
+    assert _row(queue, row_id)[0] == "supplement_failed:BadRequest"
+    assert len(list(queue.media_dir.iterdir())) == len(contents) and telegram.posted == [("next", [])]
+
+
+@pytest.mark.parametrize("contents, answers, shown", [
+    ([b"one"], [RetryAfter(0)], ["one"]),
+    ([b"one"], [NetworkError("no connection")], ["one"]),
+    ([b"one", b"bad"], [], ["one"]),
+], ids=["flood wait", "network error", "refused file"])
+def test_a_rich_message_is_not_held_for_less_than_a_refusal(tmp_path, make_queue, contents, answers, shown):
+    queue, telegram, answers = make_queue(tmp_path), Telegram(), iter(answers)
+
+    def fail_at_first(*args, **kwargs):
+        for error in answers:
+            raise error
+        return Telegram.do_api_request(telegram, *args, **kwargs)
+    telegram.do_api_request = fail_at_first
+    manager = _manager(queue, telegram)
+    manager.UNCONFIRMED_SEND_COOLDOWN_SECONDS = 0
+    _row_id, waiter = _rich(queue, "send_message", "text", *contents)
+    _run(manager)
+    assert waiter.result(timeout=1).message_id == 100 and [files for _html, files in telegram.posted] == [shown]
+
+
+def test_a_rich_message_whose_answer_is_lost_twice_is_held(tmp_path, make_queue):
+    queue, telegram = make_queue(tmp_path), Telegram()
+    telegram.do_api_request = accepted_then_lost_response(attempts := [])
+    manager = _manager(queue, telegram)
+    manager.UNCONFIRMED_SEND_COOLDOWN_SECONDS = 0
+    row_id, waiter = _rich(queue, "send_message", "text", b"one")
+    _run(manager)
+    assert len(attempts) == 2 and _row(queue, row_id)[0].startswith("uncertain:")
+    assert len(list(queue.media_dir.iterdir())) == 1
+    with pytest.raises(DeliveryUncertainError):
+        waiter.result(timeout=1)
+
+
+@pytest.mark.parametrize("gone", [False, True])
+def test_a_rich_message_goes_out_through_the_bot_it_names_or_is_held(tmp_path, make_queue, gone):
+    queue, named, main = make_queue(tmp_path), Telegram(), Telegram()
+    auxiliary = _auxiliary(700, disabled=gone)
+    auxiliary.bot = named
+    manager = _manager(queue, main)
+    manager.bot_pool = BotPool([auxiliary], manager)
+    row_id, _waiter = _rich(queue, "send_message", "text", b"one", _required_sender_bot_id="700")
+    _run(manager)
+    assert [files for _html, files in named.posted] == ([] if gone else [["one"]]) and not main.timeouts
+    assert (_row(queue, row_id) or [None])[0] == (
+        "supplement_failed:RequiredSenderUnavailableError" if gone else None)
+    assert len(list(queue.media_dir.iterdir())) == gone
+
+
+def test_a_video_keeps_its_shape_and_length(tmp_path, make_queue):
+    queue, telegram, sent = make_queue(tmp_path), Telegram(), []
+
+    def note(method, api_kwargs, **timeouts):
+        sent.extend(entry["media"] for entry in api_kwargs["rich_message"]["media"])
+        return Telegram.do_api_request(telegram, method, api_kwargs, **timeouts)
+    telegram.do_api_request = note
+    _rich(queue, "send_message", "text",
+          **{RICH_MEDIA_KEY: [InputMediaVideo(b"video", width=9, height=16, duration=3), InputMediaVideo(b"other")]})
+    _run(_manager(queue, telegram))
+    assert [{key: entry.get(key) for key in ("width", "height", "duration")} for entry in sent] == [
+        {"width": 9, "height": 16, "duration": 3}, {"width": None, "height": None, "duration": None}]
