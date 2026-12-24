@@ -281,6 +281,7 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
     media: List[Tuple[TGMsgType, object]] = []
     messages = [member_message(member) for member in members]
     files = [shown_media(member, message) for member, message in zip(members, messages)]
+    pictures = [file is not None and file[0] != TGMsgType.Voice for file in files]
     wholes = [whole_message(member, message) for member, message in zip(members, messages)]
     worded = {whole for whole, message in zip(wholes, messages) if message.text}
     removed_displays = {}
@@ -299,7 +300,7 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
             continue
         before = members[index - 1] if index else None
         continues = before is not None and (whole is not None and wholes[index - 1] == whole or (
-            files[index] is not None and files[index - 1] is not None and not message.text and not member["reply"]
+            pictures[index] and pictures[index - 1] and not message.text and not member["reply"]
             and before["author_uid"] == member["author_uid"]
             and before["status"] == member["status"] == MemberStatus.ACTIVE))
         name = member.get("display_prefix")

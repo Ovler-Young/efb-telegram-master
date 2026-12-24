@@ -115,7 +115,7 @@ HISTORY_REPLAY_KEY = "_history_replay"
 SUPPLEMENTAL_KEY = "_full_content_attachment"
 # The picture a queued sticker was made from, as ``(operation, args, kwargs)``: sent if Telegram refuses the sticker.
 STICKER_PICTURE_KEY = "_sticker_picture"
-# Pictures, GIFs, videos and files shown inside the HTML text of a ``send_message`` or ``edit_message_text``: a list of
+# Photos, GIFs, videos, files and voices inside the HTML text of a ``send_message`` or ``edit_message_text``: a list of
 # ``InputMedia``. Each RICH_MEDIA_SLOT in the text takes the next one; the rest go below the text. The delivered
 # message has the file ids in the same order under this key in ``api_kwargs``, None for a file Telegram refused or a
 # temporary file that was gone.
@@ -126,11 +126,22 @@ STICKER_PICTURE_KEY = "_sticker_picture"
 RICH_MEDIA_KEY = "_rich_media"
 RICH_MEDIA_SLOT = "<tg-media/>"
 RICH_MEDIA_LIMIT = 50
+
+
+class InputMediaVoiceNote(InputMediaAudio):
+    """A voice in the text of a message, which python-telegram-bot has no class for."""
+
+    def __init__(self, media):
+        super().__init__(media)
+        object.__setattr__(self, "type", "voice_note")
+
+
 RICH_MEDIA_TAGS = {
     InputMediaAnimation: '<video src="tg://video?id={}"></video>',
     InputMediaDocument: '<tg-document src="tg://document?id={}"></tg-document>',
     InputMediaPhoto: '<img src="tg://photo?id={}"/>',
     InputMediaVideo: '<video src="tg://video?id={}"></video>',
+    InputMediaVoiceNote: '<audio src="tg://audio?id={}"></audio>',
 }
 HISTORY_SOURCE_PREFIX = "__history__:"
 
@@ -202,6 +213,7 @@ _NESTED_MEDIA_TYPES = {
     InputMediaLivePhoto: PhotoSize,
     InputMediaPhoto: PhotoSize,
     InputMediaVideo: Video,
+    InputMediaVoiceNote: Voice,
 }
 _MEDIA_GROUP_TYPES = frozenset({
     InputMediaAudio, InputMediaDocument, InputMediaLivePhoto, InputMediaPhoto, InputMediaVideo,

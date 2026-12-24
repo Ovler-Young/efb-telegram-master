@@ -1762,8 +1762,9 @@ class TelegramBotManager(LocaleMixin):
     def _rich_file_ids(blocks: list[dict]) -> list[str]:
         """The file ids in the blocks of a message with files in its text, in reading order."""
         found: list[str] = []
+        kinds = {"photo", "animation", "video", "document", "voice_note"}
         for block in blocks:
-            file = block.get(block["type"]) if block["type"] in {"photo", "animation", "video", "document"} else None
+            file = block.get(block["type"]) if block["type"] in kinds else None
             if file is not None:
                 found.append((file[-1] if isinstance(file, list) else file)["file_id"])
             else:
@@ -1778,7 +1779,7 @@ class TelegramBotManager(LocaleMixin):
         """Send or edit a text with files in it, which python-telegram-bot has no method for. ``lead`` starts the text.
 
         With ``captioned``, one file goes out as a normal photo, GIF, video or file, with the text as its caption if it
-        fits. Without a ``lead``, Telegram refuses the message, for its button if for nothing else.
+        fits; a voice never does. Without a ``lead``, Telegram refuses the message, for its button if for nothing else.
         """
         TelegramBotManager._rewind_queued_files((media,), {})
         request = inspect.signature(getattr(telegram.Bot, operation)).bind(None, *args, **kwargs).arguments
@@ -1811,7 +1812,7 @@ class TelegramBotManager(LocaleMixin):
         request.pop("self", None)
         parse_mode = request.pop("parse_mode", None)
         caption = lead + _RICH_FILE.sub("", text)
-        if (captioned and len(entries) == 1
+        if (captioned and len(entries) == 1 and entries[0]["media"]["type"] != "voice_note"
                 and utf16_length(html.unescape(re.sub(r"<[^>]*>", "", caption))) <= _CAPTION_LIMIT):
             file = {**entries[0]["media"], "caption": caption, "parse_mode": parse_mode}
             if operation == "send_message":

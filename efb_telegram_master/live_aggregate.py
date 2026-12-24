@@ -23,8 +23,8 @@ from .aggregate import (
 from .aggregation_states import CloseReason, ContextKind, ContextState, needs_delivered_predecessor
 from .msg_type import TGMsgType
 from .outbound import (
-    RICH_MEDIA_KEY, RICH_MEDIA_LIMIT, RICH_MEDIA_SLOT, IllegalAggregationTransitionError, QueueRequest,
-    SchedulerStoppedError, _StoredMediaSnapshot, check_receipt,
+    RICH_MEDIA_KEY, RICH_MEDIA_LIMIT, RICH_MEDIA_SLOT, IllegalAggregationTransitionError, InputMediaVoiceNote,
+    QueueRequest, SchedulerStoppedError, _StoredMediaSnapshot, check_receipt,
 )
 from .queued_log import decode_aggregation, encode, encode_aggregation
 from .utils import removal_edit
@@ -65,7 +65,8 @@ class _Stream:
 
 # How a file goes into the text of a message.
 _INPUT_MEDIA = {TGMsgType.Photo: InputMediaPhoto, TGMsgType.Animation: InputMediaAnimation,
-                TGMsgType.Video: InputMediaVideo, TGMsgType.Document: InputMediaDocument}
+                TGMsgType.Video: InputMediaVideo, TGMsgType.Document: InputMediaDocument,
+                TGMsgType.Voice: InputMediaVoiceNote}
 
 # A picture sent at most this many seconds after the one before it, by the same sender, joins its message.
 RUN_GAP_SECONDS = 15
