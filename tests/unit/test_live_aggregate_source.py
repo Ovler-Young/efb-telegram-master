@@ -11,7 +11,7 @@ import pytest
 from PIL import Image
 from telegram.constants import FileSizeLimit
 from telegram.error import BadRequest, NetworkError, TimedOut
-from telegram import Animation, Document, InputMediaDocument, Message, Chat, MessageEntity, PhotoSize, Sticker
+from telegram import Animation, Document, InputMediaAnimation, InputMediaDocument, Message, Chat, MessageEntity, PhotoSize, Sticker
 from ehforwarderbot import MsgType, Channel
 from ehforwarderbot.chat import ChatMember, GroupChat, PrivateChat, SystemChat
 from ehforwarderbot.status import MessageRemoval
@@ -1057,6 +1057,7 @@ def accept_media_edits(manager, error=None):
         old = transport.messages[message_id]
         transport.messages[message_id] = Message(message_id, old.date, old.chat, **(
             {"document": Document("document-file", "document-unique")} if isinstance(media, InputMediaDocument)
+            else {"animation": Animation("gif-file", "gif-unique", 10, 10, 1)} if isinstance(media, InputMediaAnimation)
             else {"photo": [PhotoSize("photo-file", "photo-unique", 100, 100)]}))
         return SendReceipt(transport.messages[message_id], sender_bot_id=_sender_bot_id)
 
@@ -1109,6 +1110,22 @@ def test_fill_with_a_picture_telegram_refuses_as_a_photo_makes_the_text_a_file(r
     assert (row.msg_type, row.media_type, row.file_id) == ("Image", "Document", "document-file")
 
 
+@pytest.mark.parametrize("part", [False, True])
+@pytest.mark.parametrize("frames, shown", [(1, "Photo"), (2, "Animation")])
+def test_fill_with_a_gif_of_one_frame_makes_the_text_a_photo(runtime, tmp_path, frames, shown, part):
+    manager = runtime
+    if part:
+        append(manager, "before", 1, "text of another message")
+    append(manager, "one", 1, "[picture missing]")
+    complete(manager)
+    accept_media_edits(manager)
+    path = tmp_path / "picture.gif"
+    first, *others = (Image.new("L", (8, 8), shade) for shade in range(frames))
+    first.save(path, save_all=True, append_images=others)
+    fill(processor(manager), "one", MsgType.Animation, path)
+    assert MsgLog.get().media_type == shown
+
+
 @pytest.mark.parametrize("posted, caption", [
     ("Alice: 01:00:00\na < b\n\nAlice: 01:00:01\n[message removed]",
      "Alice: <code>01:00:00</code>\na &lt; b\n\nAlice: <code>01:00:01</code>\n[message removed]"),
@@ -1158,8 +1175,9 @@ def test_fill_of_a_single_text_finds_its_bot_and_keeps_text_and_buttons(runtime)
         return SendReceipt(Message(88, receipt.date, receipt.chat, animation=animation), sender_bot_id="2")
 
     manager.edit_message_media = edit_message_media
-    fill(handler, "single", MsgType.Animation)
-    fill(handler, "single", MsgType.Animation)
+    gif = Path(__file__).parent.parent / "mocks" / "animation_0.gif"
+    fill(handler, "single", MsgType.Animation, gif)
+    fill(handler, "single", MsgType.Animation, gif)
     assert attempts == [(sender, "👥 Alice [Group]:\nsaved &lt;body&gt;", "Retry") for sender in (None, "1", "2")]
     row = MsgLog.get()
     assert (row.msg_type, row.media_type, row.file_id, row.sender_bot_id, row.text) == (

@@ -561,16 +561,22 @@ class SlaveMessageProcessor(LocaleMixin):
         msg.file.seek(0)
         return digest.digest()
 
+    @staticmethod
+    def _is_moving(msg: Message) -> bool:
+        """Whether a picture goes out as an animation; Telegram makes a file of an animation with one frame."""
+        assert msg.file is not None
+        msg.file.seek(0)
+        try:
+            return msg.type == MsgType.Animation and getattr(Image.open(msg.file), "is_animated", False)
+        except OSError:  # Not a picture, so most likely a video without sound.
+            return True
+
     def _store_part_file(self, msg: Message) -> tuple[TGMsgType, object]:
         """Store the file of a part, and say as what Telegram takes it inside a text."""
         assert msg.file is not None
         kind, name = TGMsgType.Video, msg.filename or Path(msg.path or "file").name
         if msg.type != MsgType.Video:
-            msg.file.seek(0)
-            try:
-                animated = msg.type == MsgType.Animation and getattr(Image.open(msg.file), "is_animated", False)
-            except OSError:  # Not a picture, so most likely a video without sound.
-                animated = msg.type == MsgType.Animation
+            animated = self._is_moving(msg)
             size = msg.file.seek(0, 2)
             if animated:
                 kind = TGMsgType.Animation if size >= self.MIN_INNER_ANIMATION_SIZE else TGMsgType.Document
@@ -693,7 +699,7 @@ class SlaveMessageProcessor(LocaleMixin):
                                                          for index, command in enumerate(source.commands)])
             chat_id, message_id = utils.message_id_str_to_id(
                 utils.TgChatMsgIDStr(log.master_msg_id_alt or log.master_msg_id))
-            media_type = (InputMediaAnimation if msg.type == MsgType.Animation
+            media_type = (InputMediaAnimation if self._is_moving(msg)
                           else InputMediaDocument if self._too_large_for_photo(msg) else InputMediaPhoto)
             pool = self.bot.bot_pool
             # The saved sender may be missing or wrong, and only the bot that sent a message can edit it.
