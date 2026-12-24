@@ -413,6 +413,9 @@ class SlaveMessageProcessor(LocaleMixin):
             # The name of a shop sticker stands for the saved one, unless it has the address of a missing picture.
             saved = (self.db.get_qq_sticker(shop["sticker"]) if shop and msg.type == MsgType.Text and not msg.edit
                      and "qq_image_url" not in msg.vendor_specific else None)
+            # A part may be of a forward; the pictures there do not ask for a pack either.
+            if shop and msg.type == MsgType.Text and not saved and not msg.edit and not part:
+                self.channel.shop_sticker_packs.request(shop["series"])
             sticker: str | InputFile | None = saved.file_id if saved else None
             aggregated = (self.flag("text_aggregation") and not msg.edit and not msg.commands and not part
                           and not sticker and self.flag.allows_text_aggregation(

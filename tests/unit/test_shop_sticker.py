@@ -19,6 +19,7 @@ from efb_telegram_master.queued_log import MESSAGE_PART_VENDOR_KEY
 from efb_telegram_master.shop_sticker import VENDOR_KEY, ShopStickerPacks
 from tests.unit.test_live_aggregate import source
 from tests.unit.test_live_aggregate_runtime import runtime  # noqa: F401
+from tests.unit.test_live_aggregate_source import accept_media_edits, fill
 from tests.unit.test_qq_sticker import (
     FakeStickerBot,
     finish,
@@ -168,10 +169,29 @@ def test_the_name_is_sent_if_telegram_refuses_the_saved_sticker(stickers):  # no
 
 @pytest.mark.parametrize("sticker, vendor_specific", [
     ("another", {}), ("12b", {"qq_image_url": "https://example.com/raw300.gif"})], ids=["not saved", "picture missing"])
-def test_the_name_of_any_other_sticker_stays_a_text(stickers, sticker, vendor_specific):  # noqa: F811
+def test_the_name_of_any_other_sticker_stays_a_text(stickers, shop, sticker, vendor_specific):  # noqa: F811
     stickers.manager.channel.db.add_shop_stickers({sticker: "saved-file"}, PACK.format(12))
+    stickers.manager.channel.shop_sticker_packs = packs = shop.packs()
     send_name(stickers, "name", **vendor_specific)
     assert finish(stickers) == ["send_message"]
+    assert not packs._wanted  # the series has its pack
+
+
+@pytest.mark.parametrize("aggregation", [True, False])
+def test_a_name_asks_once_for_the_pack_of_its_series(stickers, aggregation):  # noqa: F811
+    manager, asked = stickers.manager, []
+    manager.channel.flag.config["text_aggregation"] = aggregation
+    manager.channel.shop_sticker_packs = SimpleNamespace(request=asked.append)
+    accept_media_edits(manager)
+    send_name(stickers, "name", qq_image_url="https://example.com/raw300.gif")
+    send_name(stickers, "forwarded", **{VENDOR_KEY: {"series": "34", "sticker": "34a"},
+                                        MESSAGE_PART_VENDOR_KEY: {"id": "m", "number": 1, "total": 1}})
+    send_text(stickers, "ordinary")
+    calls = finish(stickers)
+    assert set(calls) == {"send_message"} and manager.transport.calls[0][2].endswith("[Hello]")
+    fill(stickers.handler, "name")  # the picture, found later
+    assert finish(stickers) == [*calls, "edit_message_media"]
+    assert asked == ["12"]
 
 
 def test_a_pack_that_a_restart_left_unsaved_is_taken_over(shop, monkeypatch):
