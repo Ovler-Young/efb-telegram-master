@@ -22,14 +22,16 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from functools import partial, wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Collection, Coroutine, Iterator, List, Literal, Mapping, NamedTuple, Optional, ParamSpec, Protocol, TypeAlias, Tuple, TypeVar, cast
+from typing import Any, TYPE_CHECKING, Callable, Collection, Coroutine, Iterator, List, Literal, Mapping, NamedTuple, Optional, ParamSpec, Protocol, TypeAlias, Tuple, TypeVar, cast
 from urllib.parse import quote, urlparse, urlunparse
 from unittest.mock import Mock, patch
 
 import httpx
 import telegram.constants
 import telegram.error
-from telegram import File, ForumTopic, InlineKeyboardMarkup, InputFile, InputMedia, ReplyParameters, Update, User
+from telegram import (
+    File, ForumTopic, InlineKeyboardMarkup, InputFile, InputMedia, InputMediaVideo, ReplyParameters, Update, User,
+)
 from telegram import Message as TelegramMessage
 from telegram.ext import Application, CallbackContext, MessageHandler, TypeHandler
 from telegram.ext import _applicationbuilder as ptb_applicationbuilder
@@ -82,7 +84,7 @@ from .ptb_compat import Filters
 from .qq_sticker import MAKING_SECONDS, PENDING_PREFIX, STICKER_KEY
 from .rate_limiter import SlidingWindowRateLimiter
 from .transfer_timeout import media_size, parse_transfer_min_mbps, transfer_timeout
-from .utils import TgChatMsgIDStr
+from .utils import TELEGRAM_READS_VIDEO, TgChatMsgIDStr, video_details
 
 
 BotChatKey: TypeAlias = Tuple[Optional[str], int]
@@ -1778,6 +1780,7 @@ class TelegramBotManager(LocaleMixin):
         """
         TelegramBotManager._rewind_queued_files((media,), {})
         request = inspect.signature(getattr(telegram.Bot, operation)).bind(None, *args, **kwargs).arguments
+        request.update(request.pop("api_kwargs", {}))  # The thumbnails of videos.
         timeouts = {key: request.pop(key) for key in ("read_timeout", "write_timeout") if key in request}
         reply_to = request.pop("reply_to_message_id", None)
         without_reply = request.pop("allow_sending_without_reply", None)
@@ -1793,6 +1796,8 @@ class TelegramBotManager(LocaleMixin):
                     request[f"file{index}"] = source
                     source = source.attach_uri or f"attach://file{index}"
                 entry = {"type": item.type, "media": source, **video_shape(item)}
+                if getattr(item, "thumbnail", None):
+                    entry["thumbnail"] = item.thumbnail
                 if item.type == "document":
                     # Otherwise Telegram takes a song, video or GIF for one and then refuses it as a document.
                     entry["disable_content_type_detection"] = True
@@ -1912,6 +1917,34 @@ class TelegramBotManager(LocaleMixin):
                 break
         return self._deliver_rich_message(row, sender, media, captioned, refused, *args, **kwargs)
 
+    @staticmethod
+    def _add_video_details(operation: str, args: tuple, kwargs: dict, media: list | None) -> None:
+        """Add what the source did not give and Telegram does not find out about a large video.
+
+        The arguments are copies made for one call.
+        """
+        def missing(file: object, given: Mapping[str, object]) -> dict[str, Any]:
+            content = file.input_file_content if isinstance(file, InputFile) else file
+            path = OutboundQueue._local_media_path(getattr(getattr(content, "raw", None), "name", content))
+            if path is None or media_size(path) <= TELEGRAM_READS_VIDEO:
+                return {}
+            return {key: value for key, value in video_details(path).items() if not given.get(key)}
+
+        if operation == "send_video":
+            kwargs.update(missing(args[1] if len(args) > 1 else kwargs.get("video"), kwargs))
+        thumbnails = {}
+        for index, item in enumerate((*args, *kwargs.values()) if media is None else media):
+            if isinstance(item, InputMediaVideo):
+                details = missing(item.media, item.to_dict())
+                if "thumbnail" in details:
+                    # A field of its own, as python-telegram-bot uploads no thumbnail for a video given by its path.
+                    thumbnails[f"thumbnail{index}"] = InputFile(details["thumbnail"])
+                    details["thumbnail"] = f"attach://thumbnail{index}"
+                for key, value in details.items():
+                    object.__setattr__(item, "_duration" if key == "duration" else key, value)
+        if thumbnails:
+            kwargs["api_kwargs"] = {**kwargs.get("api_kwargs", {}), **thumbnails}
+
     def execute_queued_call(self, row, args: tuple, kwargs: dict, selection: SenderSelection) -> object:
         from .queued_log import decode_aggregation
         aggregation_context = decode_aggregation(row.log_context) if row.log_context else None
@@ -1931,6 +1964,7 @@ class TelegramBotManager(LocaleMixin):
         telegram_kwargs = cast(dict, OutboundQueue.streaming_uploads(self._strip_private_queue_metadata(kwargs)))
         telegram_args = cast(tuple, OutboundQueue.streaming_uploads(args))
         media = cast(list | None, OutboundQueue.streaming_uploads(kwargs.get(RICH_MEDIA_KEY)))
+        self._add_video_details(row.operation, telegram_args, telegram_kwargs, media)
         if media is not None:
             gone = {index: "temporary file is gone" for index, item in enumerate(media) if item is None}
             method = partial(self._deliver_rich_message, row, sender, media, "parse_mode" in kwargs, gone)

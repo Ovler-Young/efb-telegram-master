@@ -12,6 +12,7 @@ import threading
 import urllib.parse
 from collections.abc import Callable
 from io import BytesIO
+from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from tempfile import NamedTemporaryFile
 from typing import Any, Dict, NamedTuple, Optional, Tuple, TYPE_CHECKING, BinaryIO, IO, cast
@@ -525,6 +526,29 @@ def smaller_photo(file: IO[bytes]) -> IO[bytes] | None:
             logging.getLogger(__name__).warning("Could not make a smaller copy of a picture: %r", error)
         photo.close()
         return None
+
+
+TELEGRAM_READS_VIDEO = 10 * 1024 * 1024
+"""Telegram finds out the size, duration and thumbnail of a video itself only up to this many bytes."""
+
+
+def video_details(path: Path) -> dict[str, Any]:
+    """The width and height a video is shown with, its thumbnail and its duration, as far as they can be read."""
+    details: dict[str, Any] = {}
+    try:
+        # ffmpeg turns the picture if the file says so.
+        image = Image.open(BytesIO(_run_ffmpeg_command(
+            ["ffmpeg", "-i", str(path), "-frames:v", "1", "-f", "mjpeg", "pipe:"])))
+        details["width"], details["height"] = image.size
+        image.thumbnail((320, 320))
+        thumbnail = BytesIO()
+        image.save(thumbnail, "JPEG")
+        details["thumbnail"] = thumbnail.getvalue()
+        metadata = json.loads(_run_ffmpeg_command(["ffprobe", "-show_format", "-of", "json", str(path)]))
+        details["duration"] = datetime.timedelta(seconds=round(float(metadata["format"]["duration"])))
+    except Exception as error:  # noqa: BLE001 - whatever the reason, the video can be sent
+        logging.getLogger(__name__).warning("Could not read the size, thumbnail or duration of a video: %r", error)
+    return details
 
 
 def convert_tgs_to_gif(tgs_file: BinaryIO, gif_file: BinaryIO) -> bool:
