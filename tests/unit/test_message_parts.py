@@ -16,6 +16,7 @@ from telegram.error import RetryAfter
 from efb_telegram_master.aggregate import ANIMATION_LIMIT
 from efb_telegram_master.db import MsgLog, MsgLogMember
 from efb_telegram_master.live_aggregate import LiveTextAggregation
+from efb_telegram_master.msg_type import TGMsgType
 from efb_telegram_master.qq_sticker import VENDOR_KEY
 from efb_telegram_master.queued_log import MESSAGE_PART_VENDOR_KEY
 from efb_telegram_master.slave_message import SlaveMessageProcessor
@@ -139,6 +140,14 @@ def test_the_parts_arrive_once_as_one_message(runtime, make_queue, shown, conten
     send(processor(runtime), "m", *contents)  # The slave hands the same message over again.
     drain(runtime)
     assert len(shown) == 1
+
+
+@pytest.mark.parametrize("size, kind", [
+    (10 * 1024 * 1024, TGMsgType.Animation), (10 * 1024 * 1024 + 1, TGMsgType.Document)])
+def test_a_gif_too_large_for_telegram_to_show_inside_a_text_is_a_file_there(runtime, size, kind):  # noqa: F811
+    message = message_of("m", "a.gif")
+    message.file.truncate(size)
+    assert processor(runtime)._store_part_file(message)[0] == kind
 
 
 def test_a_message_over_the_limits_becomes_several_in_order(runtime, shown):  # noqa: F811

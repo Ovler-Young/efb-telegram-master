@@ -521,8 +521,8 @@ def test_a_photo_that_telegram_leaves_out_of_the_new_message_stays(runtime, chat
     def refuse_the_photo(method, api_kwargs, **request):
         if "id of a.png" in str(api_kwargs):
             raise BadRequest("Wrong file identifier/HTTP URL specified")
-        if "id=none" in str(api_kwargs):  # The search for the refused file.
-            raise BadRequest("The text shows an unknown file")
+        if "callback_data" in str(api_kwargs):  # The search for the refused file.
+            raise BadRequest("The button has too much data")
         return send_request(method, api_kwargs, **request)
 
     runtime.transport.do_api_request = refuse_the_photo
