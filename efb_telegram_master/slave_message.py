@@ -208,9 +208,13 @@ class SlaveMessageProcessor(LocaleMixin):
                 member_identity(child) == key and member_message(child).text == msg.text and child.get("digest") == digest
                 for child in row.aggregate["children"])
 
+        def source_type(row) -> str:
+            # A text sent as a video sticker is logged as an animation. A picture sent as one never has a text.
+            return MsgType.Text.name if row.media_type == TGMsgType.VideoSticker.value and row.text else row.msg_type
+
         return not msg.commands and any(
             in_container(row) if row.aggregate else (row.sent_to == msg.deliver_to.channel_id
-                              and content(row.msg_type, row.text, row._misc().get("attributes"))
+                              and content(source_type(row), row.text, row._misc().get("attributes"))
                               == content(msg.type.name, msg.text, msg.attributes))
             for row in self.db.get_source_message_logs(*key))
 
@@ -405,8 +409,13 @@ class SlaveMessageProcessor(LocaleMixin):
                 if msg.file:
                     msg.file.close()
                 return msg
+            shop = (msg.vendor_specific or {}).get(shop_sticker.VENDOR_KEY)
+            # The name of a shop sticker stands for the saved one, unless it has the address of a missing picture.
+            saved = (self.db.get_qq_sticker(shop["sticker"]) if shop and msg.type == MsgType.Text and not msg.edit
+                     and "qq_image_url" not in msg.vendor_specific else None)
+            sticker: str | InputFile | None = saved.file_id if saved else None
             aggregated = (self.flag("text_aggregation") and not msg.edit and not msg.commands and not part
-                          and self.flag.allows_text_aggregation(
+                          and not sticker and self.flag.allows_text_aggregation(
                               msg.chat, slave_origin_uid,
                               self.db.get_text_aggregation_override(msg.chat.module_id, msg.chat.uid)))
             digest = None
@@ -469,17 +478,15 @@ class SlaveMessageProcessor(LocaleMixin):
                 msg.vendor_specific = msg.vendor_specific or {}
                 msg.vendor_specific['_sender_bot_id'] = _edit_sender_bot_id
 
-            sticker = None
             if qq_sticker.is_marked(msg):
                 assert msg.file is not None
-                shop = msg.vendor_specific.get(shop_sticker.VENDOR_KEY)
                 if shop:
                     self.channel.shop_sticker_packs.request(shop["series"])
                 with self._timed_phase(xid, "QQ sticker lookup"):
                     sticker = self.channel.qq_stickers.sticker(
                         msg.file, f"chat {slave_origin_uid}, message {msg.uid}", shop and shop["sticker"])
-                if sticker:
-                    msg.vendor_specific[qq_sticker.STICKER_KEY] = {"sticker": sticker}
+            if sticker:
+                msg.vendor_specific[qq_sticker.STICKER_KEY] = {"sticker": sticker}
 
             if part:
                 whole = slave_origin_uid, part["id"]
@@ -1188,8 +1195,8 @@ class SlaveMessageProcessor(LocaleMixin):
                 send_mode = force_send_mode
             elif old_msg_id is not None or msg.commands:
                 send_mode = 'blocking'
-            elif qq_sticker.is_marked(msg) or (msg.type in (MsgType.File, MsgType.Video)
-                                               and media_size(msg.file) >= self.LOW_FILE_BYTES):
+            elif (qq_sticker.is_marked(msg) or qq_sticker.STICKER_KEY in (msg.vendor_specific or {})
+                    or (msg.type in (MsgType.File, MsgType.Video) and media_size(msg.file) >= self.LOW_FILE_BYTES)):
                 send_mode = 'low'
             else:
                 send_mode = 'eventual'
@@ -1759,7 +1766,7 @@ class SlaveMessageProcessor(LocaleMixin):
         # A long name would push the date out of a shared button.
         headers = (msg_template.header, msg_template.timestamp) if isinstance(msg_template, DatedHeader) else (msg_template,)
         description = [[InlineKeyboardButton(str(header), callback_data="void")] for header in headers if header]
-        if msg.text:
+        if msg.text and qq_sticker.STICKER_KEY not in (msg.vendor_specific or {}):
             description.append([InlineKeyboardButton(msg.text, callback_data="void")])
         if reactions:
             description.append([InlineKeyboardButton(reactions, callback_data="void")])

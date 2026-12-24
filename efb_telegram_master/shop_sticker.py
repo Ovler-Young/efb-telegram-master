@@ -37,7 +37,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 VENDOR_KEY = "blueset.telegram.qq_shop_sticker"
-"""A slave sets this ``vendor_specific`` key to ``{"series": <ID>, "sticker": <ID>}`` on a shop sticker."""
+"""A slave sets this ``vendor_specific`` key to ``{"series": <ID>, "sticker": <ID>}`` on a shop sticker. If
+``DatabaseManager.get_qq_sticker`` has a file ID for the sticker, a text with its name does instead of the picture."""
 
 FETCH_TIMEOUT = (5, 10)
 """Seconds to connect to one address of QQ's servers, and to wait for data."""

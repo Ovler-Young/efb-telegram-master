@@ -14,14 +14,19 @@ from PIL import Image
 from telegram.error import BadRequest, RetryAfter
 
 from efb_telegram_master import qq_sticker, shop_sticker
+from efb_telegram_master.db import MsgLog
+from efb_telegram_master.queued_log import MESSAGE_PART_VENDOR_KEY
 from efb_telegram_master.shop_sticker import VENDOR_KEY, ShopStickerPacks
+from tests.unit.test_live_aggregate import source
 from tests.unit.test_live_aggregate_runtime import runtime  # noqa: F401
 from tests.unit.test_qq_sticker import (
     FakeStickerBot,
+    finish,
     gif,
     mark_images,
     new_worker,
     send,
+    send_text,
     stickers,  # noqa: F401
 )
 
@@ -123,6 +128,50 @@ def test_a_new_series_becomes_one_pack_and_its_stickers_are_sent_from_it(sticker
     packs.request("12")
     assert not packs._wanted and not shop.packs("12")._wanted
     assert new_worker(stickers.manager, stickers.bot)._set_index == 1
+
+
+def send_name(stickers, uid, **vendor_specific):  # noqa: F811
+    """A shop sticker without its picture."""
+    message = source(uid, "[Hello]")
+    message.chat.members.append(message.author)
+    message.vendor_specific = {VENDOR_KEY: {"series": "12", "sticker": "12b"}, **vendor_specific}
+    stickers.handler.send_message(message)
+
+
+@pytest.mark.parametrize("aggregation, part", [(True, False), (False, False), (False, True)])
+def test_the_name_of_a_saved_sticker_is_sent_as_the_sticker_alone(stickers, aggregation, part):  # noqa: F811
+    manager = stickers.manager
+    manager.channel.flag.config["text_aggregation"] = aggregation
+    manager.channel.db.add_shop_stickers({"12b": "saved-file"}, PACK.format(12))
+    for _ in range(2):  # delivered a second time, it is not sent again
+        for number, uid in enumerate(("before", "sticker", "after"), 1):
+            place = {MESSAGE_PART_VENDOR_KEY: {"id": "m", "number": number, "total": 3}} if part else {}
+            (send_name if uid == "sticker" else send_text)(stickers, uid, **place)
+        assert finish(stickers)[-1] == "send_sticker" and stickers.sent == ["saved-file"]  # no message waits for it
+    *text_calls, sticker_call = manager.transport.calls
+    markup = sticker_call[3]["reply_markup"]
+    assert [[button.text for button in row] for row in markup.inline_keyboard] == [["Alice:"]]
+    texts = "".join(call[2] for call in text_calls)
+    assert "before" in texts and "after" in texts and "[Hello]" not in texts
+    log = MsgLog.get(MsgLog.slave_message_id == "sticker")
+    assert (log.media_type, log.file_id, log.text) == ("VideoSticker", "saved-file", "[Hello]")
+
+
+def test_the_name_is_sent_if_telegram_refuses_the_saved_sticker(stickers):  # noqa: F811
+    stickers.manager.channel.db.add_shop_stickers({"12b": "saved-file"}, PACK.format(12))
+    stickers.errors.append(BadRequest("Wrong file identifier/http url specified"))
+    send_name(stickers, "refused")
+    assert finish(stickers) == ["send_sticker", "send_message"]
+    assert stickers.manager.transport.calls[1][2] == "Alice:\n[Hello]"
+    assert [(row.slave_message_id, row.media_type) for row in MsgLog.select()] == [("refused", "Text")]
+
+
+@pytest.mark.parametrize("sticker, vendor_specific", [
+    ("another", {}), ("12b", {"qq_image_url": "https://example.com/raw300.gif"})], ids=["not saved", "picture missing"])
+def test_the_name_of_any_other_sticker_stays_a_text(stickers, sticker, vendor_specific):  # noqa: F811
+    stickers.manager.channel.db.add_shop_stickers({sticker: "saved-file"}, PACK.format(12))
+    send_name(stickers, "name", **vendor_specific)
+    assert finish(stickers) == ["send_message"]
 
 
 def test_a_pack_that_a_restart_left_unsaved_is_taken_over(shop, monkeypatch):

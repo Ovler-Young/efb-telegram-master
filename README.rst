@@ -1094,10 +1094,14 @@ Development notes (CI and tooling)
   When ETM sees a series for the first time, it fetches all its stickers from
   QQ's public servers in the background and makes them one sticker set of the
   main bot, ``qq_shop_<series>_by_<bot username>``, titled like the series. From
-  then on its stickers are sent from that set. Animations that are too long for
-  Telegram are cut in these sets. The log names the stickers that a set lacks.
-  To have the sets of series made before anyone sends them, list their IDs in the
-  configuration file (not under ``flags``): ``qq_shop_series: [248511, 249061]``.
+  then on its stickers are sent from that set. If
+  ``coordinator.master.db.get_qq_sticker(<sticker ID>)`` has a ``file_id``, a slave
+  channel can leave out the picture and send the name of the sticker as a
+  ``MsgType.Text`` message with the same key. The name itself is only shown if
+  Telegram refuses the sticker. Animations that are too long for Telegram are cut
+  in these sets. The log names the stickers that a set lacks. To have the sets of
+  series made before anyone sends them, list their IDs in the configuration file
+  (not under ``flags``): ``qq_shop_series: [248511, 249061]``.
 
 License
 -------
