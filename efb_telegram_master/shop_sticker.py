@@ -134,7 +134,7 @@ class ShopStickerPacks:
         """Note how many seconds the bot at work makes no pack; without end if it cannot make any for the owner."""
         unknown_owner = "user not found" in error.message.lower()
         seconds = math.inf if unknown_owner else qq_sticker.QQStickers._set_failed(error).seconds
-        self._paused_until[self._maker] = time.monotonic() + seconds
+        self._paused_until[self._maker] = max(self._paused_until[self._maker], time.monotonic() + seconds)
         return seconds
 
     def _free_bot(self, bots: Collection[str | None]) -> str | None:

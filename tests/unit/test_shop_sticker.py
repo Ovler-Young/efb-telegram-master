@@ -6,10 +6,12 @@ import math
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import peewee
 import pytest
 import requests
+from ehforwarderbot.chat import PrivateChat
 from PIL import Image
 from telegram.error import BadRequest, Forbidden, RetryAfter, TimedOut
 
@@ -21,7 +23,13 @@ from efb_telegram_master.queued_log import MESSAGE_PART_VENDOR_KEY
 from efb_telegram_master.shop_sticker import VENDOR_KEY, ShopStickerPacks
 from tests.unit.test_live_aggregate import source
 from tests.unit.test_live_aggregate_runtime import runtime  # noqa: F401
-from tests.unit.test_live_aggregate_source import accept_media_edits, fill
+from tests.unit.test_live_aggregate_source import (
+    accept_media_edits,
+    fill,
+    processor,
+    restart,
+    send_picture,
+)
 from tests.unit.test_qq_sticker import (
     FakeStickerBot,
     finish,
@@ -215,6 +223,23 @@ def test_another_bot_makes_the_pack_that_telegram_refuses_the_main_bot_and_still
     assert shop.bot.calls.count("create_new_sticker_set") == 2
 
 
+def test_a_failed_read_does_not_shorten_the_wait_of_a_refused_bot(shop, monkeypatch):
+    shop.add_bot("helper_bot")
+    shop.bot.errors.append(RetryAfter(18878))
+    packs = shop.packs("12")
+    packs.start()
+    wait_until(lambda: not packs._wanted)
+    with monkeypatch.context() as patch:
+        patch.setattr(shop.bot, "get_sticker_set", AsyncMock(side_effect=TimedOut()))
+        packs.request("34")
+        wait_until(lambda: packs._wanted["34"])
+    shop.now += qq_sticker.SET_RETRY_SECONDS
+    packs.request("34")
+    wait_until(lambda: not packs._wanted)
+    assert list(shop.bot.titles) == [HELPER_PACK.format(12), HELPER_PACK.format(34)]
+    assert shop.bot.calls.count("create_new_sticker_set") == 1
+
+
 def test_the_pack_comes_after_the_shortest_wait_if_telegram_refuses_every_bot(shop, monkeypatch):
     monkeypatch.setattr(shop_sticker, "time", time)
     helper, third = shop.add_bot("helper_bot"), shop.add_bot("third_bot")
@@ -268,11 +293,12 @@ def test_a_pack_that_another_bot_began_before_a_restart_is_finished_by_it(shop, 
     assert shop.saved("12c") == ["begun-2" if complete else f"{HELPER_PACK.format(12)}-2"]
 
 
-def send_name(stickers, uid, **vendor_specific):  # noqa: F811
+def send_name(stickers, uid, adapt=lambda message: None, **vendor_specific):  # noqa: F811
     """A shop sticker without its picture."""
     message = source(uid, "[Hello]")
     message.chat.members.append(message.author)
     message.vendor_specific = {VENDOR_KEY: {"series": "12", "sticker": "12b"}, **vendor_specific}
+    adapt(message)
     stickers.handler.send_message(message)
 
 
@@ -329,6 +355,72 @@ def test_a_name_asks_once_for_the_pack_of_its_series(stickers, aggregation):  # 
     fill(stickers.handler, "name")  # the picture, found later
     assert finish(stickers) == [*calls, "edit_message_media"]
     assert asked == ["12"]
+
+
+@pytest.mark.parametrize("aggregation", [True, False])
+@pytest.mark.parametrize("first, again", [
+    ("picture", "name"), ("picture", "name and address"), ("name and address", "picture"), ("name", "name")])
+def test_a_sticker_that_comes_again_in_another_form_is_sent_once(
+        stickers, make_queue, first, again, aggregation):  # noqa: F811
+    manager = stickers.manager
+    manager.channel.flag.config["text_aggregation"] = aggregation
+    manager.channel.shop_sticker_packs = SimpleNamespace(request=lambda series: None)
+
+    def calls_after(uid, form, sticker="12b"):
+        shop = {VENDOR_KEY: {"series": "12", "sticker": sticker}}
+        if form == "picture":
+            send_picture(manager, stickers.handler, uid, vendor_specific={qq_sticker.VENDOR_KEY: True, **shop})
+        else:
+            address = {"qq_image_url": "https://example.com/raw300.gif"} if form == "name and address" else {}
+            send_name(stickers, uid, **shop, **address)
+        return len(finish(stickers))
+
+    assert calls_after("sticker", first) == 1
+    manager.channel.db.add_shop_stickers({"12b": "saved-file"}, PACK.format(12))
+    restart(manager, make_queue)
+    stickers.handler = processor(manager)
+    assert calls_after("sticker", again) == 1
+    assert calls_after("the same one sent again", again) == 2
+    assert calls_after("another one", again, "12c") == 3
+
+
+@pytest.mark.parametrize("aggregation", [True, False])
+def test_a_name_that_came_twice_is_still_edited_and_gets_its_picture(stickers, aggregation):  # noqa: F811
+    manager = stickers.manager
+    manager.channel.flag.config["text_aggregation"] = aggregation
+    manager.channel.shop_sticker_packs = SimpleNamespace(request=lambda series: None)
+    manager.edit_message_text = manager.transport.edit_message_text
+    accept_media_edits(manager)
+    for _ in range(2):
+        send_name(stickers, "name", qq_image_url="https://example.com/raw300.gif")
+        assert finish(stickers) == ["send_message"]
+
+    def edited(message):
+        message.edit, message.text = True, "[Goodbye]"
+
+    send_name(stickers, "name", edited)
+    assert finish(stickers) == ["send_message", "edit_message_text"]
+    assert manager.transport.calls[1][2].endswith("[Goodbye]")
+    fill(stickers.handler, "name")
+    assert finish(stickers) == ["send_message", "edit_message_text", "edit_message_media"]
+
+
+@pytest.mark.parametrize("author", ["self", "other"])
+def test_a_sticker_with_the_id_of_an_older_private_message_is_sent(stickers, author):  # noqa: F811
+    def private(message):
+        message.chat = PrivateChat(module_id="tests.source", uid="alice", name="Alice", with_self=True)
+        message.author = getattr(message.chat, author)
+
+    def older(message):
+        private(message)
+        message.text, message.vendor_specific = "an older message", {}
+
+    stickers.manager.channel.flag.config["text_aggregation"] = False
+    stickers.manager.channel.db.add_shop_stickers({"12b": "saved-file"}, PACK.format(12))
+    send_name(stickers, "same ID", older)
+    assert finish(stickers) == ["send_message"]
+    send_name(stickers, "same ID", private)
+    assert finish(stickers) == ["send_message", "send_sticker"]
 
 
 def test_a_pack_that_a_restart_left_unsaved_is_taken_over(shop, monkeypatch):
