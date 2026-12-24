@@ -30,7 +30,8 @@ import httpx
 import telegram.constants
 import telegram.error
 from telegram import (
-    File, ForumTopic, InlineKeyboardMarkup, InputFile, InputMedia, InputMediaVideo, ReplyParameters, Update, User,
+    File, ForumTopic, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, InputMedia, InputMediaAnimation,
+    InputMediaDocument, InputMediaVideo, ReplyParameters, Update, User,
 )
 from telegram import Message as TelegramMessage
 from telegram.ext import Application, CallbackContext, MessageHandler, TypeHandler
@@ -1771,12 +1772,13 @@ class TelegramBotManager(LocaleMixin):
 
     @staticmethod
     def _call_rich_message(
-        sender: SyncBotProtocol, operation: str, media: list, captioned: bool, lead: str, args: tuple, kwargs: dict,
+        sender: SyncBotProtocol, operation: str, media: list, captioned: bool, lead: str | None, args: tuple,
+        kwargs: dict,
     ) -> TelegramMessage:
         """Send or edit a text with files in it, which python-telegram-bot has no method for. ``lead`` starts the text.
 
         With ``captioned``, one file goes out as a normal photo, GIF, video or file, with the text as its caption if it
-        fits.
+        fits. Without a ``lead``, Telegram refuses the message, for its button if for nothing else.
         """
         TelegramBotManager._rewind_queued_files((media,), {})
         request = inspect.signature(getattr(telegram.Bot, operation)).bind(None, *args, **kwargs).arguments
@@ -1786,6 +1788,9 @@ class TelegramBotManager(LocaleMixin):
         without_reply = request.pop("allow_sending_without_reply", None)
         if reply_to is not None:
             request["reply_parameters"] = ReplyParameters(reply_to, allow_sending_without_reply=without_reply)
+        if lead is None:
+            request["reply_markup"] = InlineKeyboardMarkup([[InlineKeyboardButton("-", callback_data="-" * 65)]])
+            captioned, lead = False, ""
         text = str(request.pop("text"))
         entries: list[dict] = []
         for index, item in enumerate(media):
@@ -1806,7 +1811,7 @@ class TelegramBotManager(LocaleMixin):
         request.pop("self", None)
         parse_mode = request.pop("parse_mode", None)
         caption = lead + _RICH_FILE.sub("", text)
-        if (captioned and len(entries) == 1 and not lead.startswith("<img")
+        if (captioned and len(entries) == 1
                 and utf16_length(html.unescape(re.sub(r"<[^>]*>", "", caption))) <= _CAPTION_LIMIT):
             file = {**entries[0]["media"], "caption": caption, "parse_mode": parse_mode}
             if operation == "send_message":
@@ -1835,21 +1840,20 @@ class TelegramBotManager(LocaleMixin):
         return TelegramMessage.de_json(answer, None)
 
     @staticmethod
-    def _refused_rich_media(call: Callable[[list, str], object], media: list) -> dict[int, str]:
+    def _refused_rich_media(call: Callable[[list, None], object], media: list) -> dict[int, str]:
         """The files Telegram refuses, with its reason; its refusal of the whole message does not name them.
 
-        Telegram takes in every file before it reads the text. So a text that shows a file it does not have is never
-        posted, and is refused for another reason if one of the files is refused.
+        Telegram looks at the files and at how the text shows them before it looks at the buttons. So a message with a
+        button that has too much data is never posted, and is refused for another reason if one of the files is refused.
         """
         def refusal(part: list[int]) -> str:
             try:
-                call([item if index in part else None for index, item in enumerate(media)],
-                     '<img src="tg://photo?id=none"/>')
+                call([item if index in part else None for index, item in enumerate(media)], None)
             except telegram.error.BadRequest as error:
                 return error.message
             except telegram.error.NetworkError as error:
                 raise NothingPostedError(error.message) from error
-            raise InvalidTelegramResponseError("Telegram accepted a text that shows a file it does not have.")
+            raise InvalidTelegramResponseError("Telegram accepted a button with too much data.")
 
         def search(part: list[int]) -> dict[int, str]:
             reason = refusal(part)
@@ -1861,7 +1865,7 @@ class TelegramBotManager(LocaleMixin):
             return {**search(part[:middle]), **search(part[middle:])}
 
         # Its usual answer counts too: another one, such as missing rights in the chat, can end before the search does.
-        accepted = {refusal([]).lower(), "rich_message_photo_invalid"}
+        accepted = {refusal([]).lower(), "button_data_invalid"}
         return search([index for index, item in enumerate(media) if item is not None])
 
     def _refusal_may_pass(self, row, reason: str) -> bool:
@@ -1874,22 +1878,25 @@ class TelegramBotManager(LocaleMixin):
     ) -> TelegramMessage:
         """Send or edit a text with files in it, without the files in ``left_out`` and those Telegram refuses.
 
+        A refused GIF or video is sent as a document first, as Telegram takes some only so inside a text.
         A refused call posts and changes nothing, so another one cannot double the message. It is not repeated when
         the row is tried again: after a flood wait the search for the refused files goes on where it was. No file is
         left out for a refusal that may pass: the row is tried again later then, and Telegram is asked anew.
         """
         refusals = self._outbound_queue.rich_media_refusals.setdefault(row.id, {})
+        media = list(media)
         for index, reason in left_out.items():
-            if (index,) not in refusals:  # Logged once, not at every try.
-                refusals[index,] = reason
-                self.logger.warning("Queued row %s (%s): file %d of %d discarded: error=%s. The rest goes out without it.",
-                                    row.id, row.operation, index + 1, len(media), reason[:200])
-        media = [None if index in left_out else item for index, item in enumerate(media)]
+            is_video = isinstance(media[index], (InputMediaAnimation, InputMediaVideo))
+            media[index] = InputMediaDocument(media[index].media) if is_video else None
+            if (index, is_video) not in refusals:  # Logged once, not at every try.
+                refusals[index, is_video] = reason
+                self.logger.warning("Queued row %s (%s): file %d of %d %s: error=%s", row.id, row.operation, index + 1,
+                                    len(media), "goes out as a document" if is_video else "discarded", reason[:200])
         text, _ = self._queued_content_argument(args, kwargs, *_QUEUED_CONTENT_SPECS[row.operation][:2])
 
-        def call(files: list, lead: str = "", again: bool = False) -> TelegramMessage:
+        def call(files: list, lead: str | None = "", again: bool = False) -> TelegramMessage:
             # Another bot does not know this one's file ids, and a text Telegram cannot parse is sent once more as plain.
-            asked = (id(sender), text, lead, *(item is None for item in files))
+            asked = (id(sender), text, lead, *(item and item.type for item in files))
             if asked in refusals and not again:
                 raise telegram.error.BadRequest(refusals[asked])
             try:

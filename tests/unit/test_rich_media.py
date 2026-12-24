@@ -2,7 +2,13 @@
 import time
 
 import pytest
-from telegram import InputFile, InputMediaDocument, InputMediaPhoto, InputMediaVideo
+from telegram import (
+    InputFile,
+    InputMediaAnimation,
+    InputMediaDocument,
+    InputMediaPhoto,
+    InputMediaVideo,
+)
 from telegram.error import BadRequest, NetworkError, RetryAfter
 
 from efb_telegram_master.clear_unsendable import clear
@@ -25,7 +31,8 @@ from tests.unit.test_unconfirmed_edits import CHAT, OPERATIONS, _edit, _row, _ru
 
 
 class Telegram:
-    """Answers as Telegram does: a bad file first, then a shown file it does not have, then an unchanged text."""
+    """Answers as Telegram does: a bad file first, then one it does not show as a video, then a bad button, then an
+    unchanged text."""
 
     def __init__(self, lost_answers=0, lost_search_answers=0, calls_before_a_wait=0):
         self.posted, self.timeouts, self.lost_answers = [], [], lost_answers
@@ -44,7 +51,9 @@ class Telegram:
         if message is None:
             file = api_kwargs["media"] if method == "editMessageMedia" else {**api_kwargs, "type": kind, "media": api_kwargs[kind]}
             message, kind = {"html": file["caption"], "media": [{"media": file}]}, file["type"]
-        if "id=none" in message["html"] and self.lost_search_answers:
+        keyboard = api_kwargs.get("reply_markup")
+        is_search = keyboard is not None and len(keyboard.inline_keyboard[0][0].callback_data) > 64
+        if is_search and self.lost_search_answers:
             self.lost_search_answers -= 1
             accepted_then_lost_response([])()
         for entry in message["media"]:
@@ -55,8 +64,11 @@ class Telegram:
             if refusal := self.refusal(content):
                 raise BadRequest(refusal)
             files.append(content.removeprefix("id of "))
-        if "id=none" in message["html"]:
-            raise BadRequest("Bad Request: RICH_MESSAGE_PHOTO_INVALID")  # The library changes the case of this text.
+        if any(file.startswith("odd") and entry["media"]["type"] in ("animation", "video")
+               for file, entry in zip(files, message["media"])):
+            raise BadRequest("RICH_MESSAGE_VIDEO_INVALID")
+        if is_search:
+            raise BadRequest("Bad Request: BUTTON_DATA_INVALID")  # The library changes the case of this text.
         if len(message["html"]) > 32768:
             raise BadRequest("RICH_MESSAGE_TEXT_TOO_LONG")
         if any(entry["media"]["type"] == "document" and not entry["media"].get("disable_content_type_detection")
@@ -101,6 +113,33 @@ def test_a_refused_picture_is_left_out_and_the_others_arrive_in_one_message(tmp_
     assert waiter.result(timeout=1).api_kwargs[RICH_MEDIA_KEY] == ["id of one", None, "id of old", "id of four"]
     assert "file 2 of 4 discarded: error=IMAGE_PROCESS_FAILED" in caplog.text
     assert _row(queue, row_id) is None and not list(queue.media_dir.iterdir())
+
+
+@pytest.mark.parametrize("operation, target", [
+    ("send_message", {}), ("edit_message_text", {"message_id": 100, "_required_sender_bot_id": "__main__"})])
+@pytest.mark.parametrize("kind", [InputMediaAnimation, InputMediaVideo])
+def test_a_video_refused_inside_the_text_is_a_document_and_the_others_stay_as_they_are(
+        tmp_path, make_queue, caplog, operation, target, kind):
+    queue, telegram = make_queue(tmp_path), Telegram(calls_before_a_wait=3)
+    row_id, waiter = _queue(queue, operation, f"a{RICH_MEDIA_SLOT}b{RICH_MEDIA_SLOT}c{RICH_MEDIA_SLOT}d", **{
+        RICH_MEDIA_KEY: [kind(b"good"), kind(b"odd"), InputMediaPhoto(b"three")]}, **target)
+    _run(_manager(queue, telegram), passes=20)
+    [(html, files)] = telegram.posted
+    assert html == ('a<video src="tg://video?id=0"></video>b<tg-document src="tg://document?id=1"></tg-document>'
+                    'c<img src="tg://photo?id=2"/>d')
+    assert files == ["good", "odd", "three"]
+    assert waiter.result(timeout=1).api_kwargs[RICH_MEDIA_KEY] == ["id of good", "id of odd", "id of three"]
+    assert caplog.text.count("file 2 of 3 goes out as a document: error=RICH_MESSAGE_VIDEO_INVALID") == 1
+    assert _row(queue, row_id) is None and not list(queue.media_dir.iterdir())
+
+
+def test_a_video_that_telegram_takes_in_no_form_is_left_out(tmp_path, make_queue, caplog):
+    queue, telegram = make_queue(tmp_path), Telegram()
+    row_id, _waiter = _queue(queue, "send_message", "text", **{
+        RICH_MEDIA_KEY: [InputMediaVideo(b"bad"), InputMediaPhoto(b"two"), InputMediaPhoto(b"three")]})
+    _run(_manager(queue, telegram))
+    assert [files for _html, files in telegram.posted] == [["two", "three"]] and _row(queue, row_id) is None
+    assert "file 1 of 3 discarded: error=IMAGE_PROCESS_FAILED" in caplog.text
 
 
 @pytest.mark.parametrize("operation, target", [

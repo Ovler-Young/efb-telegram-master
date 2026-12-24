@@ -70,7 +70,8 @@ is held like a send. If its second try answers "message is not modified", Telegr
 gets the same content once more with an invisible character in front, because only
 an accepted edit returns the file IDs. If Telegram refuses a message with files in
 its text, nothing is posted. The files it refuses are then found and left out; the
-log shows `file 2 of 3 discarded: error=...`. A flood wait does not start that
+log shows `file 2 of 3 discarded: error=...`. A refused GIF or video is sent as a
+document first (`goes out as a document`). A flood wait does not start that
 search again. A temporary file that is gone when the message is sent is left out and
 logged in the same way; a message without text is dropped when all its files are gone.
 If no single file is the cause, for example with more than 32,768 characters of text,

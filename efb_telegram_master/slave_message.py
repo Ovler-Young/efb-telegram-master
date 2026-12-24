@@ -628,7 +628,8 @@ class SlaveMessageProcessor(LocaleMixin):
             animated = self._is_moving(msg)
             size = msg.file.seek(0, 2)
             if animated:
-                kind = TGMsgType.Animation if size >= self.MIN_INNER_ANIMATION_SIZE else TGMsgType.Document
+                kind = (TGMsgType.Animation if self.MIN_INNER_ANIMATION_SIZE <= size <= self.MAX_INNER_ANIMATION_SIZE
+                        else TGMsgType.Document)
             elif self.flag("send_image_as_file") or self._too_large_for_photo(msg):
                 kind = TGMsgType.Document
             else:
@@ -1384,6 +1385,8 @@ class SlaveMessageProcessor(LocaleMixin):
     """Telegram refuses a photo whose width and height add up to more."""
     MIN_INNER_ANIMATION_SIZE = 10 * 1024
     """Telegram refuses a message that shows a smaller GIF inside its text as an animation, but not as a file."""
+    MAX_INNER_ANIMATION_SIZE = 10 * 1024 * 1024
+    """The same goes for a larger GIF, which Telegram does not turn into a video."""
 
     def _too_large_for_photo(self, msg: Message) -> bool:
         # Long and thin pictures cannot be read in the size that Telegram gives photos
