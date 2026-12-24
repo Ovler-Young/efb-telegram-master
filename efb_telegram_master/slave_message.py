@@ -195,12 +195,14 @@ class SlaveMessageProcessor(LocaleMixin):
         of the user's own private messages, and messages sent from Telegram are logged as well.
         A message with buttons is always new: the requests to join a QQ group share an ID, and two
         of them can have the same text.
+        A shop sticker of anyone else is known by its ID: it can come as a picture first and as its name later.
         """
         def content(msg_type: str, text: str | None, attributes) -> tuple:
             return msg_type, text or "", getattr(attributes, "url", None)
 
-        own_part = ((message_part(msg) or self._run_time(msg) is not None)
-                    and isinstance(msg.chat, PrivateChat) and isinstance(msg.author, SelfChatMember))
+        own_private = isinstance(msg.chat, PrivateChat) and isinstance(msg.author, SelfChatMember)
+        own_part = (message_part(msg) or self._run_time(msg) is not None) and own_private
+        any_content = shop_sticker.VENDOR_KEY in (msg.vendor_specific or {}) and not own_private
         digest = self._file_digest(msg) if own_part else None
 
         def in_container(row) -> bool:
@@ -213,9 +215,9 @@ class SlaveMessageProcessor(LocaleMixin):
             return MsgType.Text.name if row.media_type == TGMsgType.VideoSticker.value and row.text else row.msg_type
 
         return not msg.commands and any(
-            in_container(row) if row.aggregate else (row.sent_to == msg.deliver_to.channel_id
-                              and content(source_type(row), row.text, row._misc().get("attributes"))
-                              == content(msg.type.name, msg.text, msg.attributes))
+            in_container(row) if row.aggregate else (row.sent_to == msg.deliver_to.channel_id and (
+                any_content or content(source_type(row), row.text, row._misc().get("attributes"))
+                == content(msg.type.name, msg.text, msg.attributes)))
             for row in self.db.get_source_message_logs(*key))
 
     @contextmanager
