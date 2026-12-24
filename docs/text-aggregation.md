@@ -86,10 +86,13 @@ Whether a new text message is aggregated is decided in this order:
 2. The chat's stored value, when it is `True` or `False`.
 3. Otherwise `text_aggregation_rules` when configured; else `text_aggregation_origins` and `text_aggregation_chat_types` (a missing filter allows everything). The decision is made in `Flags.allows_text_aggregation` in `utils.py`.
 
-Messages with commands and non-text messages are never aggregated, except that
-texts right after a photo join the photo's caption (up to 1024 characters) under
-the same conditions. After a restart, or for a photo sent as a file, they start
-a new message. An image or GIF without text whose bytes equal the image just sent
+Messages with commands are never aggregated. This decision is about texts:
+[messages in parts](#messages-in-parts) and [pictures in a
+row](#pictures-in-a-row) share a Telegram message by rules of their own. Texts
+right after a photo join the photo's caption (up to 1024 characters) under the
+same conditions as other texts. After a restart, or for a picture sent as a file
+(one that is long and thin, or that cannot be made small enough for a photo),
+they start a new message. An image or GIF without text whose bytes equal the image just sent
 in the same run is not sent again: it joins as a `(+1)` line under its sender's
 header. Edits of a source that is already a member are not subject to this
 decision.

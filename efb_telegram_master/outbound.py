@@ -81,6 +81,8 @@ RETAINED_OPERATIONS = MESSAGE_CREATING_OPERATIONS | EDIT_OPERATIONS
 UNCONFIRMED_EDIT_RETRY = "unconfirmed_edit"
 # Retry reason of a send whose result is unknown: it is sent once more, then held.
 UNCONFIRMED_SEND_RETRY = "unconfirmed_send"
+# Retry reason of a call with a picture that Telegram may take a little later.
+REFUSED_PICTURE_RETRY = "refused_picture"
 # Longest Telegram error description kept with a held row.
 HOLD_REASON_LIMIT = 200
 
@@ -1004,6 +1006,8 @@ class OutboundQueue:
         self.waiters: dict[int, Future] = {}
         # What Telegram refused of each queued text with files in it, so that a retry does not ask again.
         self.rich_media_refusals: dict[int, dict[tuple, str]] = {}
+        # How often each row was put off because Telegram refused a picture in it.
+        self.refused_picture_retries: dict[int, int] = {}
         # Rows with GIFs that Telegram asked to wait.
         self.gif_rows: set[int] = set()
         # Every mutation that can move a destination's head records it here, so a
@@ -3586,6 +3590,7 @@ class OutboundQueue:
                     pass
                 raise
         self.rich_media_refusals.pop(row_id, None)
+        self.refused_picture_retries.pop(row_id, None)
         self.gif_rows.discard(row_id)
         if payload is not None:
             self.cleanup_payload_media(payload)
@@ -4647,8 +4652,9 @@ class OutboundQueueScheduler:
                         try:
                             if submitted.row.operation in RETAINED_OPERATIONS:
                                 self.queue.release_delivery_attempt(row_id)
-                            # A flood wait holds back a bot, not only this row.
-                            if not isinstance(error, RetryAfter):
+                            # A flood wait holds back a bot, not only this row. After a refused picture the rows
+                            # behind this one keep waiting, so that they do not overtake it.
+                            if not isinstance(error, RetryAfter) and decision.retry_reason != REFUSED_PICTURE_RETRY:
                                 self.queue.defer_failed_send(
                                     row_id, time.time() + max(0.0, decision.retry_at - time.monotonic()),
                                     unconfirmed=unconfirmed_edit or unconfirmed_send,
