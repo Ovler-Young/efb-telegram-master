@@ -35,6 +35,8 @@ async def test_remote_accepted_document_is_not_resent_after_response_loss(channe
         return result
 
     monkeypatch.setattr(Bot, "send_document", accept_then_lose_response)
+    # The first lost answer only makes the bot send once more; a later one holds the send.
+    monkeypatch.setattr(manager._outbound_queue, "earlier_try_unconfirmed", lambda row_id: True)
     source_message = ETMMsg(
         uid=filename, text="EFB duplicate-send regression test", chat=slave.chat_with_alias,
         author=slave.chat_with_alias.other, type=MsgType.File, type_telegram=TGMsgType.Document,

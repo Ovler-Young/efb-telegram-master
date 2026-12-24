@@ -206,6 +206,8 @@ async def test_main_confirmation_of_auxiliary_document_keeps_observer_file_owner
         manager.application.remove_handler(probe, group=-100)
     await asyncio.to_thread(manager._runtime.call, install_probe())
     monkeypatch.setattr(Bot, 'send_document', lose_response)
+    # The first lost answer only makes the bot send once more; a later one holds the send.
+    monkeypatch.setattr(manager._outbound_queue, 'earlier_try_unconfirmed', lambda row_id: True)
     message = ETMMsg(uid=filename, text=filename, chat=chat, author=chat.other,
                      deliver_to=channel, type=MsgType.File, type_telegram=TGMsgType.Document)
     try:

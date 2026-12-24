@@ -1346,8 +1346,7 @@ class SlaveMessageProcessor(LocaleMixin):
         #    send as file.
         # 3. If the picture is too thin -- aspect ratio grater than IMG_SIZE_MAX_RATIO, send as file.
         # 4. If the file is larger than Telegram takes as a photo, send as file.
-        assert msg.file is not None
-        if msg.file.seek(0, 2) > telegram.constants.FileSizeLimit.PHOTOSIZE_UPLOAD:
+        if media_size(msg.file) > telegram.constants.FileSizeLimit.PHOTOSIZE_UPLOAD:
             return True
         if msg.path is None:  # Only a file object, whose size is not looked up.
             return False
@@ -1368,11 +1367,11 @@ class SlaveMessageProcessor(LocaleMixin):
                             on_db_complete: Optional[Callable[[], None]] = None) -> telegram.Message | None:
         remote_image_url = self._remote_image_url(msg)
         if not remote_image_url:
-            assert msg.file
+            assert msg.file or (old_msg_id and not msg.edit_media)  # An edit of the text alone needs no file.
         self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_PHOTO, message_thread_id=thread_id)
         self.logger.debug("[%s] Message is of %s type; Path: %s; MIME: %s", msg.uid, msg.type, msg.path, msg.mime)
         if msg.path:
-            self.logger.debug("[%s] Size of %s is %s.", msg.uid, msg.path, os.stat(msg.path).st_size)
+            self.logger.debug("[%s] Size of %s is %s.", msg.uid, msg.path, media_size(msg.path))
 
         if msg.text:
             text = self.html_substitutions(msg)
@@ -1423,7 +1422,6 @@ class SlaveMessageProcessor(LocaleMixin):
                                                            msg=msg, on_db_complete=on_db_complete)
 
         msg_file = msg.file
-        assert msg_file is not None
         try:
             send_as_file = self._too_large_for_photo(msg)
             file_too_large = self.check_file_size(msg_file)
@@ -1452,7 +1450,7 @@ class SlaveMessageProcessor(LocaleMixin):
                     edit_kwargs = self._get_edit_kwargs(msg)
                     if edit_media:
                         def get_media() -> InputMedia:
-                            assert msg.path
+                            assert msg_file and msg.path
                             msg_file.seek(0)
                             file = self.process_file_obj(msg_file, msg.path, msg.filename)
                             return InputMediaDocument(file) if send_as_file else InputMediaPhoto(file)
@@ -1469,11 +1467,14 @@ class SlaveMessageProcessor(LocaleMixin):
                         self.logger.warning("[%s] Failed to edit media/caption in place (BadRequest: %s). "
                                             "Nothing is sent.", msg.uid, e)
                         return None
+                    if not msg_file or msg_file.closed:
+                        raise
                     self.logger.warning("[%s] Failed to edit media/caption (BadRequest: %s). Sending new message instead.", msg.uid, e)
                     if old_msg_id[0] == tg_dest:
                         target_msg_id = target_msg_id or old_msg_id[1]
                     msg_file.seek(0)
 
+            assert msg_file
             if send_as_file:
                 assert msg.path
                 file = self.process_file_obj(msg_file, msg.path, msg.filename)
@@ -1509,7 +1510,8 @@ class SlaveMessageProcessor(LocaleMixin):
                                                   disable_notification=silent,
                                                   **self._make_send_kwargs(msg, old_msg_id, on_complete=on_db_complete))
         finally:
-            msg_file.close()
+            if msg_file:
+                msg_file.close()
             self._cleanup_pending_local_api_files()
 
     def slave_message_animation(self, msg: Message, tg_dest: TelegramChatID,
@@ -1523,7 +1525,7 @@ class SlaveMessageProcessor(LocaleMixin):
 
         self.logger.debug("[%s] Message is an Animation; Path: %s; MIME: %s", msg.uid, msg.path, msg.mime)
         if msg.path:
-            self.logger.debug("[%s] Size of %s is %s.", msg.uid, msg.path, os.stat(msg.path).st_size)
+            self.logger.debug("[%s] Size of %s is %s.", msg.uid, msg.path, media_size(msg.path))
 
         if msg.text:
             text = self.html_substitutions(msg)

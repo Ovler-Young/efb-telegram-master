@@ -730,6 +730,36 @@ def test_picture_over_the_size_limit_of_photos_goes_out_as_a_file(extra_bytes, a
     assert isinstance(media, InputMediaDocument if as_file else InputMediaPhoto)
 
 
+@pytest.mark.parametrize("has_file", (True, False))
+@pytest.mark.parametrize("method_name, size", (
+    ("slave_message_image", 1000),
+    ("slave_message_image", FileSizeLimit.PHOTOSIZE_UPLOAD + 1),
+    ("slave_message_animation", 1000),
+))
+def test_text_of_a_sent_picture_is_edited_without_its_file(method_name, size, has_file, tmp_path):
+    processor = build_slave_message_processor()
+    msg = build_remote_image_message()
+    with tempfile.NamedTemporaryFile(suffix=".png", dir=tmp_path) as file:
+        Image.new("RGB", (8, 8)).save(file, "PNG")
+        file.truncate(size)
+        file.seek(0)
+        msg.vendor_specific, msg.file, msg.path, msg.filename = {}, file, file.name, "image.png"
+        getattr(processor, method_name)(msg, 100, None, "Alice:", "")
+        assert file.closed and not os.path.exists(msg.path)
+    processor.bot.reset_mock()
+
+    msg.text = "new text"
+    if not has_file:
+        msg.file = msg.path = None
+    result = getattr(processor, method_name)(msg, 100, None, "Alice:", "[+1]", old_msg_id=(100, 10))
+
+    assert result is processor.bot.edit_message_caption.return_value
+    kwargs = processor.bot.edit_message_caption.call_args.kwargs
+    assert (kwargs["chat_id"], kwargs["message_id"]) == (100, 10)
+    assert (kwargs["prefix"], kwargs["caption"], kwargs["suffix"]) == ("Alice:", "new text", "[+1]")
+    processor.bot.edit_message_media.assert_not_called()
+
+
 def build_in_place_animation_message(tmp_path) -> SimpleNamespace:
     path = tmp_path / "anim.gif"
     path.write_bytes(b"GIF89a")
