@@ -21,6 +21,7 @@ import asyncio
 import datetime
 import hashlib
 import io
+import itertools
 import logging
 import math
 import os
@@ -74,6 +75,8 @@ MAX_SPEED_UP = 1.5
 """A longer animation is played faster to fit, up to this factor; one that needs more stays a GIF."""
 VIDEO_ATTEMPTS = ((40, 30), (50, 20), (58, 15))
 """(VP9 quality, highest frame rate) tried in order until the video sticker is small enough."""
+LAST_VIDEO_ATTEMPT = (63, 10)
+"""Tried after those for a sticker that must fit."""
 PENDING_PREFIX = "pending:"
 """A queued sticker that is still a GIF: this prefix and the SHA-256 of the GIF."""
 MAKING_SECONDS = 60.0
@@ -105,8 +108,10 @@ def is_marked(msg: Any) -> bool:
             and (msg.vendor_specific or {}).get(VENDOR_KEY) is True)
 
 
-def animation(data: bytes) -> tuple[int, float] | None:
+def animation(data: bytes, must_fit: bool = False) -> tuple[int, float] | None:
     """The frames and seconds of an animated GIF, or ``None`` for a still picture.
+
+    Of an animation that is too long for a sticker but ``must_fit``, those of its beginning.
 
     Raises:
         NotConvertible: the picture is unreadable, or too long for a sticker.
@@ -126,24 +131,29 @@ def animation(data: bytes) -> tuple[int, float] | None:
         raise NotConvertible(f"unreadable picture: {error}") from error
     seconds = sum(durations) / 1000
     if seconds > VIDEO_SECONDS * MAX_SPEED_UP:
+        if must_fit:
+            starts = itertools.accumulate(durations[:-1], initial=0)
+            return sum(start < VIDEO_SECONDS * 1000 for start in starts), VIDEO_SECONDS
         raise NotConvertible(f"animation of {seconds:.2f} s is too long")
     return frames, seconds
 
 
-def make_sticker(data: bytes) -> tuple[str, bytes, str]:
+def make_sticker(data: bytes, must_fit: bool = False) -> tuple[str, bytes, str]:
     """Convert a picture to ``(format, content, filename)`` of a sticker for a sticker set.
 
     A still picture becomes a WEBP whose longer side is 512 pixels; an animated GIF
-    becomes a VP9 WEBM of the same size, at most 3 seconds and 256 KB.
+    becomes a VP9 WEBM of the same size, at most 3 seconds and 256 KB. One that
+    ``must_fit`` is cut if it is too long, gets a lower quality if it is too large, and
+    is made at a low CPU priority, as no message waits for it.
 
     Raises:
         NotConvertible: the picture cannot become such a sticker.
         Exception: ffmpeg failed or timed out; another try may succeed.
     """
-    animated = animation(data)
+    animated = animation(data, must_fit)
     if animated is None:
         return "static", _static_sticker(data), "sticker.webp"
-    return "video", _video_sticker(data, *animated), "sticker.webm"
+    return "video", _video_sticker(data, *animated, must_fit), "sticker.webm"
 
 
 def _sticker_size(width: int, height: int) -> tuple[int, int]:
@@ -165,7 +175,7 @@ def _static_sticker(data: bytes) -> bytes:
     raise NotConvertible("still sticker over 512 KB")
 
 
-def _video_sticker(data: bytes, frames: int, seconds: float) -> bytes:
+def _video_sticker(data: bytes, frames: int, seconds: float, must_fit: bool = False) -> bytes:
     factor = min(1.0, VIDEO_SECONDS / seconds) if seconds > 0 else 1.0
     source_rate = frames / (seconds * factor) if seconds > 0 else 30
     with tempfile.TemporaryDirectory() as directory:
@@ -173,10 +183,10 @@ def _video_sticker(data: bytes, frames: int, seconds: float) -> bytes:
         target = os.path.join(directory, "out.webm")
         with open(source, "wb") as file:
             file.write(data)
-        for quality, highest_rate in VIDEO_ATTEMPTS:
+        for quality, highest_rate in (*VIDEO_ATTEMPTS, LAST_VIDEO_ATTEMPT) if must_fit else VIDEO_ATTEMPTS:
             rate = max(1, min(highest_rate, round(source_rate)))
             utils._run_ffmpeg_command([
-                "ffmpeg", "-y", "-loglevel", "error", "-i", source,
+                *(["nice"] if must_fit else []), "ffmpeg", "-y", "-loglevel", "error", "-i", source,
                 "-vf", (f"setpts=PTS*{factor:.5f},fps={rate},"
                         f"scale={STICKER_SIDE}:{STICKER_SIDE}:force_original_aspect_ratio=decrease"
                         ":force_divisible_by=2:flags=lanczos,format=yuva420p"),
@@ -241,9 +251,10 @@ class QQStickers:
 
     # -- send path ---------------------------------------------------------
 
-    def sticker(self, file: IO[bytes], source: str) -> str | InputFile | None:
+    def sticker(self, file: IO[bytes], source: str, shop_id: str | None = None) -> str | InputFile | None:
         """What to queue for this picture: the file ID of its sticker in a set, a sticker file for
         the sending bot to upload, or for a GIF a name that ``sticker_file`` turns into that file.
+        A sticker of QQ's shop with this ID comes from the pack of its series if there is one.
 
         ``None`` sends the picture itself; the reason is logged with ``source``, which names the
         QQ chat and message.
@@ -251,7 +262,7 @@ class QQStickers:
         try:
             digest, data = sticker_digest(file)
             try:
-                row = self._db.get_qq_sticker(digest)
+                row = (self._db.get_qq_sticker(shop_id) if shop_id else None) or self._db.get_qq_sticker(digest)
             except peewee.PeeweeException:
                 logger.debug("QQ sticker lookup failed; making the sticker again.", exc_info=True)
                 row = None

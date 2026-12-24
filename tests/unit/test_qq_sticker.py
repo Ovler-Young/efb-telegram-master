@@ -66,6 +66,15 @@ def test_an_animated_gif_becomes_a_short_small_webm(frames, frame_ms, background
     assert content[:4] == b"\x1a\x45\xdf\xa3" and len(content) <= 256 * 1024
 
 
+@needs_ffmpeg
+def test_a_long_animation_that_must_fit_is_cut_and_a_shorter_one_is_kept_whole():
+    assert qq_sticker.animation(gif(32, 100), must_fit=True) == (32, 3.2)
+    assert qq_sticker.animation(gif(50, 100), must_fit=True) == (29, 2.9)
+    assert qq_sticker.animation(gif(12, [250] * 11 + [5000]), must_fit=True) == (12, 2.9)
+    sticker_format, content, _ = make_sticker(gif(50, 100), must_fit=True)
+    assert sticker_format == "video" and content[:4] == b"\x1a\x45\xdf\xa3"
+
+
 @pytest.mark.parametrize("background", [0, 255])
 def test_an_animation_too_long_to_speed_up_stays_a_picture(background):
     with pytest.raises(NotConvertible, match="animation of 5.00 s is too long"):
@@ -95,7 +104,7 @@ class FakeStickerBot:
 
     async def create_new_sticker_set(self, user_id, name, title, stickers, sticker_type):
         self._write("create_new_sticker_set")
-        self.sets[name] = [f"{name}-{len(stickers) - 1}"]
+        self.sets[name] = [f"{name}-{index}" for index in range(len(stickers))]
 
     async def add_sticker_to_set(self, user_id, name, sticker):
         self._write("add_sticker_to_set")
@@ -141,14 +150,14 @@ def stickers(runtime):  # noqa: F811
         qq.stop()
 
 
-def mark_images(monkeypatch, text=""):
+def mark_images(monkeypatch, text="", **vendor_specific):
     """Let ``send_images`` send every picture with the QQ sticker mark, and with ``text``."""
     from tests.unit import test_live_aggregate_source as helpers
     make_source = helpers.source
 
     def marked_source(*args, **kwargs):
         message = make_source(*args, **kwargs)
-        message.vendor_specific = {VENDOR_KEY: True}
+        message.vendor_specific = {VENDOR_KEY: True, **vendor_specific}
         message.text = text
         return message
 

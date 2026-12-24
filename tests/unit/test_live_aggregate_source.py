@@ -1319,7 +1319,7 @@ def send_sticker(manager, handler, uid):
                        sticker=Sticker(sticker, "unique", 512, 512, False, False, "regular"))
 
     manager.transport.send_sticker = send
-    manager.channel.qq_stickers = SimpleNamespace(sticker=lambda file, name: "file-id")
+    manager.channel.qq_stickers = SimpleNamespace(sticker=lambda file, name, shop_id: "file-id")
     send_picture(manager, handler, uid, vendor_specific={VENDOR_KEY: True})
 
 

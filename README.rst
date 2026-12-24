@@ -1084,6 +1084,16 @@ Development notes (CI and tooling)
   GIFs, and a warning in the log says why. Each picture is saved by its SHA-256
   in the ``qqstickercache`` table; a deleted set must also have its rows deleted
   there, or its stickers are sent as pictures.
+- **QQ shop stickers**: with ``qq_sticker``, a slave channel may set
+  ``msg.vendor_specific["blueset.telegram.qq_shop_sticker"]`` to the QQ IDs of a
+  shop sticker and its series, as ``{"series": "248511", "sticker": "926c…"}``.
+  When ETM sees a series for the first time, it fetches all its stickers from
+  QQ's public servers in the background and makes them one sticker set of the
+  main bot, ``qq_shop_<series>_by_<bot username>``, titled like the series. From
+  then on its stickers are sent from that set. Animations that are too long for
+  Telegram are cut in these sets. The log names the stickers that a set lacks.
+  To have the sets of series made before anyone sends them, list their IDs in the
+  configuration file (not under ``flags``): ``qq_shop_series: [248511, 249061]``.
 
 License
 -------
