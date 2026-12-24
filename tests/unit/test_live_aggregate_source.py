@@ -1092,12 +1092,13 @@ def test_fill_turns_a_merged_text_into_a_picture_that_edits_and_removal_still_fo
     assert manager.transport.calls[2][2].endswith("[picture missing]")
 
 
-@pytest.mark.parametrize("sides, file_size", [
-    ((8, 8), FileSizeLimit.PHOTOSIZE_UPLOAD + 1),
-    ((100, 2100), None),
-    ((5100, 5100), None),
+@pytest.mark.parametrize("sides, file_size, shown", [
+    ((8, 8), FileSizeLimit.PHOTOSIZE_UPLOAD + 1, ("Photo", "photo-file")),
+    ((100, 2100), None, ("Document", "document-file")),
+    ((5100, 5100), None, ("Photo", "photo-file")),
+    ((3000, 2000), None, ("Photo", "photo-file")),
 ])
-def test_fill_with_a_picture_telegram_refuses_as_a_photo_makes_the_text_a_file(runtime, tmp_path, sides, file_size):
+def test_fill_with_a_picture_too_large_or_too_thin_for_a_photo(runtime, tmp_path, sides, file_size, shown):
     manager = runtime
     append(manager, "one", 1, "[picture missing]")
     complete(manager)
@@ -1110,7 +1111,7 @@ def test_fill_with_a_picture_telegram_refuses_as_a_photo_makes_the_text_a_file(r
     sent, filled = manager.transport.calls
     assert (filled[0], filled[2]) == ("edit_message_media", sent[2])
     row = MsgLog.get()
-    assert (row.msg_type, row.media_type, row.file_id) == ("Image", "Document", "document-file")
+    assert (row.msg_type, row.media_type, row.file_id) == ("Image", *shown)
 
 
 @pytest.mark.parametrize("part", [False, True])

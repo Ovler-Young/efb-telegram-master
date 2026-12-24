@@ -17,7 +17,7 @@ from efb_telegram_master.message import ETMMsg
 from efb_telegram_master.msg_type import TGMsgType
 from efb_telegram_master.utils import b64de, b64en, message_id_to_str, \
     message_id_str_to_id, chat_id_str_to_id, chat_id_to_str, convert_tgs_to_gif, \
-    ExperimentalFlagsManager, format_message_time
+    ExperimentalFlagsManager, format_message_time, smaller_photo
 
 
 def test_flag(channel):
@@ -310,3 +310,19 @@ def test_wechat_quote_reply_flag_defaults_off_and_rejects_non_booleans():
     for bad_value in ("true", 1, None):
         with raises(ValueError, match="wechat_quote_reply"):
             ExperimentalFlagsManager(SimpleNamespace(config={"flags": {"wechat_quote_reply": bad_value}}))
+
+
+def test_smaller_photo_is_turned_and_shows_transparency_as_white():
+    exif = Image.Exif()
+    exif[0x112] = 6  # A quarter turn to the right.
+    turned, clear = BytesIO(), BytesIO()
+    picture = Image.new("RGB", (5120, 2560), "blue")
+    picture.paste("red", (0, 0, 1000, 2560))
+    picture.save(turned, "JPEG", exif=exif)
+    Image.new("RGBA", (2600, 1300), (0, 0, 0, 0)).save(clear, "PNG")
+
+    photo = Image.open(smaller_photo(turned))
+    assert (photo.format, photo.size) == ("JPEG", (1280, 2560))
+    assert [max(zip(photo.getpixel((640, y)), "RGB"))[1] for y in (10, 2550)] == ["R", "B"]
+    photo = Image.open(smaller_photo(clear))
+    assert (photo.size, photo.getpixel((0, 0))) == ((2560, 1280), (255, 255, 255))

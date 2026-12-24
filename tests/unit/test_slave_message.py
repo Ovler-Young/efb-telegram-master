@@ -635,6 +635,7 @@ def build_media_edit_message(edit_media: bool = True) -> SimpleNamespace:
         edit=True,
         edit_media=edit_media,
         type=MsgType.Image,
+        file=None,
         chat=SimpleNamespace(module_id="tests.mocks.slave", uid="__chat_id__"),
         vendor_specific=None,
     )

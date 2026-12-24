@@ -109,9 +109,42 @@ def test_pictures_at_most_15_seconds_apart_share_a_message(runtime, chat, aggreg
     assert not list(runtime._outbound_queue.media_dir.iterdir())
 
 
-def test_a_run_goes_on_after_a_first_picture_too_large_for_a_photo(runtime, chat):
+def over_the_size_limit(message):
+    if message.path:
+        os.truncate(message.path, FileSizeLimit.PHOTOSIZE_UPLOAD + 1)
+
+
+def test_pictures_too_large_for_a_photo_arrive_as_smaller_ones(runtime, chat):
     slave_messages = processor(runtime)
-    post(slave_messages, "a", 0, adapt=lambda message: os.truncate(message.path, FileSizeLimit.PHOTOSIZE_UPLOAD + 1))
+    originals = []
+
+    def keep(message):
+        over_the_size_limit(message)
+        originals.append((message, message.file, message.path))
+
+    post(slave_messages, "a", 0, adapt=keep)
+    drain(runtime)
+    assert visible(chat)[0].startswith("photo ")
+    post(slave_messages, "b", 1, adapt=keep)
+    send(slave_messages, "m", "look", "c.png", "and", "d.png", adapt=keep)
+    drain(runtime)
+    change(slave_messages, "m_1", "e.png", adapt=keep)
+    drain(runtime)
+    small = r"\[tmp\w+\.jpg]"
+    assert re.fullmatch(rf"<tg-collage>\[.*?]{small}</tg-collage>", visible(chat)[0])
+    assert re.fullmatch(rf"look{small}and{small}", visible(chat)[1])
+    assert all((message.file, message.path) == (file, path) for message, file, path in originals)
+
+
+@pytest.mark.parametrize("adapt", [
+    lambda message: Image.new("RGB", (30, 300)).save(message.path, "PNG"),
+    lambda message: Image.new("1", (8400, 2400)).save(message.path, "PNG"),
+    lambda message: Image.new("1", (15000, 15000)).save(message.path, "PNG"),
+    lambda message: (os.truncate(message.path, 0), over_the_size_limit(message)),
+], ids=["thin", "thin once it is smaller", "too many pixels", "unreadable"])
+def test_a_run_goes_on_after_a_first_picture_that_is_sent_as_a_file(runtime, chat, adapt):
+    slave_messages = processor(runtime)
+    post(slave_messages, "a", 0, adapt=adapt)
     drain(runtime)
     assert visible(chat) == ["document a.png: Alice:\n🖼️"]
     for uid, at in (("b", 1), ("c", 2)):
