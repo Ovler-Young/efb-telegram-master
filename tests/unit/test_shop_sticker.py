@@ -143,10 +143,11 @@ def test_the_name_of_a_saved_sticker_is_sent_as_the_sticker_alone(stickers, aggr
     manager = stickers.manager
     manager.channel.flag.config["text_aggregation"] = aggregation
     manager.channel.db.add_shop_stickers({"12b": "saved-file"}, PACK.format(12))
-    for number, uid in enumerate(("before", "sticker", "after"), 1):
-        place = {MESSAGE_PART_VENDOR_KEY: {"id": "m", "number": number, "total": 3}} if part else {}
-        (send_name if uid == "sticker" else send_text)(stickers, uid, **place)
-    assert finish(stickers)[-1] == "send_sticker" and stickers.sent == ["saved-file"]  # no message waits for it
+    for _ in range(2):  # delivered a second time, it is not sent again
+        for number, uid in enumerate(("before", "sticker", "after"), 1):
+            place = {MESSAGE_PART_VENDOR_KEY: {"id": "m", "number": number, "total": 3}} if part else {}
+            (send_name if uid == "sticker" else send_text)(stickers, uid, **place)
+        assert finish(stickers)[-1] == "send_sticker" and stickers.sent == ["saved-file"]  # no message waits for it
     *text_calls, sticker_call = manager.transport.calls
     markup = sticker_call[3]["reply_markup"]
     assert [[button.text for button in row] for row in markup.inline_keyboard] == [["Alice:"]]

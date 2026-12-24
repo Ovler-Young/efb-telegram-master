@@ -208,9 +208,13 @@ class SlaveMessageProcessor(LocaleMixin):
                 member_identity(child) == key and member_message(child).text == msg.text and child.get("digest") == digest
                 for child in row.aggregate["children"])
 
+        def source_type(row) -> str:
+            # A text sent as a video sticker is logged as an animation. A picture sent as one never has a text.
+            return MsgType.Text.name if row.media_type == TGMsgType.VideoSticker.value and row.text else row.msg_type
+
         return not msg.commands and any(
             in_container(row) if row.aggregate else (row.sent_to == msg.deliver_to.channel_id
-                              and content(row.msg_type, row.text, row._misc().get("attributes"))
+                              and content(source_type(row), row.text, row._misc().get("attributes"))
                               == content(msg.type.name, msg.text, msg.attributes))
             for row in self.db.get_source_message_logs(*key))
 
