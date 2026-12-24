@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 from ehforwarderbot import coordinator
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
 from pytest import raises
 
 from efb_telegram_master.message import ETMMsg
@@ -81,16 +81,43 @@ def test_chat_id_str_conversion():
     ), "Converting channel-chat ID with group ID"
 
 
-def test_convert_tgs_to_gif():
+@pytest.fixture
+def tgs_gif():
     try:
         from lottie.exporters.cairo import export_png  # noqa: F401
     except Exception as exc:  # pragma: no cover - environment dependent optional backend
         pytest.skip(f"TGS raster backend is unavailable in this environment: {exc}")
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg is not installed")
 
     out = BytesIO()
     with open('tests/mocks/AnimatedSticker.tgs', 'rb') as f:
         assert convert_tgs_to_gif(f, out), "conversion outcome"
-    assert out.seek(0, 2), "converted TGS file should not be empty"
+    return Image.open(out)
+
+
+def test_every_frame_of_an_animated_sticker_is_transparent_where_its_source_is(tgs_gif):
+    from lottie.exporters.cairo import export_png
+    from lottie.parsers.tgs import parse_tgs
+
+    animation = parse_tgs('tests/mocks/AnimatedSticker.tgs')
+    for index in range(tgs_gif.n_frames):
+        tgs_gif.seek(index)
+        source = BytesIO()
+        export_png(animation, source, index * 5, 48)
+        shown, expected = (image.convert("RGBA").getchannel("A").point(lambda alpha: 255 * (alpha >= 128))
+                           for image in (tgs_gif, Image.open(source)))
+        wrong_share = ImageStat.Stat(ImageChops.difference(shown, expected)).mean[0] / 255
+        assert wrong_share < 0.001, f"frame {index}"
+    assert index == 7
+
+
+def test_an_animated_sticker_keeps_its_length(tgs_gif):
+    milliseconds = 0
+    for index in range(tgs_gif.n_frames):
+        tgs_gif.seek(index)
+        milliseconds += tgs_gif.info["duration"]
+    assert milliseconds == pytest.approx(40 / 30 * 1000, abs=10)
 
 
 def test_aggregation_origin_configuration():
