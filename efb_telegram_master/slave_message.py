@@ -1412,7 +1412,8 @@ class SlaveMessageProcessor(LocaleMixin):
         remote_image_url = self._remote_image_url(msg)
         if not remote_image_url:
             assert msg.file or (old_msg_id and not msg.edit_media)  # An edit of the text alone needs no file.
-        self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_PHOTO, message_thread_id=thread_id)
+        if not self._is_picture_fill(msg):
+            self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_PHOTO, message_thread_id=thread_id)
         self.logger.debug("[%s] Message is of %s type; Path: %s; MIME: %s", msg.uid, msg.type, msg.path, msg.mime)
         if msg.path:
             self.logger.debug("[%s] Size of %s is %s.", msg.uid, msg.path, media_size(msg.path))
@@ -1566,7 +1567,8 @@ class SlaveMessageProcessor(LocaleMixin):
                                 reply_markup: Optional[ReplyMarkup] = None,
                                 silent: Optional[bool] = None,
                                 on_db_complete: Optional[Callable[[], None]] = None) -> telegram.Message | None:
-        self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_PHOTO, message_thread_id=thread_id)
+        if not self._is_picture_fill(msg):
+            self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_PHOTO, message_thread_id=thread_id)
 
         self.logger.debug("[%s] Message is an Animation; Path: %s; MIME: %s", msg.uid, msg.path, msg.mime)
         if msg.path:
@@ -1756,7 +1758,8 @@ class SlaveMessageProcessor(LocaleMixin):
                            reply_markup: Optional[ReplyMarkup] = None,
                            silent: bool = False,
                            on_db_complete: Optional[Callable[[], None]] = None) -> telegram.Message:
-        self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_DOCUMENT, message_thread_id=thread_id)
+        if not self._is_picture_fill(msg):
+            self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_DOCUMENT, message_thread_id=thread_id)
 
         remote_image_url = self._remote_image_url(msg) if msg.type == MsgType.Image else None
         if remote_image_url:

@@ -1261,6 +1261,7 @@ def test_fill_of_a_picture_edits_its_file_and_its_header_in_one_call(runtime, ki
     manager = runtime
     handler = processor(manager)
     manager.channel.flag.config["send_image_as_file"] = as_file
+    manager.send_chat_action = Mock(side_effect=TimedOut())  # must not cost the picture
     post(manager, "one", MsgType.Image)
     with queue_worker(manager, None):
         fill(handler, "one", kind)
