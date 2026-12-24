@@ -357,9 +357,10 @@ def making(stickers, monkeypatch):
     release.set()
 
 
-def send_text(stickers, uid):
+def send_text(stickers, uid, **vendor_specific):
     message = source(uid, uid)
     message.chat.members.append(message.author)
+    message.vendor_specific = vendor_specific
     stickers.handler.send_message(message)
 
 
