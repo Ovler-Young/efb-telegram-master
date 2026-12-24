@@ -62,6 +62,7 @@ from .outbound import (
     MESSAGE_CREATING_OPERATIONS,
     REPLY_SENDER_OPERATIONS,
     RETAINED_OPERATIONS,
+    REFUSED_PICTURE_RETRY,
     UNCONFIRMED_EDIT_RETRY,
     UNCONFIRMED_SEND_RETRY,
     telegram_error_text,
@@ -418,6 +419,9 @@ class TelegramBotManager(LocaleMixin):
     SHUTDOWN_JOIN_GRACE = 1.0
     TRANSPORT_RETRY_SECONDS = 1.0
     UNCONFIRMED_SEND_COOLDOWN_SECONDS = 60.0
+    # Telegram sometimes refuses a good picture for a while: the row is tried again after each of these waits. The rows
+    # behind it wait too, and the caller that fills in a late picture waits for BLOCKING_SEND_TIMEOUT at most.
+    REFUSED_PICTURE_WAITS = (5.0, 55.0, 180.0)
     # Low rows leave each bot this many of its sends in a chat for the other rows.
     LOW_ROW_SPARE_SENDS = 6
     # A wait of at most this on a GIF is no limit: the Bot API server tried for about 90 s, and Telegram failed each
@@ -1860,13 +1864,19 @@ class TelegramBotManager(LocaleMixin):
         accepted = {refusal([]).lower(), "rich_message_photo_invalid"}
         return search([index for index, item in enumerate(media) if item is not None])
 
+    def _refusal_may_pass(self, row, reason: str) -> bool:
+        """Whether the queue tries the row again, as Telegram may take the refused picture then."""
+        return (row.priority <= 0 and reason.lower() == "image_process_failed"
+                and self._outbound_queue.refused_picture_retries.get(row.id, 0) < len(self.REFUSED_PICTURE_WAITS))
+
     def _deliver_rich_message(
         self, row, sender: SyncBotProtocol, media: list, captioned: bool, left_out: dict[int, str], *args, **kwargs,
     ) -> TelegramMessage:
         """Send or edit a text with files in it, without the files in ``left_out`` and those Telegram refuses.
 
         A refused call posts and changes nothing, so another one cannot double the message. It is not repeated when
-        the row is tried again: after a flood wait the search for the refused files goes on where it was.
+        the row is tried again: after a flood wait the search for the refused files goes on where it was. No file is
+        left out for a refusal that may pass: the row is tried again later then, and Telegram is asked anew.
         """
         refusals = self._outbound_queue.rich_media_refusals.setdefault(row.id, {})
         for index, reason in left_out.items():
@@ -1897,9 +1907,12 @@ class TelegramBotManager(LocaleMixin):
                         raise
                     # An earlier try was applied and its answer lost. An invisible change brings the file ids again.
                     return call(media, "\u2060")
-                if again:
+                if again or self._refusal_may_pass(row, error.message):
                     raise
             refused = self._refused_rich_media(call, media)
+            for reason in refused.values():
+                if self._refusal_may_pass(row, reason):
+                    raise telegram.error.BadRequest(reason)
             if refused:
                 break
         return self._deliver_rich_message(row, sender, media, captioned, refused, *args, **kwargs)
@@ -2390,6 +2403,16 @@ class TelegramBotManager(LocaleMixin):
                 time.monotonic() + error.retry_delay,
                 "migration",
             )
+
+        if isinstance(error, telegram.error.BadRequest) and self._refusal_may_pass(row, error.message):
+            retries = self._outbound_queue.refused_picture_retries
+            delay = self.REFUSED_PICTURE_WAITS[retries.get(row.id, 0)]
+            retries[row.id] = retries.get(row.id, 0) + 1
+            self._outbound_queue.rich_media_refusals.pop(row.id, None)
+            self.logger.warning("Queued row %s (%s): Telegram refused a picture (%s); trying it again in %.0f s.",
+                                row.id, row.operation, error.message, delay)
+            return QueuedCompletionDecision(
+                QueuedCompletionKind.RETRY_EVENTUAL, time.monotonic() + delay, REFUSED_PICTURE_RETRY)
 
         if isinstance(error, HistoryMediaAcquisitionError):
             cause = error.__cause__

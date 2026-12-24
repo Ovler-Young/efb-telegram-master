@@ -78,6 +78,15 @@ the send or edit is held with its files as `supplement_failed:BadRequest`
 (`aggregation_failed:BadRequest` when later rows are ordered behind it). An edit that
 would change nothing is not held for its files.
 
+Telegram now and then refuses a good picture with `Image_process_failed` and takes it
+minutes later. So a queued send or edit with a picture refused for this reason, alone
+or in a message, is tried again 5 seconds, 1 minute and 4 minutes after the first try;
+the log shows `Telegram refused a picture ... trying it again`. The later rows of its
+chat and topic wait for it, other topics and the bot do not. Only a picture that is
+still refused then is left out, or its row held or discarded if it is alone. The tries
+are counted in memory, so a restart begins them anew. A call whose caller waits for
+the answer is not tried again, except for a picture that is filled in late.
+
 This is not an exactly-once transport guarantee: after loss of the response,
 remote success requires evidence. No increasing retry count, arbitrary file-size
 limit, or longer timeout can supply that missing evidence.

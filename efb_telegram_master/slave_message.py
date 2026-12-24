@@ -1396,7 +1396,8 @@ class SlaveMessageProcessor(LocaleMixin):
         #        aspect ratio (longer to shorter side ratio) is greater than IMG_SIZE_RATIO,
         #    send as file.
         # 2. If the picture is too thin -- aspect ratio grater than IMG_SIZE_MAX_RATIO, send as file.
-        # 3. If the file or its sides are larger than Telegram takes as a photo, send as file.
+        # 3. If the file or its sides are larger than Telegram takes as a photo, send a smaller copy as a photo,
+        #    or the picture as file if that copy cannot be made (see _with_smaller_picture).
         size = 1, 1  # Of a picture that has only a file object or cannot be properly identified.
         if msg.path is not None:
             try:
