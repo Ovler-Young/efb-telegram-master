@@ -64,6 +64,7 @@ from .outbound import (
     UNCONFIRMED_SEND_RETRY,
     telegram_error_text,
     transport_definitely_not_sent,
+    video_shape,
     IllegalAggregationTransitionError,
     QueueEnqueueError,
     QueueError,
@@ -1764,11 +1765,12 @@ class TelegramBotManager(LocaleMixin):
 
     @staticmethod
     def _call_rich_message(
-        sender: SyncBotProtocol, operation: str, media: list, lead: str, args: tuple, kwargs: dict,
+        sender: SyncBotProtocol, operation: str, media: list, captioned: bool, lead: str, args: tuple, kwargs: dict,
     ) -> TelegramMessage:
         """Send or edit a text with files in it, which python-telegram-bot has no method for. ``lead`` starts the text.
 
-        One file goes out as a normal photo, GIF, video or file, with the text as its caption if it fits.
+        With ``captioned``, one file goes out as a normal photo, GIF, video or file, with the text as its caption if it
+        fits.
         """
         TelegramBotManager._rewind_queued_files((media,), {})
         request = inspect.signature(getattr(telegram.Bot, operation)).bind(None, *args, **kwargs).arguments
@@ -1786,7 +1788,7 @@ class TelegramBotManager(LocaleMixin):
                 if isinstance(source, InputFile):
                     request[f"file{index}"] = source
                     source = source.attach_uri or f"attach://file{index}"
-                entry = {"type": item.type, "media": source}
+                entry = {"type": item.type, "media": source, **video_shape(item)}
                 if item.type == "document":
                     # Otherwise Telegram takes a song, video or GIF for one and then refuses it as a document.
                     entry["disable_content_type_detection"] = True
@@ -1795,7 +1797,7 @@ class TelegramBotManager(LocaleMixin):
         request.pop("self", None)
         parse_mode = request.pop("parse_mode", None)
         caption = lead + _RICH_FILE.sub("", text)
-        if (len(entries) == 1 and not lead.startswith("<img")
+        if (captioned and len(entries) == 1 and not lead.startswith("<img")
                 and utf16_length(html.unescape(re.sub(r"<[^>]*>", "", caption))) <= _CAPTION_LIMIT):
             file = {**entries[0]["media"], "caption": caption, "parse_mode": parse_mode}
             if operation == "send_message":
@@ -1854,7 +1856,7 @@ class TelegramBotManager(LocaleMixin):
         return search([index for index, item in enumerate(media) if item is not None])
 
     def _deliver_rich_message(
-        self, row, sender: SyncBotProtocol, media: list, left_out: dict[int, str], *args, **kwargs,
+        self, row, sender: SyncBotProtocol, media: list, captioned: bool, left_out: dict[int, str], *args, **kwargs,
     ) -> TelegramMessage:
         """Send or edit a text with files in it, without the files in ``left_out`` and those Telegram refuses.
 
@@ -1876,7 +1878,7 @@ class TelegramBotManager(LocaleMixin):
             if asked in refusals and not again:
                 raise telegram.error.BadRequest(refusals[asked])
             try:
-                return self._call_rich_message(sender, row.operation, files, lead, args, kwargs)
+                return self._call_rich_message(sender, row.operation, files, captioned, lead, args, kwargs)
             except telegram.error.BadRequest as error:
                 refusals[asked] = error.message
                 raise
@@ -1895,7 +1897,7 @@ class TelegramBotManager(LocaleMixin):
             refused = self._refused_rich_media(call, media)
             if refused:
                 break
-        return self._deliver_rich_message(row, sender, media, refused, *args, **kwargs)
+        return self._deliver_rich_message(row, sender, media, captioned, refused, *args, **kwargs)
 
     def execute_queued_call(self, row, args: tuple, kwargs: dict, selection: SenderSelection) -> object:
         from .queued_log import decode_aggregation
@@ -1918,7 +1920,7 @@ class TelegramBotManager(LocaleMixin):
         media = cast(list | None, OutboundQueue.streaming_uploads(kwargs.get(RICH_MEDIA_KEY)))
         if media is not None:
             gone = {index: "temporary file is gone" for index, item in enumerate(media) if item is None}
-            method = partial(self._deliver_rich_message, row, sender, media, gone)
+            method = partial(self._deliver_rich_message, row, sender, media, "parse_mode" in kwargs, gone)
         uncut = kwargs.get("_live_aggregate") or media is not None
         telegram_kwargs = self._upload_timeout_kwargs((telegram_args, media), telegram_kwargs)
         migration_retried = False

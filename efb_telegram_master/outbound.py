@@ -117,8 +117,10 @@ STICKER_PICTURE_KEY = "_sticker_picture"
 # ``InputMedia``. Each RICH_MEDIA_SLOT in the text takes the next one; the rest go below the text. The delivered
 # message has the file ids in the same order under this key in ``api_kwargs``, None for a file Telegram refused or a
 # temporary file that was gone.
-# Only the file and its kind are used: a caption, spoiler, thumbnail, size or duration is ignored. Telegram refuses the
-# whole message for a document named .webp or .tgs.
+# Only the file and its kind are used, and the width, height and duration of a video: a caption, spoiler or thumbnail is
+# ignored. Telegram refuses the whole message for a document named .webp or .tgs.
+# A text queued without ``parse_mode`` is the HTML of a rich message, with tags that a caption cannot have. So it goes
+# out as one with a single file or none (an empty list) too.
 RICH_MEDIA_KEY = "_rich_media"
 RICH_MEDIA_SLOT = "<tg-media/>"
 RICH_MEDIA_LIMIT = 50
@@ -129,6 +131,12 @@ RICH_MEDIA_TAGS = {
     InputMediaVideo: '<video src="tg://video?id={}"></video>',
 }
 HISTORY_SOURCE_PREFIX = "__history__:"
+
+
+def video_shape(item: InputMedia) -> dict[str, int]:
+    """The width, height and duration of a video, as far as they are known."""
+    values = item.to_dict() if isinstance(item, InputMediaVideo) else {}
+    return {key: values[key] for key in ("width", "height", "duration") if values.get(key)}
 
 
 def queued_thread_id(
@@ -1991,7 +1999,8 @@ class OutboundQueue:
                         or not all(type(item) in RICH_MEDIA_TAGS for item in rich_media)):
                     raise QueueEnqueueError("Unsupported files in the text of a queued Telegram call.")
                 telegram_kwargs[RICH_MEDIA_KEY] = [
-                    self._normalize_input_media(type(item)(item.media), cleanup_files, created_media)
+                    self._normalize_input_media(
+                        type(item)(item.media, **video_shape(item)), cleanup_files, created_media)
                     for item in rich_media]
             payload = self.encode_payload(telegram_args, telegram_kwargs)
             if request.log_context is not None and not isinstance(request.log_context, bytes):
