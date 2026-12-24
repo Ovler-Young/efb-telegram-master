@@ -1393,7 +1393,7 @@ class TelegramBotManager(LocaleMixin):
             result = queue_waiter.result(timeout=timeout)
         except FutureTimeoutError as error:
             if queued_kwargs["_send_mode"] == "low":
-                self._withdraw_row(row_id)  # The caller repeats it.
+                self._withdraw_row(int(row_id))  # The caller repeats it.
             raise RuntimeError(
                 f"Blocking send to chat {chat_id} timed out after {timeout:g}s"
             ) from error
@@ -2155,7 +2155,7 @@ class TelegramBotManager(LocaleMixin):
             scheduler.wake_event.set()
         return withdrawn
 
-    def _withdraw_row(self, row_id) -> None:
+    def _withdraw_row(self, row_id: int) -> None:
         """Delete a queued row, unless it is being sent or was sent already."""
         queue, scheduler = self._outbound_queue, self._outbound_scheduler
         with scheduler._lock:

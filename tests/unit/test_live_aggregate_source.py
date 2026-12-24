@@ -1285,6 +1285,30 @@ def test_fill_that_telegram_does_not_take_in_time_is_an_error_and_is_not_sent_la
     assert MsgLog.get().__data__ == before.__data__
 
 
+def test_fill_whose_wait_ends_while_it_is_sent_does_not_stop_other_messages(runtime):
+    manager = runtime
+    handler = processor(manager)
+    manager.BLOCKING_SEND_TIMEOUT = 2
+    post(manager, "one", MsgType.Image)
+    wait_ended = threading.Event()
+    with queue_worker(manager, None, BadRequest("Message is not modified: specified new message content")):
+        edit = manager.transport.edit_message_media
+
+        def slow_edit(media, chat_id, message_id, **_):
+            wait_ended.wait(10)
+            return edit(media, chat_id, message_id)
+
+        manager.transport.edit_message_media = slow_edit
+        with pytest.raises(PictureFillError, match="timed out"):
+            fill(handler, "one")
+        wait_ended.set()
+        _, live = manager._enqueue_requests([QueueRequest("send_message", (), {"chat_id": -100, "text": "live"})])
+        live.result(timeout=5)
+        fill(handler, "one")
+    assert [call[0] for call in manager.transport.calls] == ["edit_message_media", "send_message", "edit_message_media"]
+    assert MsgLog.get().media_type == "Photo"
+
+
 @pytest.mark.parametrize("posted", [MsgType.Text, MsgType.Image])
 @pytest.mark.parametrize("kind, shown", [(MsgType.Image, "Photo"), (MsgType.Animation, "Animation")])
 def test_fill_that_the_message_has_already_is_recorded_and_sends_nothing(runtime, posted, kind, shown):
