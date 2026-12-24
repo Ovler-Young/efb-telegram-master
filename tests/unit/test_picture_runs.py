@@ -138,9 +138,10 @@ def test_pictures_too_large_for_a_photo_arrive_as_smaller_ones(runtime, chat):
 
 @pytest.mark.parametrize("adapt", [
     lambda message: Image.new("RGB", (30, 300)).save(message.path, "PNG"),
+    lambda message: Image.new("1", (8400, 2400)).save(message.path, "PNG"),
     lambda message: Image.new("1", (15000, 15000)).save(message.path, "PNG"),
     lambda message: (os.truncate(message.path, 0), over_the_size_limit(message)),
-], ids=["thin", "too many pixels", "unreadable"])
+], ids=["thin", "thin once it is smaller", "too many pixels", "unreadable"])
 def test_a_run_goes_on_after_a_first_picture_that_is_sent_as_a_file(runtime, chat, adapt):
     slave_messages = processor(runtime)
     post(slave_messages, "a", 0, adapt=adapt)

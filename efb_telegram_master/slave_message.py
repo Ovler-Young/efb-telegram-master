@@ -1340,8 +1340,7 @@ class SlaveMessageProcessor(LocaleMixin):
     MIN_INNER_ANIMATION_SIZE = 10 * 1024
     """Telegram refuses a message that shows a smaller GIF inside its text as an animation, but not as a file."""
 
-    def _too_large_for_photo(self, msg: Message, *, smaller: bool = False) -> bool:
-        """Whether a picture goes out as a file, or with ``smaller``, whether a smaller copy of it would as well."""
+    def _too_large_for_photo(self, msg: Message) -> bool:
         # Long and thin pictures cannot be read in the size that Telegram gives photos
         # Code adopted from wolfsilver's fork:
         # https://github.com/wolfsilver/efb-telegram-master/blob/99668b60f7ff7b6363dfc87751a18281d9a74a09/efb_telegram_master/slave_message.py#L142-L163
@@ -1358,26 +1357,28 @@ class SlaveMessageProcessor(LocaleMixin):
             try:
                 size = Image.open(msg.path).size
             except Image.DecompressionBombError:
-                return not smaller
+                return True
             except OSError:
                 pass
         ratio = max(size) / min(size)
-        if ratio >= self.IMG_SIZE_MAX_RATIO or (max(size) > self.IMG_MAX_SIZE and ratio > self.IMG_SIZE_RATIO):
-            return True
-        return not smaller and (media_size(msg.file) > telegram.constants.FileSizeLimit.PHOTOSIZE_UPLOAD
-                                or sum(size) > self.IMG_MAX_SIDES)
+        return (ratio >= self.IMG_SIZE_MAX_RATIO or (max(size) > self.IMG_MAX_SIZE and ratio > self.IMG_SIZE_RATIO)
+                or media_size(msg.file) > telegram.constants.FileSizeLimit.PHOTOSIZE_UPLOAD
+                or sum(size) > self.IMG_MAX_SIDES)
 
     def _with_smaller_picture(self, msg: Message) -> Message:
         """The message with a smaller copy of its picture, if Telegram does not take the picture itself as a photo."""
         if (msg.type != MsgType.Image or not msg.file or self.flag("send_image_as_file") or qq_sticker.is_marked(msg)
-                or not self._too_large_for_photo(msg) or self._too_large_for_photo(msg, smaller=True)):
+                or not self._too_large_for_photo(msg)):
             return msg
         photo = utils.smaller_photo(msg.file)
         if photo is None:
             return msg
-        msg.file.close()
         smaller = ETMMsg.from_efbmsg(msg, self.chat_manager)
         smaller.file, smaller.path, smaller.filename = cast(BinaryIO, photo), photo.name, os.path.basename(photo.name)
+        if self._too_large_for_photo(smaller):  # Long and thin, maybe only since its sides were rounded.
+            photo.close()
+            return msg
+        msg.file.close()
         return smaller
 
     def slave_message_image(self, msg: Message, tg_dest: TelegramChatID,

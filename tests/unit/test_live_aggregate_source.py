@@ -1093,6 +1093,7 @@ def test_fill_turns_a_merged_text_into_a_picture_that_edits_and_removal_still_fo
     ((8, 8), FileSizeLimit.PHOTOSIZE_UPLOAD + 1, ("Photo", "photo-file")),
     ((100, 2100), None, ("Document", "document-file")),
     ((5100, 5100), None, ("Photo", "photo-file")),
+    ((3000, 2000), None, ("Photo", "photo-file")),
 ])
 def test_fill_with_a_picture_too_large_or_too_thin_for_a_photo(runtime, tmp_path, sides, file_size, shown):
     manager = runtime
