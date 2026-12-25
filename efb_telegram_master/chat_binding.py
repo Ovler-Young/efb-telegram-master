@@ -30,7 +30,7 @@ from ehforwarderbot.types import ModuleID, ChatID, MessageID
 from . import utils
 from .aggregate import MemberStatus, render_members
 from .utils import DEFAULT_TIMEZONE, format_message_time
-from .chat import ETMChatType, ETMGroupChat, build_topic_title, unpickle
+from .chat import ETMChatType, ETMGroupChat, ETMSystemChat, build_topic_title, unpickle
 from .constants import Emoji, Flags
 from .locale_mixin import LocaleMixin
 from .message import ETMMsg
@@ -942,6 +942,23 @@ class ChatBindingManager(LocaleMixin):
         return chat.topic_title(channel_emoji=self.channel.flag("topic_channel_emoji"),
                                 chat_type_emoji=self.channel.flag("topic_chat_type_emoji"))
 
+    def _set_topic_name(self, chat: ETMChatType, forum_id: TelegramChatID, thread_id: TelegramTopicID | None,
+                        name: str, **icon: str) -> bool:
+        """Name the forum topic of a chat and remember the name. Returns False if the topic had it already.
+
+        Passing an icon, even an empty one, replaces the topic's icon.
+        """
+        name = self.truncate_ellipsis(name, self.MAX_LEN_SYNCED_TITLE)
+        changed = True
+        try:
+            self.bot.edit_forum_topic(chat_id=forum_id, message_thread_id=thread_id, name=name, **icon)
+        except TelegramError as e:
+            if e.message.replace("_", " ").casefold() != "topic not modified":
+                raise
+            changed = False
+        self.db.set_applied(chat, applied_topic_name=f"{forum_id} {thread_id} {name}")
+        return changed
+
     def repair_forum_history(self, update: Update, new_chat_id: TelegramChatID):
         """Restore cached topic names and post available previous-message links."""
         assert update.effective_message
@@ -966,18 +983,11 @@ class ChatBindingManager(LocaleMixin):
                 title_missing.append(topic)
             else:
                 try:
-                    self.bot.edit_forum_topic(
-                        chat_id=new_chat_id,
-                        message_thread_id=thread_id,
-                        name=self.truncate_ellipsis(topic_name, 128),
-                    )
+                    # Without a cached chat, the title came from the stored row, and the IDs are enough to find it.
+                    chat = self.chat_manager.cache.get((channel_id, chat_uid)) or ETMSystemChat(
+                        self.db, module_id=channel_id, module_name=channel_id, uid=chat_uid, name=chat_uid)
+                    self._set_topic_name(chat, new_chat_id, thread_id, topic_name)
                     restored += 1
-                except TelegramError as e:
-                    if e.message.replace("_", " ").casefold() == "topic not modified":
-                        restored += 1
-                    else:
-                        self.logger.warning("Failed to restore topic title for %s: %s", slave_uid, e)
-                        title_failed.append(topic)
                 except Exception as e:
                     self.logger.warning("Failed to restore topic title for %s: %s", slave_uid, e)
                     title_failed.append(topic)
@@ -1575,16 +1585,9 @@ class ChatBindingManager(LocaleMixin):
                 topic = f"{forum_id} {thread_id}"
                 info = self.db.get_slave_chat_info(chat.module_id, chat.uid)
                 previous = info and info.applied_topic_name
-                if previous != f"{topic} {name}":
-                    try:
-                        # Name only: passing an icon, even an empty one, would replace the topic's icon.
-                        self.bot.edit_forum_topic(chat_id=forum_id, message_thread_id=thread_id, name=name)
-                        if previous and previous.startswith(f"{topic} "):  # not the first name seen for it
-                            renamed.add(topic)
-                    except Exception as e:
-                        if str(e).replace("_", " ").casefold() != "topic not modified":
-                            raise
-                    self.db.set_applied_topic_name(chat, f"{topic} {name}")
+                if previous != f"{topic} {name}" and self._set_topic_name(chat, forum_id, thread_id, name) \
+                        and previous and previous.startswith(f"{topic} "):  # not the first name seen for it
+                    renamed.add(topic)
             except Exception:
                 self.logger.warning("Failed to rename the topic of %s", slave_uid, exc_info=True)
         for master_uid in master_uids:
@@ -1664,7 +1667,7 @@ class ChatBindingManager(LocaleMixin):
                 # Setting even an identical photo posts a service message in the group.
                 changed = self._picture_changed(info and info.applied_group_photo, str(tg_chat_id), outline)
                 if changed is None:
-                    self.db.set_applied_group_photo(chat, f"{tg_chat_id} {outline.hex()}")
+                    self.db.set_applied(chat, applied_group_photo=f"{tg_chat_id} {outline.hex()}")
                 elif changed:
                     self._set_group_photo(tg_chat_id, chat, picture, pic_resized)
             if forum_id is not None:
@@ -1674,7 +1677,7 @@ class ChatBindingManager(LocaleMixin):
                 if thread_id is not None and (changed or topic in renamed):
                     self._update_single_topic_info(forum_id, thread_id, slave_uid, rename=False, paced=True)
                 elif changed is None and outline:
-                    self.db.set_applied_topic_photo(chat, f"{topic} {outline.hex()}")
+                    self.db.set_applied(chat, applied_topic_photo=f"{topic} {outline.hex()}")
         except Exception:
             self.logger.warning("Failed to update the picture of %s", slave_uid, exc_info=True)
         finally:
@@ -1706,7 +1709,7 @@ class ChatBindingManager(LocaleMixin):
         upload = pic_resized or picture
         upload.seek(0)
         self.bot.set_chat_photo(tg_chat_id, upload)
-        self.db.set_applied_group_photo(chat, f"{tg_chat_id} {outline.hex()}")
+        self.db.set_applied(chat, applied_group_photo=f"{tg_chat_id} {outline.hex()}")
 
     @contextmanager
     def _pin_pace(self, paced: bool) -> Iterator[None]:
@@ -1737,20 +1740,8 @@ class ChatBindingManager(LocaleMixin):
             channel = coordinator.slaves[channel_id]
             chat = self.chat_manager.update_chat_obj(channel.get_chat(chat_uid), full_update=True)
 
-            try:
-                if rename:
-                    self.bot.edit_forum_topic(
-                        chat_id=tg_chat_id,
-                        message_thread_id=thread_id,
-                        name=self.truncate_ellipsis(
-                            self._topic_title(chat),
-                            self.MAX_LEN_CHAT_TITLE),
-                        icon_custom_emoji_id=""
-                    )
-            except TelegramError as e:
-                if e.message != "Topic_not_modified":
-                    self.logger.warning(f"Failed to update topic {thread_id} for chat {slave_uid}: {e}")
-                    return False
+            if rename:
+                self._set_topic_name(chat, tg_chat_id, thread_id, self._topic_title(chat), icon_custom_emoji_id="")
 
             desc, picture, pic_resized = self._get_chat_info_and_picture(chat, channel)
 
@@ -1765,7 +1756,7 @@ class ChatBindingManager(LocaleMixin):
                         message_thread_id=thread_id,
                         disable_notification=True
                     )
-                    self.db.set_applied_topic_photo(chat, f"{tg_chat_id} {thread_id} {outline.hex()}")
+                    self.db.set_applied(chat, applied_topic_photo=f"{tg_chat_id} {thread_id} {outline.hex()}")
                 elif desc:
                     sent_message = self.bot.send_message(
                         chat_id=tg_chat_id,
@@ -1849,14 +1840,8 @@ class ChatBindingManager(LocaleMixin):
         channel = coordinator.slaves[channel_id]
         etm_chat: ETMChatType = self.chat_manager.get_chat(channel_id, chat_uid, build_dummy=True)
         try:
-            self.bot.edit_forum_topic(
-                chat_id=update.effective_chat.id,
-                message_thread_id=thread_id,
-                name=self.truncate_ellipsis(
-                    self._topic_title(etm_chat),
-                    self.MAX_LEN_CHAT_TITLE),
-                icon_custom_emoji_id=""  # param required by telegram
-            )
+            self._set_topic_name(etm_chat, TelegramChatID(update.effective_chat.id), TelegramTopicID(thread_id),
+                                 self._topic_title(etm_chat), icon_custom_emoji_id="")
             sync_reply_text(self.bot, update.effective_message, self._('Chat details updated.'))
         except EFBChatNotFound:
             self.logger.exception("Chat linked (%s) is not found in the slave channel "
@@ -1866,12 +1851,9 @@ class ChatBindingManager(LocaleMixin):
                                         .format(channel_name=channel.channel_name, channel_id=channel_id,
                                                 chat_uid=chat_uid))
         except TelegramError as e:
-            if e.message == "Topic_not_modified":
-                sync_reply_text(self.bot, update.effective_message, self._('Chat details updated.'))
-            else:
-                self.logger.exception("Error occurred while update chat details.")
-                return self.bot.reply_error(update, self._('Error occurred while update chat details.\n'
-                                                        '{0}'.format(e.message)))
+            self.logger.exception("Error occurred while update chat details.")
+            return self.bot.reply_error(update, self._('Error occurred while update chat details.\n'
+                                                       '{0}'.format(e.message)))
         except EFBOperationNotSupported:
             return self.bot.reply_error(update, self._('No profile picture provided from this chat.'))
         except Exception as e:
@@ -1900,7 +1882,7 @@ class ChatBindingManager(LocaleMixin):
                         topic_name = self._topic_title(self._ask_full_name(chat))
                         topic = self.bot.create_forum_topic(
                             chat_id=telegram_chat_id,
-                            name=topic_name
+                            name=self.truncate_ellipsis(topic_name, self.MAX_LEN_SYNCED_TITLE)
                         )
                         thread_id = TelegramTopicID(topic.message_thread_id)
                         self.db.add_topic_assoc(

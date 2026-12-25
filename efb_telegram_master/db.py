@@ -1521,37 +1521,13 @@ class DatabaseManager:
             else:
                 self._text_aggregation_overrides[key] = enabled
 
-    @observe_database_method("set_applied_group_photo")
-    def set_applied_group_photo(self, chat: 'ETMChatType', applied: str) -> None:
-        """Remember the group photo set for a top-level chat."""
+    @observe_database_method("set_applied")
+    def set_applied(self, chat: 'ETMChatType', **applied: str) -> None:
+        """Remember the group photo, topic name or topic photo set for a top-level chat, by its ``applied_*`` column."""
         with self._chat_settings_lock:
             if self.get_slave_chat_info(chat.module_id, chat.uid) is None:
                 self.set_slave_chat_info(chat)
-            SlaveChatInfo.update(applied_group_photo=applied).where(
-                (SlaveChatInfo.slave_channel_id == chat.module_id) &
-                (SlaveChatInfo.slave_chat_uid == chat.uid) &
-                SlaveChatInfo.slave_chat_group_id.is_null()
-            ).execute()
-
-    @observe_database_method("set_applied_topic_photo")
-    def set_applied_topic_photo(self, chat: 'ETMChatType', applied: str) -> None:
-        """Remember the picture posted in the topic of a top-level chat."""
-        with self._chat_settings_lock:
-            if self.get_slave_chat_info(chat.module_id, chat.uid) is None:
-                self.set_slave_chat_info(chat)
-            SlaveChatInfo.update(applied_topic_photo=applied).where(
-                (SlaveChatInfo.slave_channel_id == chat.module_id) &
-                (SlaveChatInfo.slave_chat_uid == chat.uid) &
-                SlaveChatInfo.slave_chat_group_id.is_null()
-            ).execute()
-
-    @observe_database_method("set_applied_topic_name")
-    def set_applied_topic_name(self, chat: 'ETMChatType', applied: str) -> None:
-        """Remember the topic name set for a top-level chat."""
-        with self._chat_settings_lock:
-            if self.get_slave_chat_info(chat.module_id, chat.uid) is None:
-                self.set_slave_chat_info(chat)
-            SlaveChatInfo.update(applied_topic_name=applied).where(
+            SlaveChatInfo.update(**applied).where(
                 (SlaveChatInfo.slave_channel_id == chat.module_id) &
                 (SlaveChatInfo.slave_chat_uid == chat.uid) &
                 SlaveChatInfo.slave_chat_group_id.is_null()

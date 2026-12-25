@@ -308,6 +308,9 @@ def test_relink_and_repair_name_topic_by_emoji_flags(
             channel.chat_binding.relink_forum(update, SimpleNamespace(args=["repair"]))
         edit_forum_topic.assert_called_once_with(
             chat_id=new_forum_id, message_thread_id=TelegramTopicID(61003), name=expected)
+        remembered = channel.db.get_slave_chat_info(slave.channel_id, slave.chat_with_alias.uid)
+        assert remembered.applied_topic_name == f"{new_forum_id} 61003 {expected}"
+        assert remembered.slave_chat_name == stored.slave_chat_name
     finally:
         channel.db.remove_topic_assoc(slave_uid=slave_uid)
         channel.db.remove_chat_assoc(slave_uid=slave_uid)

@@ -681,6 +681,7 @@ def test_relink_repair_posts_previous_history_links_and_reports_missing_topics()
     test_db.connect()
     test_db.create_tables([TopicAssoc, SlaveChatInfo, MsgLog])
     db_manager = object.__new__(DatabaseManager)
+    db_manager._chat_settings_lock = threading.RLock()
     channel_id = ModuleID("tests.repair")
     slave_with_history = utils.chat_id_to_str(channel_id, ChatID("chat-a"))
     slave_without_history = utils.chat_id_to_str(channel_id, ChatID("chat-b"))
@@ -720,6 +721,9 @@ def test_relink_repair_posts_previous_history_links_and_reports_missing_topics()
     bot.edit_forum_topic.side_effect = fail_history_title
 
     class UnreadableCachedChat:
+        module_id = channel_id
+        uid = ChatID("chat-b")
+
         @property
         def alias(self):
             raise RuntimeError("cache object unreadable")
