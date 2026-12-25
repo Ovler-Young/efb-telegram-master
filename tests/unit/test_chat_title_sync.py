@@ -7,6 +7,7 @@ import pytest
 from ehforwarderbot.chat import GroupChat
 from PIL import Image
 from telegram import Update
+from telegram.error import BadRequest
 
 from efb_telegram_master import utils
 from efb_telegram_master.utils import TelegramChatID, TelegramTopicID
@@ -202,6 +203,7 @@ def topic_bot(channel, slave, remote):
             patch.object(slave, "get_chat", return_value=remote(FULL)), \
             patch.object(bot, "edit_forum_topic") as edit, \
             patch.object(bot, "send_photo", return_value=SimpleNamespace(message_id=7)) as send, \
+            patch.object(bot, "send_message", return_value=SimpleNamespace(message_id=8)), \
             patch.object(bot, "pin_chat_message") as pin:
         yield chat, SimpleNamespace(edit=edit, send=send, pin=pin)
 
@@ -223,7 +225,7 @@ def test_topic_gets_a_pinned_picture_only_when_the_picture_changes(channel, slav
 
 def test_topic_rename_posts_a_pinned_picture_as_update_info_does(channel, slave, remote, topic_bot):
     chat, bot = topic_bot
-    channel.db.set_applied_topic_name(chat, f"{FORUM} {THREAD} {channel.chat_binding._topic_title(chat)}")
+    channel.db.set_applied(chat, applied_topic_name=f"{FORUM} {THREAD} {channel.chat_binding._topic_title(chat)}")
     check_photo(channel, slave, chat, "red")
 
     with patch.object(slave, "get_chat", return_value=remote("新群名")), \
@@ -249,7 +251,7 @@ def test_caption_is_cut_as_telegram_counts_it(channel):
 
 def test_update_info_in_a_topic_is_not_repeated_by_the_check(channel, slave, topic_bot):
     chat, bot = topic_bot
-    channel.db.set_applied_topic_photo(chat, f"{FORUM} {THREAD} {bytes(64).hex()}")  # an earlier, black picture
+    channel.db.set_applied(chat, applied_topic_photo=f"{FORUM} {THREAD} {bytes(64).hex()}")  # an earlier, black picture
 
     with patch.object(slave, "get_chat_picture", side_effect=lambda _: io.BytesIO(png("red"))):
         assert channel.chat_binding._update_forum_group_info(FORUM, THREAD)[0]
@@ -260,10 +262,74 @@ def test_update_info_in_a_topic_is_not_repeated_by_the_check(channel, slave, top
     bot.pin.assert_called_once()
 
 
+@pytest.mark.parametrize("answer", [None, BadRequest("Topic_not_modified")])
+def test_topic_name_set_by_update_info_is_not_sent_again(channel, topic_bot, answer):
+    chat, bot = topic_bot
+    bot.edit.side_effect = answer
+
+    assert channel.chat_binding._update_forum_group_info(FORUM, THREAD)[0]
+    sync(channel, chat)
+
+    bot.edit.assert_called_once()
+
+
+def test_topic_gets_an_earlier_name_back_after_update_info_changed_it(channel, slave, remote, topic_bot):
+    chat, bot = topic_bot
+    sync(channel, chat)
+    with patch.object(slave, "get_chat", return_value=remote("新群名")):
+        assert channel.chat_binding._update_forum_group_info(FORUM, THREAD)[0]
+    channel.chat_binding._synced_titles.clear()  # all a restart leaves is the database
+    sync(channel, channel.chat_manager.update_chat_obj(remote(FULL)))
+    join_photo_checks()
+
+    assert [call.kwargs["name"].split()[-1] for call in bot.edit.call_args_list] == [FULL, "新群名", FULL]
+
+
+def test_topic_that_already_has_the_new_name_gets_no_picture(channel, remote, topic_bot):
+    chat, bot = topic_bot
+    sync(channel, chat)
+    bot.edit.side_effect = BadRequest("Topic_not_modified")
+    sync(channel, channel.chat_manager.update_chat_obj(remote("新群名")))
+    join_photo_checks()
+
+    assert bot.edit.call_count == 2
+    bot.pin.assert_not_called()
+
+
+def test_name_refused_for_a_deleted_topic_is_not_remembered(channel, topic_bot):
+    chat, bot = topic_bot
+    bot.edit.side_effect = BadRequest("Topic_id_invalid")
+
+    assert not channel.chat_binding._update_forum_group_info(FORUM, THREAD)[0]
+    sync(channel, chat)
+
+    bot.pin.assert_not_called()
+    assert channel.db.get_slave_chat_info(chat.module_id, chat.uid).applied_topic_name is None
+
+
+def test_long_name_is_cut_the_same_wherever_a_topic_is_named(channel, slave, remote):
+    chat = channel.chat_manager.update_chat_obj(remote("长" * 300))
+    slave_uid = utils.chat_id_to_str(chat=chat)
+
+    with patch.object(channel.bot_manager, "create_forum_topic",
+                      return_value=SimpleNamespace(message_thread_id=THREAD)) as create, \
+            patch.object(channel.bot_manager, "edit_forum_topic") as edit, \
+            patch.object(slave, "get_chat", return_value=remote("长" * 300)), \
+            patch.object(channel.chat_binding, "_get_chat_info_and_picture", return_value=(None, None, None)):
+        channel.chat_binding.create_topic(slave_uid, FORUM)
+        sync(channel, chat)
+        assert channel.chat_binding._update_single_topic_info(FORUM, THREAD, slave_uid)
+
+    names = [call.kwargs["name"] for call in create.call_args_list + edit.call_args_list]
+    assert len(names) == 3
+    assert len(set(names)) == 1
+    assert len(names[0]) == 128
+
+
 def test_update_info_in_a_group_is_not_repeated_by_the_check(channel, slave, remote):
     chat = channel.chat_manager.update_chat_obj(remote(FULL))
     link_group(channel, chat)
-    channel.db.set_applied_group_photo(chat, f"{GROUP} {bytes(64).hex()}")
+    channel.db.set_applied(chat, applied_group_photo=f"{GROUP} {bytes(64).hex()}")
     update = Update.de_json({"update_id": 1, "message": {
         "message_id": 10, "date": 1, "text": "/update_info", "chat": {"id": GROUP, "type": "supergroup"}}}, None)
     bot = channel.bot_manager
