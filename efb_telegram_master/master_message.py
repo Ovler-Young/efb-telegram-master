@@ -2,8 +2,9 @@
 
 import copy
 import logging
+from contextlib import suppress
 from pickle import UnpicklingError
-from queue import Queue
+from queue import Empty, Queue
 from threading import Thread
 from typing import Optional, TYPE_CHECKING, Tuple, Any
 
@@ -50,6 +51,9 @@ class MasterMessageProcessor(LocaleMixin):
 
     STICKER_VENDOR_KEY = "blueset.telegram.sticker"
     """Set to ``True`` in ``vendor_specific`` of a moving sticker, which slaves get as an animation like a GIF."""
+
+    STOP_TIMEOUT = 300.0
+    """Seconds a stop waits at most until the messages already taken from Telegram are handed on."""
 
     # Constants
     TYPE_DICT = {
@@ -107,7 +111,10 @@ class MasterMessageProcessor(LocaleMixin):
             self.TYPE_DICT[TGMsgType.AnimatedSticker] = MsgType.Animation
 
         self.message_queue: 'Queue[Optional[QueuedMessage]]' = Queue()
-        self.message_worker_thread = Thread(target=self.message_worker, name="ETM master messages worker thread")
+        self.message_in_hand: Optional[QueuedMessage] = None
+        # A daemon, so that a slave that hangs does not keep the process from ending.
+        self.message_worker_thread = Thread(
+            target=self.message_worker, name="ETM master messages worker thread", daemon=True)
         self.message_worker_thread.start()
 
     def message_worker(self):
@@ -117,6 +124,7 @@ class MasterMessageProcessor(LocaleMixin):
             if content is None:
                 self.message_queue.task_done()
                 return
+            self.message_in_hand = content
             update, context, forum_route = content
             try:
                 self.msg(update, context, forum_route)
@@ -132,28 +140,23 @@ class MasterMessageProcessor(LocaleMixin):
                                "details.\n\n{error!r}").format(error=e),
                     )
             finally:
+                self.message_in_hand = None
                 self.message_queue.task_done()
 
     def stop_worker(self):
-        if not self.message_worker_thread.is_alive():
-            return
-        # Drain any pending messages to allow quick shutdown
-        drained_count = 0
-        while not self.message_queue.empty():
-            try:
-                self.message_queue.get_nowait()
-                self.message_queue.task_done()
-                drained_count += 1
-            except Exception:
-                break
-        if drained_count > 0:
-            self.logger.info("Drained %d pending messages from queue during shutdown", drained_count)
-        # Signal worker to stop
+        """Wait until the messages in the queue are handed on, for ``STOP_TIMEOUT`` at most, and end the worker."""
         self.message_queue.put(None)
-        # Use timeout to avoid hanging indefinitely
-        self.message_worker_thread.join(timeout=5.0)
-        if self.message_worker_thread.is_alive():
-            self.logger.warning("Message worker thread did not stop within timeout, continuing anyway")
+        self.message_worker_thread.join(timeout=self.STOP_TIMEOUT)
+        waiting = []
+        with suppress(Empty):
+            while True:
+                waiting.append(self.message_queue.get_nowait())
+        # A worker that still has a message in hand ends after it.
+        self.message_queue.put(None)
+        left = [utils.message_id_to_str(update=content[0]) for content in (self.message_in_hand, *waiting) if content]
+        if left:
+            self.logger.warning("The stop waits no longer; these messages from Telegram may not have reached "
+                                "their chats: %s", ", ".join(left))
 
     def enqueue_message(self, update: Update, context: CallbackContext):
         assert isinstance(update, Update)
