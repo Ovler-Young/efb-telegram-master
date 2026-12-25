@@ -202,13 +202,12 @@ def test_old_queued_sender_pin_is_not_a_send_constraint_after_restart(history, t
         queue.close()
 
 
-@pytest.mark.parametrize('hold,attempted,ready', [
-    ('history_failed:RequiredSenderUnavailableError', False, True),
-    ('history_failed:RequiredSenderUnavailableError', True, False),
-    ('uncertain:TimedOut', True, False),
-    ('in_flight', True, False),
+@pytest.mark.parametrize('hold,attempted', [
+    ('history_failed:RequiredSenderUnavailableError', False),
+    ('uncertain:TimedOut', True),
+    ('in_flight', True),
 ])
-def test_only_legacy_unattempted_sender_rejection_is_released(history, hold, attempted, ready, make_queue):
+def test_held_replay_stays_held_after_a_restart(history, hold, attempted, make_queue):
     target, operation, kwargs = prepare_owned(history, 'text')
     manager, _, _ = prepare_runtime(history, Sender(), make_queue=make_queue)
     queue = manager._outbound_queue
@@ -220,7 +219,7 @@ def test_only_legacy_unattempted_sender_rejection_is_released(history, hold, att
     queue.close()
     with_reopened = make_queue(history.path)
     try:
-        assert bool(with_reopened.heads(ready_only=True)) is ready
+        assert not with_reopened.heads(ready_only=True)
         assert with_reopened.connection.execute('SELECT COUNT(*) FROM outbound_queue').fetchone()[0] == 1
     finally:
         with_reopened.close()

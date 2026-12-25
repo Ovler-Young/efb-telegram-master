@@ -1140,7 +1140,8 @@ def test_import_recovery_cutover_preserves_published_history_and_queue_ownership
     before = source_rows(sqlite_source)
     committed = migrate_db.migrate(sqlite_source, postgres_config, batch_size=1)
     assert committed["tables"]["historymigrationtarget"]["rows"] == 1
-    assert committed["tables"]["historymigrationentry"]["rows"] == 3
+    # The published copy, the interrupted one and the entry the source had before.
+    assert committed["tables"]["historymigrationentry"]["rows"] == 4
     (sqlite_source / migrate_db.RECEIPT_FILE).unlink()
     recovered = migrate_db.migrate(sqlite_source, postgres_config, batch_size=1)
     assert recovered["import_id"] == committed["import_id"]
@@ -1196,7 +1197,6 @@ def test_old_five_table_import_recovers_and_initializes_runtime_indexes(
         recovered = migrate_db.migrate(sqlite_source, postgres_config)
         assert recovered["tables"] == tables
         runtime = manager_factory(sqlite_source, postgres_config)
-        assert runtime.get_next_history_migration_target().ownership_key == "legacy:74"
         with connection_scope(runtime._managed_database):
             indexes = {index.name for index in runtime._managed_database.get_indexes(
                 "historymigrationentry", schema=current_schema(runtime._managed_database),
@@ -1535,7 +1535,8 @@ def _build_every_queue_state(directory, external, now):
         row("waiting", -1001)
         row("behind waiting", -1001, predecessor="waiting")
         row("blocking", -1001, _send_mode="blocking")
-        topic = row("legacy topic", -1001, message_thread_id=7)
+        row("topic", -1001, message_thread_id=7)
+        row("low", -1001, _send_mode="low")
         row("deferred", -1002)
         queue.defer_acquisition(rows["deferred"])
         row("behind deferred", -1012, predecessor="deferred")
@@ -1574,7 +1575,8 @@ def _build_every_queue_state(directory, external, now):
         assert queue.cancel_pending_source(key, members["e"])
         rows.pop("cancelled source")
 
-        rows["history"] = _enqueue(queue, QueueRequest("send_message", (), {"chat_id": -1015, "text": "history"}),
+        rows["history"] = _enqueue(queue, QueueRequest("send_message", (), {
+            "chat_id": -1015, "text": "history", "_slave_id": "__history__:slave"}),
                                    history_keys=["history.1", "history.2"])
         rows["sidecar media"] = _enqueue(queue, QueueRequest(
             "send_document", (), {"chat_id": -3000, "document": b"sidecar media bytes", "caption": "v2"}))
@@ -1585,7 +1587,6 @@ def _build_every_queue_state(directory, external, now):
                                      ("uncertain:operator_observed_delivery", rows["operator hold"]))
             queue.connection.execute("UPDATE outbound_queue SET delivery_hold='paused_by_newer_version' WHERE id=?",
                                      (rows["unrecognized hold"],))
-            queue.connection.execute("UPDATE outbound_queue SET thread_id=NULL WHERE id=?", (topic,))
         # A removed newest row: its id must not be handed out again.
         queue.delete(_enqueue(queue, QueueRequest("send_message", (), {"chat_id": -1016, "text": "gone"})))
     finally:
@@ -1683,9 +1684,10 @@ def test_moved_queue_loads_and_progresses_exactly_as_its_sqlite_copy(
     queue = _postgresql_queue(moved, postgres_config)
     try:
         imported = queue.connection.execute(f"SELECT {QUEUE_SELECT} FROM outbound_queue ORDER BY id").fetchall()
-        # Opening repairs exactly what it repairs on SQLite; everything else is byte-identical.
-        repaired = {rows["legacy topic"], rows["history sender"], rows["in flight"], rows["aggregate"]}
-        assert [row for row in imported if row[0] not in repaired] == [row for row in before if row[0] not in repaired]
+        # Opening settles the sends a restart interrupted, as on SQLite; everything else is byte-identical.
+        interrupted = {rows["in flight"], rows["aggregate"]}
+        assert [row for row in imported if row[0] not in interrupted] == [
+            row for row in before if row[0] not in interrupted]
         on_postgresql = _progress_moved_queue(queue, rows, now)
         postgresql_tables = _queue_tables(queue)
     finally:

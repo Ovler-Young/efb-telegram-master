@@ -179,7 +179,9 @@ def test_partially_upgraded_schema_adds_only_missing_columns(tmp_path, monkeypat
             assert "msglog_master_alt" in {index.name for index in upgraded._managed_database.get_indexes("msglog")}
             history_indexes = {index.name for index in upgraded._managed_database.get_indexes("historymigrationentry")}
             assert {"history_generation_id", "history_target_generation_position"} <= history_indexes
-        assert upgraded.get_next_history_migration_target().ownership_key == "legacy:74"
+        # An entry staged before generations existed belongs to no published copy.
+        assert upgraded.get_next_history_migration_target() is None
+        assert upgraded.get_history_migration_entries("slave.chat", -1001) == []
     finally:
         upgraded.stop_worker()
         database.initialize(previous)

@@ -725,9 +725,6 @@ class OutboundQueue:
     # with the backlog rather than with the number of stored media files. It is
     # housekeeping only: skip it on a large queue and keep the sidecars.
     MAX_ORPHAN_SCAN_ROWS = 2000
-    # Repairing a legacy row's topic means decoding its payload; never pull an
-    # oversized row into memory just to learn it. Such rows keep their topic NULL.
-    MAX_TOPIC_REPAIR_BYTES = 1024 * 1024
     # Payloads are small, as media lives in sidecars. The startup sweep and the
     # search for a newer edit do not fetch one above this size.
     MAX_INSPECT_BYTES = 1024 * 1024
@@ -783,12 +780,6 @@ class OutboundQueue:
                 connection = self._open_sqlite()
             self._connection = connection
             self._cleanup_orphan_media()
-            repaired = self.repair_legacy_thread_ids()
-            if repaired:
-                logging.getLogger(__name__).info(
-                    "Recovered the forum topic of %d queued row(s) that stored it only in the "
-                    "request; those rows no longer share the chat's main lane.", repaired,
-                )
             self.refresh_depth()
         except BaseException:
             try:
@@ -875,53 +866,11 @@ class OutboundQueue:
             if not owned or not owned[0]:
                 raise QueuePersistenceError("Outbound queue is already in use by another owner.")
             with connection:
-                self._repair_history_sender_holds(connection)
                 self._settle_interrupted_attempts(connection)
         except BaseException:
             connection.close()
             raise
         return connection
-
-    def repair_legacy_thread_ids(self, batch: int = 512) -> int:
-        """Fill ``thread_id`` for rows that kept their topic only inside the request.
-
-        Rows written before the topic column existed carry the topic in the payload
-        kwargs, and an aggregated container carries it in its context key. Without
-        this they all look like the chat's main topic and share one lane, so a topic
-        runs at half speed next to its own backlog and its two lanes can be
-        dispatched in parallel. Idempotent: only ``NULL`` topics are written.
-        """
-        repaired = 0
-        after_id = 0
-        while True:
-            with self._lock:
-                rows = self.connection.execute(
-                    "SELECT id, payload, log_context FROM outbound_queue "
-                    "WHERE id > ? AND delivery_state = 'queued' AND thread_id IS NULL "
-                    "AND length(payload) <= ? "
-                    f"AND length(COALESCE(log_context, {self._empty_blob})) <= ? "
-                    "ORDER BY id LIMIT ?",
-                    (after_id, self.MAX_TOPIC_REPAIR_BYTES, self.MAX_TOPIC_REPAIR_BYTES, batch),
-                ).fetchall()
-            if not rows:
-                return repaired
-            updates: list[tuple[int, int]] = []
-            for row_id, payload, log_context in rows:
-                after_id = int(row_id)
-                try:
-                    _args, kwargs = self.decode_payload_raw(bytes(payload))
-                except InvalidQueuedPayloadError:
-                    continue
-                thread_id = queued_thread_id(kwargs, log_context)
-                if thread_id is not None:
-                    updates.append((thread_id, int(row_id)))
-            if updates:
-                with self._lock, self.connection:
-                    self.connection.executemany(
-                        "UPDATE outbound_queue SET thread_id = ? WHERE id = ? AND thread_id IS NULL",
-                        updates,
-                    )
-                repaired += len(updates)
 
     @staticmethod
     def _migrate_schema(connection: sqlite3.Connection) -> None:
@@ -959,19 +908,6 @@ class OutboundQueue:
             connection.execute("DELETE FROM sqlite_sequence WHERE name = 'outbound_queue'")
             connection.execute("UPDATE sqlite_sequence SET name = 'outbound_queue' WHERE name = 'outbound_queue_old'")
             connection.execute("DROP TABLE outbound_queue_old")
-        OutboundQueue._repair_history_sender_holds(connection)
-
-    @staticmethod
-    def _repair_history_sender_holds(connection: _QueueConnection) -> None:
-        # Undo only pre-submission holds caused by the removed history sender
-        # constraint. Attempted/uncertain deliveries must never be auto-replayed.
-        repaired_hold = format_hold(HoldKind.HISTORY_FAILED, RequiredSenderUnavailableError.__name__)
-        connection.execute(
-            "UPDATE outbound_queue SET delivery_hold=NULL "
-            "WHERE substr(slave_id, 1, ?) = ? AND delivery_state=? "
-            "AND delivery_hold=? AND attempt_started_at IS NULL",
-            (len(HISTORY_SOURCE_PREFIX), HISTORY_SOURCE_PREFIX, QUEUED, repaired_hold),
-        )
 
     @staticmethod
     def _settle_interrupted_attempts(connection: _QueueConnection) -> None:
