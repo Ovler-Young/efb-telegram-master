@@ -566,7 +566,8 @@ class DatabaseManager:
         Duplicates are removed first: the oldest row wins for a chat link
         (outbound routing reads it first) and the newest for a topic (inbound
         routing reads it first). Only the bot's own startup does this, so the
-        offline import never creates these indexes.
+        offline import never creates these indexes. They also serve the look-ups
+        by these columns, so ``_create_lookup_indexes`` adds none for them.
         """
         for model, key, keep, index, columns in (
             (ChatAssoc, (ChatAssoc.slave_uid,), fn.MIN, "chatassoc_slave_unique", "slave_uid"),
@@ -592,10 +593,8 @@ class DatabaseManager:
             ("history_target_generation_position", "historymigrationentry", "slave_chat_id, target_chat_id, message_thread_id, generation, position, id"),
             ("history_target_cleanup", "historymigrationentry", "slave_chat_id, target_chat_id, message_thread_id, id"),
             ("msglog_master_alt", "msglog", "master_msg_id_alt"),
-            ("chatassoc_slave_lookup", "chatassoc", "slave_uid"),
             ("chatassoc_master_lookup", "chatassoc", "master_uid"),
             ("topicassoc_slave_lookup", "topicassoc", "slave_uid, topic_chat_id"),
-            ("topicassoc_topic_lookup", "topicassoc", "topic_chat_id, message_thread_id"),
             ("slavechatinfo_identity_lookup", "slavechatinfo", "slave_channel_id, slave_chat_uid, slave_chat_group_id"),
         ):
             db.execute_sql(f"CREATE INDEX IF NOT EXISTS {name} ON {table} ({columns})")

@@ -122,6 +122,27 @@ def source_rows(directory):
         return {model._meta.table_name: list(migrate_db._source_rows(source, model)) for model in MODELS}
 
 
+def association_indexes(db):
+    """Columns and uniqueness of each index on the chat and topic links, without the primary keys."""
+    return {
+        table: {index.name: (index.columns, index.unique)
+                for index in db.get_indexes(table, schema=current_schema(db)) if index.columns != ["id"]}
+        for table in ("chatassoc", "topicassoc")
+    }
+
+
+NEW_ASSOCIATION_INDEXES = {
+    "chatassoc": {
+        "chatassoc_master_lookup": (["master_uid"], False),
+        "chatassoc_slave_unique": (["slave_uid"], True),
+    },
+    "topicassoc": {
+        "topicassoc_slave_lookup": (["slave_uid", "topic_chat_id"], False),
+        "topicassoc_topic_unique": (["topic_chat_id", "message_thread_id"], True),
+    },
+}
+
+
 def remove_source_columns(directory, table, columns):
     """Build historical source schemas using SQLite's pre-3.35 table-rebuild path."""
     source = SqliteDatabase(str(directory / "tgdata.db"))
@@ -179,6 +200,7 @@ def test_real_postgresql_import_preserves_every_field_id_queue_and_next_sequence
     target = manager._managed_database
     assert target.is_closed()
     with connection_scope(target), target.atomic():
+        assert association_indexes(target) == NEW_ASSOCIATION_INDEXES
         for model in MODELS:
             assert migrate_db._target_digest(target, model, 1) == receipt["tables"][model._meta.table_name]
         assert ChatAssoc.create(master_uid="next", slave_uid="next").id == 42

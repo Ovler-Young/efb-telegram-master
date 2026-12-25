@@ -25,11 +25,12 @@ from efb_telegram_master.db import (
     TopicAssoc,
     database,
 )
-from efb_telegram_master.db_runtime import connection_scope, current_schema
+from efb_telegram_master.db_runtime import connection_scope
 from efb_telegram_master.message import ETMMsg
 from efb_telegram_master.etm_metrics import Metrics
 from efb_telegram_master.msg_type import TGMsgType
 from efb_telegram_master.utils import TelegramChatID, TelegramMessageID, TelegramTopicID
+from tests.unit.test_database_safety import NEW_ASSOCIATION_INDEXES, association_indexes
 
 
 def test_msglog_schema_has_sender_bot_id(channel):
@@ -128,27 +129,21 @@ def startup_channel(request, tmp_path, monkeypatch):
 
 def test_startup_keeps_one_association_row_per_key_and_adds_unique_indexes(startup_channel):
     def association_state():
-        schema = current_schema(database.obj)
-        unique = {
-            table: any(
-                index.unique and index.columns == columns
-                for index in database.get_indexes(table, schema=schema)
-            )
-            for table, columns in (
-                ("chatassoc", ["slave_uid"]), ("topicassoc", ["topic_chat_id", "message_thread_id"]),
-            )
-        }
         return (
             sorted((row.id, row.master_uid, row.slave_uid) for row in ChatAssoc.select()),
             sorted((row.id, row.topic_chat_id, row.message_thread_id, row.slave_uid) for row in TopicAssoc.select()),
-            unique,
+            association_indexes(database.obj),
         )
 
     manager = DatabaseManager(startup_channel)
     try:
         with connection_scope(database.obj):
+            assert association_indexes(database.obj) == NEW_ASSOCIATION_INDEXES
+            # An older database: plain indexes on the same columns, no unique ones, and duplicate rows.
             database.execute_sql("DROP INDEX chatassoc_slave_unique")
             database.execute_sql("DROP INDEX topicassoc_topic_unique")
+            database.execute_sql("CREATE INDEX chatassoc_slave_lookup ON chatassoc (slave_uid)")
+            database.execute_sql("CREATE INDEX topicassoc_topic_lookup ON topicassoc (topic_chat_id, message_thread_id)")
             for master, slave in (("m1", "s1"), ("m2", "s1"), ("m3", "s2")):
                 ChatAssoc.create(master_uid=master, slave_uid=slave)
             for thread, slave in (("1", "s1"), ("1", "s2"), ("2", "s3")):
@@ -162,10 +157,14 @@ def test_startup_keeps_one_association_row_per_key_and_adds_unique_indexes(start
             first = association_state()
     finally:
         manager.stop_worker()
-    chats, topics, unique = first
+    chats, topics, indexes = first
     assert [(master, slave) for _, master, slave in chats] == [("m1", "s1"), ("m3", "s2")]
     assert [(thread, slave) for _, _, thread, slave in topics] == [("1", "s2"), ("2", "s3")]
-    assert unique == {"chatassoc": True, "topicassoc": True}
+    assert indexes == {
+        "chatassoc": {**NEW_ASSOCIATION_INDEXES["chatassoc"], "chatassoc_slave_lookup": (["slave_uid"], False)},
+        "topicassoc": {**NEW_ASSOCIATION_INDEXES["topicassoc"],
+                       "topicassoc_topic_lookup": (["topic_chat_id", "message_thread_id"], False)},
+    }
 
     manager = DatabaseManager(startup_channel)
     try:
