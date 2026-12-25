@@ -1,8 +1,9 @@
-from collections.abc import Collection
-from typing import Protocol, TypeAlias
+from collections.abc import Collection, Mapping
+from typing import Any, Protocol, TypeAlias
 
 from telegram import Chat, Message, MessageOriginChannel
 from telegram.ext import filters
+from telegram.request import HTTPXRequest
 
 FilterUserId: TypeAlias = int | Collection[int] | None
 
@@ -14,6 +15,17 @@ class MessageIdentifier(Protocol):
 class SupportsSendMessage(Protocol):
     def send_message(self, chat_id: int, text: str, **kwargs: object) -> MessageIdentifier:
         ...
+
+
+def build_request(options: Mapping[str, Any], connection_pool_size: int | None = None) -> HTTPXRequest:
+    """The HTTP client of a bot; a timeout that is not configured is no timeout."""
+    return HTTPXRequest(
+        connection_pool_size=connection_pool_size or options.get("connection_pool_size", 1),
+        http_version=options.get("http_version") or "1.1",
+        **{name: options.get(name) for name in (
+            "read_timeout", "write_timeout", "connect_timeout", "pool_timeout", "media_write_timeout",
+            "socket_options", "proxy", "httpx_kwargs")},
+    )
 
 
 class _UpdateFilters:

@@ -22,9 +22,9 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from functools import partial, wraps
 from pathlib import Path
-from typing import Any, TYPE_CHECKING, Callable, Collection, Coroutine, Iterator, List, Literal, Mapping, NamedTuple, Optional, ParamSpec, Protocol, TypeAlias, Tuple, TypeVar, cast
+from types import SimpleNamespace
+from typing import Any, TYPE_CHECKING, Callable, Collection, Coroutine, Iterator, List, Mapping, NamedTuple, Optional, ParamSpec, Protocol, TypeAlias, Tuple, TypeVar, cast
 from urllib.parse import quote, urlparse, urlunparse
-from unittest.mock import Mock, patch
 
 import httpx
 import telegram.constants
@@ -35,7 +35,6 @@ from telegram import (
 )
 from telegram import Message as TelegramMessage
 from telegram.ext import Application, CallbackContext, MessageHandler, TypeHandler
-from telegram.ext import _applicationbuilder as ptb_applicationbuilder
 from telegram.request import HTTPXRequest
 
 from .aggregate import utf16_length
@@ -81,7 +80,7 @@ from .outbound import (
     SenderSelection,
     SenderSelectionResult,
 )
-from .ptb_compat import Filters
+from .ptb_compat import Filters, build_request
 from .qq_sticker import MAKING_SECONDS, PENDING_PREFIX, STICKER_KEY
 from .rate_limiter import SlidingWindowRateLimiter
 from .transfer_timeout import media_size, parse_transfer_min_mbps, transfer_timeout
@@ -180,13 +179,6 @@ class ChatIdentifier(Protocol):
 class ReplyTarget(Protocol):
     chat: ChatIdentifier
     message_id: int
-
-
-class _UnusedJobQueueStub:
-    """Prevent PTB from eagerly instantiating an unused JobQueue during builder setup."""
-
-    def __init__(self, *args: object, **kwargs: object) -> None:
-        pass
 
 
 class AsyncTelegramRuntime:
@@ -353,8 +345,7 @@ class QueuedSendPlaceholder:
     sender_bot_id: Optional[str] = None
 
     def __post_init__(self):
-        self.chat = Mock()
-        self.chat.id = self.chat_id
+        self.chat = SimpleNamespace(id=self.chat_id)
 
 
 @dataclass
@@ -503,7 +494,7 @@ class TelegramBotManager(LocaleMixin):
             req_kwargs.update(conf_req_kwargs)
         request_kwargs = self._normalize_request_kwargs(req_kwargs)
         self._request_kwargs = dict(request_kwargs)
-        self._bot_identity_kwargs: dict[str, str] = {"token": config['token']}
+        self._bot_identity_kwargs: dict[str, Any] = {"token": config['token']}
 
         self.logger.debug("Setting up Telegram application and sync runtime...")
         if channel.flag('api_base_url'):
@@ -511,22 +502,21 @@ class TelegramBotManager(LocaleMixin):
         if channel.flag('api_base_file_url'):
             self._bot_identity_kwargs["base_file_url"] = channel.flag('api_base_file_url')
         self._local_mode = bool(channel.flag('local_tdlib_api'))
-        request = self._build_request()
-        get_updates_request = self._build_request()
+        request = build_request(self._request_kwargs)
+        get_updates_request = build_request(self._request_kwargs)
 
         self._runtime = AsyncTelegramRuntime(self.logger)
         self._async_bot = self._build_bot(request=request, get_updates_request=get_updates_request)
         self._bot = SyncBotFacade(self._async_bot, self._runtime)
-        with patch.object(ptb_applicationbuilder, "JobQueue", _UnusedJobQueueStub):
-            self.application = (
-                Application.builder()
-                .bot(self._async_bot)
-                # This channel does not use PTB's JobQueue features.
-                .job_queue(None)
-                .post_init(self._post_init)
-                .post_shutdown(self._post_shutdown)
-                .build()
-            )
+        self.application = (
+            Application.builder()
+            .bot(self._async_bot)
+            # This channel does not use PTB's JobQueue features.
+            .job_queue(None)
+            .post_init(self._post_init)
+            .post_shutdown(self._post_shutdown)
+            .build()
+        )
 
         if isinstance(config.get('webhook'), dict):
             self.logger.debug("Setting up webhook...")
@@ -535,8 +525,8 @@ class TelegramBotManager(LocaleMixin):
 
         self.logger.debug("Checking connection to Telegram bot API...")
         validation_bot = self._build_bot(
-            request=self._build_request(),
-            get_updates_request=self._build_request(),
+            request=build_request(self._request_kwargs),
+            get_updates_request=build_request(self._request_kwargs),
         )
         me = self._runtime.call(validation_bot.get_me())
         assert me, "Invalid bot credential provided."
@@ -679,76 +669,16 @@ class TelegramBotManager(LocaleMixin):
                     result[key] = self.file_transfer_timeout(base, size)
         return result
 
-    def _build_request(self, connection_pool_size: int | None = None) -> HTTPXRequest:
-        if connection_pool_size is None:
-            connection_pool_size = cast(int, self._request_kwargs.get("connection_pool_size", 1))
-        socket_options = self._request_kwargs.get("socket_options")
-        http_version = self._request_kwargs.get("http_version")
-        httpx_kwargs = self._request_kwargs.get("httpx_kwargs")
-        proxy = self._request_kwargs.get("proxy")
-        return HTTPXRequest(
-            connection_pool_size=connection_pool_size,
-            read_timeout=cast(Optional[float], self._request_kwargs.get("read_timeout")),
-            write_timeout=cast(Optional[float], self._request_kwargs.get("write_timeout")),
-            connect_timeout=cast(Optional[float], self._request_kwargs.get("connect_timeout")),
-            pool_timeout=cast(Optional[float], self._request_kwargs.get("pool_timeout")),
-            media_write_timeout=cast(Optional[float], self._request_kwargs.get("media_write_timeout")),
-            http_version=cast(Literal["1.1", "2.0", "2"], http_version or "1.1"),
-            socket_options=cast(
-                Optional[
-                    Collection[
-                        tuple[int, int, int]
-                        | tuple[int, int, bytes | bytearray]
-                        | tuple[int, int, None, int]
-                    ]
-                ],
-                socket_options,
-            ),
-            proxy=cast(Optional[str], proxy),
-            httpx_kwargs=cast(Optional[dict[str, object]], httpx_kwargs),
-        )
-
     def _build_bot(self, *, request: HTTPXRequest, get_updates_request: HTTPXRequest) -> telegram.Bot:
-        base_url = self._bot_identity_kwargs.get("base_url")
-        base_file_url = self._bot_identity_kwargs.get("base_file_url")
-        if base_url is not None and base_file_url is not None:
-            return telegram.Bot(
-                token=self._bot_identity_kwargs["token"],
-                base_url=base_url,
-                base_file_url=base_file_url,
-                local_mode=self._local_mode,
-                request=request,
-                get_updates_request=get_updates_request,
-            )
-        if base_url is not None:
-            return telegram.Bot(
-                token=self._bot_identity_kwargs["token"],
-                base_url=base_url,
-                local_mode=self._local_mode,
-                request=request,
-                get_updates_request=get_updates_request,
-            )
-        if base_file_url is not None:
-            return telegram.Bot(
-                token=self._bot_identity_kwargs["token"],
-                base_file_url=base_file_url,
-                local_mode=self._local_mode,
-                request=request,
-                get_updates_request=get_updates_request,
-            )
-        return telegram.Bot(
-            token=self._bot_identity_kwargs["token"],
-            local_mode=self._local_mode,
-            request=request,
-            get_updates_request=get_updates_request,
-        )
+        return telegram.Bot(**self._bot_identity_kwargs, local_mode=self._local_mode,
+                            request=request, get_updates_request=get_updates_request)
 
     def build_standalone_bot(self) -> telegram.Bot:
         """A bot for this token with its own connection pool, for work that must not delay sends.
 
         It is not initialized; close it with ``bot.request.shutdown()``.
         """
-        request = self._build_request(1)
+        request = build_request(self._request_kwargs, 1)
         return self._build_bot(request=request, get_updates_request=request)
 
     async def _post_init(self, application: Application):
@@ -877,23 +807,6 @@ class TelegramBotManager(LocaleMixin):
             group=-1,
         )
 
-    def _make_send_receipt(
-        self,
-        message: object,
-        sender_bot_id: Optional[str] = None,
-        *,
-        queued: bool = False,
-        task_id: Optional[str] = None,
-        durable_db_logged: bool = False,
-    ) -> SendReceipt:
-        return SendReceipt(
-            message=message,
-            sender_bot_id=sender_bot_id,
-            queued=queued,
-            task_id=task_id,
-            durable_db_logged=durable_db_logged,
-        )
-
     @staticmethod
     def _normalize_telegram_chat_id(value: object) -> int:
         if isinstance(value, bool) or not isinstance(value, numbers.Integral):
@@ -925,16 +838,6 @@ class TelegramBotManager(LocaleMixin):
         migrated_args = list(args)
         migrated_args[chat_id_index] = new_chat_id
         return tuple(migrated_args), kwargs
-
-    def _queued_operation_callable(self, operation: str) -> Callable[..., object]:
-        method = self._queue_operation(operation)
-
-        def queued_operation(*args: object, **kwargs: object) -> object:
-            telegram_args = args[1:] if args and args[0] is self else args
-            return method(*telegram_args, **kwargs)
-
-        queued_operation.__name__ = operation
-        return queued_operation
 
     @staticmethod
     def _affix_queued_content(content: object, prefix: object, suffix: object, parse_mode: object) -> str:
@@ -1028,51 +931,46 @@ class TelegramBotManager(LocaleMixin):
         if cleanup_tls is not None:
             cleanup_tls.pending_cleanup = []
 
-        function = self._queued_operation_callable(operation)
-        function_args = (self,) + args
-        aggregation = self.live_aggregation
-        if aggregation._source_delivery.get() is not None:
+        source = self.live_aggregation._source_delivery.get()
+        waits = False
+        if source is not None:
             # Source receipts register buttons after durable finalization.
-            slave_id = slave_id or aggregation._source_delivery.get()["key"][0]
-            if sender_bot_id and not eventual_capable:
-                queued_kwargs["_required_sender_bot_id"] = str(sender_bot_id)
-            elif not eventual_capable or has_callback or force_main_bot:
-                queued_kwargs["_required_sender_bot_id"] = "__main__"
-            return self._enqueue_eventual_send(str(slave_id), normalized_chat_id,
-                function, function_args, queued_kwargs, cleanup_files=cleanup_files,
+            slave_id, send_mode = slave_id or source["key"][0], "eventual"
+        elif not eventual_capable:
+            waits, send_mode = True, "low" if send_mode == "low" else "blocking"
+        elif send_mode == "blocking" or not slave_id or has_callback:
+            waits, send_mode = True, "blocking"
+        if force_main_bot or (has_callback if eventual_capable else not sender_bot_id):
+            queued_kwargs["_required_sender_bot_id"] = "__main__"
+        elif not eventual_capable:
+            queued_kwargs["_required_sender_bot_id"] = str(sender_bot_id)
+        if slave_id:
+            queued_kwargs["_slave_id"] = str(slave_id)
+        queued_kwargs["_send_mode"] = send_mode
+        # Measured first: the queue takes the files over.
+        timeout = self.file_transfer_timeout(
+            self.BLOCKING_SEND_TIMEOUT, media_size((args, queued_kwargs))) if waits else None
+        try:
+            row_id, waiter = self._enqueue_requests(
+                [QueueRequest(operation, args, queued_kwargs, cleanup_files=tuple(map(str, cleanup_files)))],
                 db_log_context=db_log_context)
-
-        if eventual_capable and send_mode != "blocking" and slave_id and not has_callback:
-            return self._enqueue_eventual_send(
-                str(slave_id),
-                normalized_chat_id,
-                function,
-                function_args,
-                queued_kwargs,
-                send_mode=send_mode,
-                cleanup_files=cleanup_files,
-                db_log_context=db_log_context,
-            )
-
-        blocking_kwargs = dict(queued_kwargs)
-        required_sender_bot_id = str(sender_bot_id) if sender_bot_id and not eventual_capable else None
-        if required_sender_bot_id is not None:
-            blocking_kwargs["_required_sender_bot_id"] = required_sender_bot_id
-        if force_main_bot or (eventual_capable and has_callback) or (
-            not eventual_capable and required_sender_bot_id is None
-        ):
-            blocking_kwargs["_required_sender_bot_id"] = "__main__"
-        if send_mode == "low" and not eventual_capable:
-            blocking_kwargs["_send_mode"] = "low"
-        return self._enqueue_blocking_send_and_wait(
-            str(slave_id) if slave_id else None,
-            normalized_chat_id,
-            function,
-            function_args,
-            blocking_kwargs,
-            cleanup_files=cleanup_files,
-            db_log_context=db_log_context,
-        )
+        except BaseException:
+            for path in cleanup_files:
+                Path(path).unlink(missing_ok=True)
+            raise
+        if not waits:
+            return SendReceipt(
+                self._create_queued_message_placeholder(normalized_chat_id, row_id), queued=True, task_id=row_id)
+        try:
+            result = waiter.result(timeout=timeout)
+        except FutureTimeoutError as error:
+            if send_mode == "low":
+                self._withdraw_row(int(row_id))  # The caller repeats it.
+            raise RuntimeError(
+                f"Blocking send to chat {normalized_chat_id} timed out after {timeout:g}s"
+            ) from error
+        return SendReceipt(result, sender_bot_id=getattr(waiter, "sender_bot_id", None), task_id=row_id,
+                           durable_db_logged=db_log_context is not None)
 
     def _call_direct_operation(
         self, operation: str, args: tuple, kwargs: Mapping[str, object]
@@ -1187,15 +1085,6 @@ class TelegramBotManager(LocaleMixin):
 
     def _init_bot_pool(self, aux_configs: list, config: dict, channel: 'TelegramChannel'):
         """Initialize the auxiliary bot pool from config."""
-        req_kwargs = {
-            'read_timeout': 15.0,
-            'connection_pool_size': self._default_connection_pool_size(config),
-        }
-        conf_req_kwargs = config.get('request_kwargs')
-        if isinstance(conf_req_kwargs, collections.abc.Mapping):
-            req_kwargs.update(conf_req_kwargs)
-        request_kwargs = self._normalize_request_kwargs(req_kwargs)
-
         main_token = config['token']
         seen_tokens = {main_token}
         aux_bots: list = []
@@ -1212,7 +1101,7 @@ class TelegramBotManager(LocaleMixin):
 
             aux_bot = AuxiliaryBot(
                 token=token,
-                request_kwargs=request_kwargs,
+                request_kwargs=self._request_kwargs,
                 base_url=channel.flag('api_base_url') or None,
                 base_file_url=channel.flag('api_base_file_url') or None,
                 local_mode=self._local_mode,
@@ -1288,121 +1177,15 @@ class TelegramBotManager(LocaleMixin):
             self._outbound_scheduler.wake_event.set()
             return str(row_id), waiter
 
-    def _enqueue_send_task(
-        self,
-        function: Callable,
-        args: tuple,
-        kwargs: dict,
-        cleanup_files: Optional[list] = None,
-        *,
-        db_log_context: Optional[QueuedDbLogContext] = None,
-    ) -> str:
-        operation = function.__name__
-        telegram_args = args[1:] if args and args[0] is self else args
-        queued_kwargs = dict(kwargs)
-        try:
-            row_id, _ = self._enqueue_requests([
-                QueueRequest(
-                    operation=operation,
-                    args=telegram_args,
-                    kwargs=queued_kwargs,
-                    cleanup_files=tuple(str(path) for path in cleanup_files or ()),
-                )
-            ], db_log_context=db_log_context)
-        except BaseException:
-            for path in cleanup_files or ():
-                try:
-                    os.unlink(path)
-                except FileNotFoundError:
-                    pass
-            raise
-        return row_id
-
-    def _enqueue_eventual_send(
-        self,
-        slave_id: str,
-        chat_id: int,
-        function: Callable,
-        args: tuple,
-        kwargs: dict,
-        *,
-        send_mode: str = "eventual",
-        cleanup_files: Optional[list] = None,
-        db_log_context: Optional[QueuedDbLogContext] = None,
-    ) -> SendReceipt:
-        queued_kwargs = dict(kwargs)
-        queued_kwargs["_slave_id"] = slave_id
-        queued_kwargs["_send_mode"] = send_mode
-        row_id = self._enqueue_send_task(
-            function,
-            args,
-            queued_kwargs,
-            cleanup_files=cleanup_files,
-            db_log_context=db_log_context,
-        )
-        return self._make_send_receipt(
-            self._create_queued_message_placeholder(chat_id, row_id), queued=True, task_id=row_id
-        )
-
-    def _enqueue_blocking_send_and_wait(
-        self,
-        slave_id: Optional[str],
-        chat_id: int,
-        function: Callable,
-        args: tuple,
-        kwargs: dict,
-        *,
-        cleanup_files: Optional[list] = None,
-        db_log_context: Optional[QueuedDbLogContext] = None,
-    ) -> SendReceipt:
-        queued_kwargs = dict(kwargs)
-        if slave_id:
-            queued_kwargs["_slave_id"] = slave_id
-        queued_kwargs.setdefault("_send_mode", "blocking")
-        timeout = self.file_transfer_timeout(self.BLOCKING_SEND_TIMEOUT, media_size((args, kwargs)))
-        try:
-            row_id, queue_waiter = self._enqueue_requests([
-                QueueRequest(
-                    function.__name__,
-                    args[1:] if args and args[0] is self else args,
-                    queued_kwargs,
-                    cleanup_files=tuple(str(path) for path in cleanup_files or ()),
-                )
-            ], db_log_context=db_log_context)
-        except BaseException:
-            for path in cleanup_files or ():
-                try:
-                    os.unlink(path)
-                except FileNotFoundError:
-                    pass
-            raise
-        try:
-            result = queue_waiter.result(timeout=timeout)
-        except FutureTimeoutError as error:
-            if queued_kwargs["_send_mode"] == "low":
-                self._withdraw_row(int(row_id))  # The caller repeats it.
-            raise RuntimeError(
-                f"Blocking send to chat {chat_id} timed out after {timeout:g}s"
-            ) from error
-        return self._make_send_receipt(
-            result,
-            sender_bot_id=getattr(queue_waiter, "sender_bot_id", None),
-            task_id=row_id,
-            durable_db_logged=db_log_context is not None,
-        )
-
     def enqueue_history_operation(
         self,
         *,
         source_key: str,
-        target_chat_id: int,
         operation: str,
-        args: tuple,
         kwargs: Mapping[str, object],
         history_entry_ids: Collection[int],
         history_keys: Collection[str] = (),
     ) -> Future:
-        del target_chat_id
         request_kwargs = dict(kwargs)
         metadata = request_kwargs.get(HISTORY_REPLAY_KEY)
         if metadata is not None and not isinstance(metadata, dict):
@@ -1413,7 +1196,7 @@ class TelegramBotManager(LocaleMixin):
         request_kwargs["_slave_id"] = HISTORY_SOURCE_PREFIX + source_key
         request_kwargs["_send_mode"] = "eventual"
         _row_id, waiter = self._enqueue_requests(
-            [QueueRequest(operation, args, request_kwargs)], history_keys=history_keys
+            [QueueRequest(operation, (), request_kwargs)], history_keys=history_keys
         )
         return waiter
 
@@ -1427,37 +1210,14 @@ class TelegramBotManager(LocaleMixin):
         self._outbound_queue.forget_history_entries(keys)
 
     def _enqueue_blocking_api_operation(
-        self,
-        *,
-        target_chat_id: int,
-        operation: str,
-        args: tuple,
-        kwargs: Mapping[str, object],
-        required_sender_bot_id: Optional[str],
+        self, operation: str, args: tuple, kwargs: Mapping[str, object], required_sender_bot_id: str = "__main__"
     ) -> object:
-        del target_chat_id
-        request_kwargs = dict(kwargs)
-        request_kwargs["_send_mode"] = "blocking"
-        if required_sender_bot_id is not None:
-            request_kwargs["_required_sender_bot_id"] = required_sender_bot_id
+        """Queue a call that one bot has to make, and wait for what Telegram returns."""
+        kwargs = self._strip_private_queue_metadata(kwargs)
         timeout = self.file_transfer_timeout(self.BLOCKING_SEND_TIMEOUT, media_size((args, kwargs)))
-        _row_id, waiter = self._enqueue_requests([QueueRequest(operation, args, request_kwargs)])
+        _row_id, waiter = self._enqueue_requests([QueueRequest(operation, args, {
+            **kwargs, "_send_mode": "blocking", "_required_sender_bot_id": required_sender_bot_id})])
         return waiter.result(timeout=timeout)
-
-    def _enqueue_main_chat_mutation(
-        self, operation: str, args: tuple, kwargs: Mapping[str, object]
-    ) -> object:
-        telegram_kwargs = self._strip_private_queue_metadata(kwargs)
-        target_chat_id = OutboundQueue._destination(
-            self._queue_operation(operation), args, telegram_kwargs
-        )
-        return self._enqueue_blocking_api_operation(
-            target_chat_id=target_chat_id,
-            operation=operation,
-            args=args,
-            kwargs=telegram_kwargs,
-            required_sender_bot_id="__main__",
-        )
 
     def _is_main_sender_id(self, sender_id: Optional[str]) -> bool:
         me = getattr(self, 'me', None)
@@ -2705,12 +2465,6 @@ class TelegramBotManager(LocaleMixin):
             finally:
                 self._outbound_queue.close()
 
-    def send_main_notification(self, chat_id: int, text: str) -> None:
-        """Enqueue a fire-and-forget notification from the main bot."""
-        self._enqueue_requests([QueueRequest("send_message", (chat_id, text), {
-            "_send_mode": "eventual", "_required_sender_bot_id": "__main__",
-        })])
-
     def send_message(self, *args, prefix: object = '', suffix: object = '', **kwargs):
         """
         Send text message.
@@ -2903,13 +2657,13 @@ class TelegramBotManager(LocaleMixin):
         if kwargs.get("_sender_bot_id"):
             # Only the bot that sent a message can edit it.
             return self._route_queued_operation("edit_message_reply_markup", args, kwargs, eventual_capable=False)
-        return self._enqueue_main_chat_mutation("edit_message_reply_markup", args, kwargs)
+        return self._enqueue_blocking_api_operation("edit_message_reply_markup", args, kwargs)
 
     def send_location(self, *args, **kwargs):
-        return self._enqueue_main_chat_mutation("send_location", args, kwargs)
+        return self._enqueue_blocking_api_operation("send_location", args, kwargs)
 
     def send_venue(self, *args, **kwargs):
-        return self._enqueue_main_chat_mutation("send_venue", args, kwargs)
+        return self._enqueue_blocking_api_operation("send_venue", args, kwargs)
 
     def send_sticker(self, *args, **kwargs):
         return self._route_queued_operation("send_sticker", args, kwargs, eventual_capable=True)
@@ -3005,14 +2759,8 @@ class TelegramBotManager(LocaleMixin):
             )
 
     def delete_message(self, chat_id, message_id, _sender_bot_id=None):
-        required_sender = str(_sender_bot_id) if _sender_bot_id else "__main__"
         return self._enqueue_blocking_api_operation(
-            target_chat_id=int(chat_id),
-            operation="delete_message",
-            args=(chat_id, message_id),
-            kwargs={},
-            required_sender_bot_id=required_sender,
-        )
+            "delete_message", (chat_id, message_id), {}, str(_sender_bot_id) if _sender_bot_id else "__main__")
 
     def answer_callback_query(self, *args, prefix="", suffix="", text=None,
                               message_id=None, **kwargs):
@@ -3039,25 +2787,25 @@ class TelegramBotManager(LocaleMixin):
         return self._bot.get_chat(*args, **kwargs)
 
     def create_forum_topic(self, *args, **kwargs) -> ForumTopic:
-        return cast(ForumTopic, self._enqueue_main_chat_mutation("create_forum_topic", args, kwargs))
+        return cast(ForumTopic, self._enqueue_blocking_api_operation("create_forum_topic", args, kwargs))
 
     def edit_forum_topic(self, *args, **kwargs):
-        return self._enqueue_main_chat_mutation("edit_forum_topic", args, kwargs)
+        return self._enqueue_blocking_api_operation("edit_forum_topic", args, kwargs)
 
     def reopen_forum_topic(self, *args, **kwargs) -> bool:
-        return cast(bool, self._enqueue_main_chat_mutation("reopen_forum_topic", args, kwargs))
+        return cast(bool, self._enqueue_blocking_api_operation("reopen_forum_topic", args, kwargs))
 
     def set_chat_title(self, *args, **kwargs):
-        return self._enqueue_main_chat_mutation("set_chat_title", args, kwargs)
+        return self._enqueue_blocking_api_operation("set_chat_title", args, kwargs)
 
     def set_chat_photo(self, *args, **kwargs):
-        return self._enqueue_main_chat_mutation("set_chat_photo", args, kwargs)
+        return self._enqueue_blocking_api_operation("set_chat_photo", args, kwargs)
 
     def pin_chat_message(self, *args, **kwargs):
-        return self._enqueue_main_chat_mutation("pin_chat_message", args, kwargs)
+        return self._enqueue_blocking_api_operation("pin_chat_message", args, kwargs)
 
     def set_chat_description(self, *args, **kwargs):
-        return self._enqueue_main_chat_mutation("set_chat_description", args, kwargs)
+        return self._enqueue_blocking_api_operation("set_chat_description", args, kwargs)
 
     def polling(self, drop_pending_updates: bool = False, timeout: int | timedelta = 10):
         """

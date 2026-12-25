@@ -35,7 +35,7 @@ from .constants import Emoji, Flags
 from .locale_mixin import LocaleMixin
 from .message import ETMMsg
 from .msg_type import TGMsgType
-from .outbound import HISTORY_REPLAY_KEY
+from .outbound import HISTORY_REPLAY_KEY, QueueRequest
 from .ptb_compat import Filters, get_forwarded_chat, sync_reply_text
 from .utils import EFBChannelChatIDStr, TelegramChatID, TelegramMessageID, TgChatMsgIDStr, TelegramTopicID
 
@@ -811,12 +811,11 @@ class ChatBindingManager(LocaleMixin):
                     return
                 self._forum_limit_warned.add(chat_id)
             try:
-                self.bot.send_main_notification(
-                    self.channel.config['admins'][0],
-                    self._("Forum {chat_id} has reached message ID {message_id}. "
-                           "Create a new forum and run /relink {chat_id} there.").format(
-                        chat_id=chat_id, message_id=message_id),
-                )
+                text = self._("Forum {chat_id} has reached message ID {message_id}. "
+                              "Create a new forum and run /relink {chat_id} there.").format(
+                    chat_id=chat_id, message_id=message_id)
+                self.bot._enqueue_requests([QueueRequest("send_message", (self.channel.config['admins'][0], text), {
+                    "_send_mode": "eventual", "_required_sender_bot_id": "__main__"})])
             except Exception:
                 with self._forum_limit_warned_lock:
                     self._forum_limit_warned.discard(chat_id)
@@ -2131,8 +2130,8 @@ class ChatBindingManager(LocaleMixin):
         keys = self.db.get_history_migration_ownership_keys(identifiers)
         try:
             waiter = self.bot.enqueue_history_operation(
-                source_key=str(slave_chat_id), target_chat_id=tg_chat_id,
-                operation=operation, args=(), kwargs=kwargs, history_entry_ids=identifiers, history_keys=keys,
+                source_key=str(slave_chat_id), operation=operation, kwargs=kwargs,
+                history_entry_ids=identifiers, history_keys=keys,
             )
         except BaseException as error:
             self.logger.warning(

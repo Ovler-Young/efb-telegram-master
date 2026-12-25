@@ -326,8 +326,8 @@ def test_video_copy_missing_fetches_with_owner_but_sends_normally(history, auxil
         manager.bot_pool = SimpleNamespace(get_bot_by_id=lambda _: aux,
             candidate_bots=lambda _: [(aux, False)], record_successful_auxiliary_send=Mock())
     operation, kwargs = history.binding._prepare_history_migration_call(target, -1002, 42)
-    waiter = manager.enqueue_history_operation(source_key='slave chat', target_chat_id=-1002,
-        operation=operation, args=(), kwargs=kwargs, history_entry_ids=[target.id])
+    waiter = manager.enqueue_history_operation(source_key='slave chat',
+        operation=operation, kwargs=kwargs, history_entry_ids=[target.id])
     try:
         queue = manager._outbound_queue
         original = queue.heads()[0]
@@ -369,8 +369,8 @@ def test_unavailable_original_sender_never_reuses_its_file_id_with_main_bot(hist
     manager, executor, scheduler = prepare_runtime(history, sender, make_queue=make_queue)
     op, kwargs = history.binding._prepare_history_migration_call(target, -1002, 42)
     try:
-        waiter = manager.enqueue_history_operation(source_key='slave chat', target_chat_id=-1002,
-            operation=op, args=(), kwargs=kwargs, history_entry_ids=[target.id])
+        waiter = manager.enqueue_history_operation(source_key='slave chat',
+            operation=op, kwargs=kwargs, history_entry_ids=[target.id])
         scheduler.dispatch_once()
         finish_attempt(executor, scheduler)
         assert [kind for kind, _ in sender.calls] == ['copy_message']
@@ -387,8 +387,8 @@ def test_video_copy_success_never_invokes_file_id_fallback(history, make_queue):
     manager, executor, scheduler = prepare_runtime(history, sender, make_queue=make_queue)
     op, kwargs = history.binding._prepare_history_migration_call(target, -1002, 42)
     try:
-        waiter = manager.enqueue_history_operation(source_key='slave chat', target_chat_id=-1002,
-            operation=op, args=(), kwargs=kwargs, history_entry_ids=[target.id])
+        waiter = manager.enqueue_history_operation(source_key='slave chat',
+            operation=op, kwargs=kwargs, history_entry_ids=[target.id])
         scheduler.dispatch_once()
         finish_attempt(executor, scheduler)
         assert waiter.result().message_id == 500
@@ -407,8 +407,8 @@ def test_video_response_loss_after_its_resend_stays_uncertain_and_is_not_sent_ag
     manager, executor, scheduler = prepare_runtime(history, sender, make_queue=make_queue)
     op, kwargs = history.binding._prepare_history_migration_call(target, -1002, 42)
     try:
-        manager.enqueue_history_operation(source_key='slave chat', target_chat_id=-1002,
-            operation=op, args=(), kwargs=kwargs, history_entry_ids=[target.id])
+        manager.enqueue_history_operation(source_key='slave chat',
+            operation=op, kwargs=kwargs, history_entry_ids=[target.id])
         tried_once(manager._outbound_queue)
         scheduler.dispatch_once()
         finish_attempt(executor, scheduler)
@@ -427,13 +427,13 @@ def test_failed_video_replay_is_retained_and_later_history_can_continue(history,
     manager, executor, scheduler = prepare_runtime(history, sender, make_queue=make_queue)
     op, kwargs = history.binding._prepare_history_migration_call(target, -1002, 42)
     try:
-        manager.enqueue_history_operation(source_key='slave chat', target_chat_id=-1002,
-            operation=op, args=(), kwargs=kwargs, history_entry_ids=[target.id])
+        manager.enqueue_history_operation(source_key='slave chat',
+            operation=op, kwargs=kwargs, history_entry_ids=[target.id])
         scheduler.dispatch_once()
         finish_attempt(executor, scheduler)
         assert manager._outbound_queue.connection.execute('SELECT delivery_hold FROM outbound_queue').fetchone()[0] == 'history_failed:BadRequest'
-        waiter = manager.enqueue_history_operation(source_key='slave chat', target_chat_id=-1002,
-            operation='send_message', args=(), kwargs={'chat_id': -1002, 'text': 'later'}, history_entry_ids=[999])
+        waiter = manager.enqueue_history_operation(source_key='slave chat',
+            operation='send_message', kwargs={'chat_id': -1002, 'text': 'later'}, history_entry_ids=[999])
         scheduler.dispatch_once()
         finish_attempt(executor, scheduler)
         assert waiter.result().message_id == 502

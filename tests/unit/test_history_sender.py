@@ -67,8 +67,7 @@ def prepare_owned(history, text=None, *, owner='aux-7', media_type='Video'):
 
 def enqueue_owned(manager, target, operation, kwargs):
     return manager.enqueue_history_operation(
-        source_key='slave chat', target_chat_id=-1002, operation=operation,
-        args=(), kwargs=kwargs, history_entry_ids=[target.id],
+        source_key='slave chat', operation=operation, kwargs=kwargs, history_entry_ids=[target.id],
     )
 
 

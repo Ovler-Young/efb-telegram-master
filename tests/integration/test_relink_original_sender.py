@@ -255,7 +255,7 @@ async def test_main_confirmation_of_auxiliary_document_keeps_observer_file_owner
         with patch.object(manager._bot, 'get_file', wraps=manager._bot.get_file) as main_fetch, \
                 patch.object(auxiliary.bot, 'get_file', wraps=auxiliary.bot.get_file) as aux_fetch:
             waiter = manager.enqueue_history_operation(
-                source_key=source, target_chat_id=bot_group, operation=operation, args=(), kwargs=kwargs,
+                source_key=source, operation=operation, kwargs=kwargs,
                 history_entry_ids=[],
             )
             result = await asyncio.wait_for(asyncio.wrap_future(waiter), 90)

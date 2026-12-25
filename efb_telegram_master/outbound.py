@@ -928,13 +928,23 @@ class OutboundQueue:
             raise QueuePersistenceError("Outbound queue is closed.")
         return self._connection
 
-    def _insert_row(self, sql: str, parameters: tuple) -> int | None:
-        """Insert one queue row and return its id."""
+    def _insert_row(self, prepared: tuple, predecessor_id: int | None, created_at: float) -> int:
+        """Insert one prepared request, inside the caller's transaction, and return the id of its row."""
+        operation, _args, kwargs, chat_id, priority, slave_id, required_sender, payload, log_context, _media = prepared
+        thread_id = queued_thread_id(kwargs, log_context)
+        sql = ("INSERT INTO outbound_queue (priority, telegram_chat_id, operation, payload, slave_id, "
+               "required_sender_bot_id, created_at, log_context, predecessor_id, thread_id) "
+               "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        parameters = (priority, chat_id, operation, payload, slave_id, required_sender, created_at, log_context,
+                      predecessor_id, thread_id)
         connection = self.connection
         if isinstance(connection, _PostgresqlConnection):
-            return int(connection.execute(sql + " RETURNING id", parameters).fetchone()[0])
-        # RETURNING needs SQLite 3.35; older supported versions report lastrowid.
-        return connection.execute(sql, parameters).lastrowid
+            row_id = connection.execute(sql + " RETURNING id", parameters).fetchone()[0]
+        else:
+            # RETURNING needs SQLite 3.35; older supported versions report lastrowid.
+            row_id = connection.execute(sql, parameters).lastrowid
+        self.mark_destination_dirty(chat_id, thread_id)
+        return int(row_id)
 
     def close(self) -> None:
         with self._lock:
@@ -1724,20 +1734,9 @@ class OutboundQueue:
                 identifiers: list[int] = []
                 now = time.time()
                 for request, item in zip(request_list, prepared):
-                    operation, _args, _kwargs, chat_id, priority, slave_id, required_sender, payload, log_context, _created_media = item
-                    _kwargs_thread = queued_thread_id(_kwargs, log_context)
                     identifier = self._insert_row(
-                        "INSERT INTO outbound_queue "
-                        "(priority, telegram_chat_id, operation, payload, slave_id, required_sender_bot_id, "
-                        "created_at, log_context, predecessor_id, thread_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (priority, chat_id, operation, payload, slave_id, required_sender, now, log_context,
-                         predecessor if logical_split else request.predecessor_id,
-                         queued_thread_id(_kwargs, log_context)),
-                    )
-                    if identifier is None:
-                        raise QueueEnqueueError("SQLite did not return an inserted queue row ID.")
+                        item, predecessor if logical_split else request.predecessor_id, now)
                     identifiers.append(identifier)
-                    self.mark_destination_dirty(chat_id, _kwargs_thread)
                     if logical_split:
                         predecessor = identifier
                 if logical_split:
@@ -1969,18 +1968,8 @@ class OutboundQueue:
                 inserted = []
                 for request in requests:
                     item = self._prepare(request, operation_resolver(request.operation))
-                    operation, _, kwargs, chat_id, priority, slave_id, required_sender, payload, context, _ = item
-                    identifier = self._insert_row(
-                        "INSERT INTO outbound_queue (priority, telegram_chat_id, operation, payload, slave_id, "
-                        "required_sender_bot_id, created_at, log_context, predecessor_id, thread_id) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (priority, chat_id, operation, payload, slave_id, required_sender, time.time(), context,
-                         request.predecessor_id, queued_thread_id(kwargs, context)))
-                    if identifier is None:
-                        raise QueuePersistenceError("SQLite did not return the aggregation successor ID.")
-                    self.mark_destination_dirty(chat_id, queued_thread_id(kwargs, context))
-                    identifiers.append(identifier)
-                    inserted.append((priority, operation))
+                    identifiers.append(self._insert_row(item, request.predecessor_id, time.time()))
+                    inserted.append((item[4], item[0]))
                 parent = decode_aggregation(parent_context)
                 rows = self.connection.execute(
                     "SELECT id, log_context FROM outbound_queue WHERE predecessor_id=? OR predecessor_id=?",
@@ -2719,21 +2708,12 @@ class OutboundQueue:
                 parent = decode_aggregation(parent_context) if parent_context else None
                 check_receipt(row_id, parent)
                 if prepared is not None:
-                    operation, _args, _kwargs, chat_id, priority, slave_id, required_sender, payload, log_context, _created_media = prepared
                     if parent is not None:
-                        log_context = encode_aggregation(dict(format_version=1, kind=ContextKind.BOUNDARY, key=parent["key"],
+                        prepared = (*prepared[:8], encode_aggregation(dict(
+                            format_version=1, kind=ContextKind.BOUNDARY, key=parent["key"],
                             generation=parent.get("generation", 0), recent=parent.get("recent", []),
-                            last_new=parent.get("last_new", 0), members=[], legacy_context=log_context))
-                    supplement_id = self._insert_row(
-                        "INSERT INTO outbound_queue "
-                        "(priority, telegram_chat_id, operation, payload, slave_id, required_sender_bot_id, "
-                        "created_at, log_context, predecessor_id, thread_id) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (priority, chat_id, operation, payload, slave_id, required_sender, time.time(), log_context,
-                         row_id if parent is not None else None,
-                         queued_thread_id(_kwargs, log_context)),
-                    )
-                    self.mark_destination_dirty(chat_id, queued_thread_id(_kwargs, log_context))
+                            last_new=parent.get("last_new", 0), members=[], legacy_context=prepared[8])), prepared[9])
+                    supplement_id = self._insert_row(prepared, row_id if parent is not None else None, time.time())
                     if parent is not None:
                         parent["supplement_id"] = supplement_id
                         self.connection.execute("UPDATE outbound_queue SET predecessor_id=? WHERE predecessor_id=? AND id!=?",

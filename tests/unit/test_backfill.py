@@ -481,9 +481,7 @@ def test_process_pending_history_migrations_transfers_entries_to_durable_queue_b
     manager.bot.enqueue_history_operation.assert_has_calls([
         call(
             source_key="tests.mocks.slave.chat",
-            target_chat_id=12345,
             operation="send_message",
-            args=(),
             kwargs={
                 "chat_id": 12345,
                 "text": "first\nsecond\n",
@@ -494,9 +492,7 @@ def test_process_pending_history_migrations_transfers_entries_to_durable_queue_b
         ),
         call(
             source_key="tests.mocks.slave.chat",
-            target_chat_id=12345,
             operation="copy_message",
-            args=(),
             kwargs={
                 "chat_id": 12345,
                 "from_chat_id": 10,
