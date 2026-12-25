@@ -829,6 +829,24 @@ def test_corrupt_import_manifest_cannot_authorize_startup(sqlite_source, postgre
     assert (sqlite_source / "tgdata.db").exists()
 
 
+def test_import_record_with_a_catch_up_key_still_starts(sqlite_source, postgres_config, manager_factory):
+    # The record that the last run of the former catch-up command left: no digests, no queue and its own key.
+    receipt = migrate_db.migrate(sqlite_source, postgres_config)
+    tables = {table: {"rows": summary["rows"], "sha256": ""} for table, summary in receipt["tables"].items()}
+    record = {
+        "version": 2, "import_id": receipt["import_id"], "tables": tables, "columns": receipt["columns"],
+        "queue": None, "backup_queue": None, "backup_directory": str(sqlite_source),
+        "catch_up": {"base": {"size": 114688, "mtime_ns": 1, "max_rowid": {"msglog": 3, "msglogmember": 0}},
+                     "updated": ["z.1"], "baseline": {table: [summary["rows"], 0, 0, 0] for table, summary in tables.items()}},
+    }
+    target = postgresql_database(postgres_config)
+    with connection_scope(target):
+        target.execute_sql(f"UPDATE {migrate_db.IMPORT_TABLE} SET manifest = %s", (json.dumps(record),))
+    target.close_all()
+    manager = manager_factory(sqlite_source, postgres_config)
+    assert manager.get_msg_log(master_msg_id="z.1").slave_message_id == "slave.z.1"
+
+
 def test_import_preserves_production_message_column_and_discovered_caches(sqlite_source, postgres_config):
     # Cache shapes are discovered, not asserted as production DDL: that DDL is
     # available only in the source database at migration time.
