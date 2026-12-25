@@ -337,11 +337,6 @@ Nothing stops an older version on any install: this warning is the only protecti
 - A current version configured for SQLite in a directory whose queue moved refuses to open
   the retained SQLite queue, and an imported install is also blocked by its cutover receipt.
 
-## Catching up an earlier import
-
-An import made from a copy of `tgdata.db` while the bot kept running on SQLite can be
-brought up to date with the newer file. See [database-catch-up.md](database-catch-up.md).
-
 ## Failure and restart behavior
 
 A failure before PostgreSQL commit rolls back the import, including its new
