@@ -123,7 +123,7 @@ def test_media_is_acquired_by_owner_and_sent_by_normal_selection(history, media_
     queue = manager._outbound_queue
     try:
         waiter = enqueue_owned(manager, target, copy_operation, kwargs)
-        assert queue.heads()[0].required_sender_bot_id is None
+        assert queue.heads()[0].required_sender_bot_id == (owner_id or '__main__')
         scheduler.dispatch_once()
         assert executor.submissions[0][1][-1].sender is main
         finish_attempt(executor, scheduler)
@@ -141,8 +141,37 @@ def test_media_is_acquired_by_owner_and_sent_by_normal_selection(history, media_
         queue.close()
 
 
+@pytest.mark.parametrize('poster,in_target,preferred,copier', [
+    ('aux-7', True, False, 'auxiliary'), (None, True, True, 'main'),
+    ('aux-7', False, False, 'main'), ('not logged', True, True, 'auxiliary'),
+], ids=['auxiliary-posted', 'main-posted', 'poster-not-in-target', 'poster-unknown'])
+def test_the_bot_that_posted_a_message_copies_it_once_if_it_can(
+        history, poster, in_target, preferred, copier, make_queue):
+    target = populate(history, [None])
+    with connection_scope(history.db._managed_database):
+        if poster == 'not logged':
+            MsgLog.delete().execute()
+        else:
+            MsgLog.update(sender_bot_id=poster).execute()
+    operation, kwargs = history.binding._prepare_history_migration_call(target, -1002, 42)
+    bots = {'main': Sender(), 'auxiliary': Sender()}
+    manager, executor, scheduler = prepare_runtime(history, bots['main'], make_queue=make_queue)
+    attach_owner(manager, bots['auxiliary'], membership=in_target, prefer=preferred)
+    try:
+        waiter = enqueue_owned(manager, target, operation, kwargs)
+        scheduler.dispatch_once()
+        finish_attempt(executor, scheduler)
+        scheduler.dispatch_once()
+        assert waiter.result().message_id == 500
+        assert [(name, kind) for name, bot in bots.items() for kind, _ in bot.calls] == [(copier, 'copy_message')]
+        assert not manager._outbound_queue.heads()
+    finally:
+        manager._outbound_queue.close()
+
+
 def test_send_can_choose_auxiliary_even_when_file_owner_is_main(history, make_queue):
-    target, operation, kwargs = prepare_owned(history, owner=None)
+    target, operation, kwargs = prepare_owned(history)
+    kwargs[HISTORY_REPLAY_KEY]['source_sender_bot_id'] = '__main__'  # not the bot that posted the message
     main, selected = MediaSender(), MediaSender(copy_error=BadRequest('Message to copy not found'))
     manager, executor, scheduler = prepare_runtime(history, main, make_queue=make_queue)
     attach_owner(manager, selected, membership=True, prefer=True)
@@ -177,29 +206,6 @@ def test_text_does_not_depend_on_original_bot_availability(history, unavailable,
         assert not main.file_requests and not owner.file_requests and not owner.calls
     finally:
         manager._outbound_queue.close()
-
-
-@pytest.mark.parametrize('text', ['old text', None])
-def test_old_queued_sender_pin_is_not_a_send_constraint_after_restart(history, text, make_queue):
-    target, operation, kwargs = prepare_owned(history, text)
-    sender = Sender()  # Successful source copy needs no media acquisition.
-    manager, executor, scheduler = prepare_runtime(history, sender, make_queue=make_queue)
-    queue = manager._outbound_queue
-    try:
-        enqueue_owned(manager, target, operation, kwargs)
-        row = queue.heads()[0]
-        with queue.connection:
-            queue.connection.execute('UPDATE outbound_queue SET required_sender_bot_id=? WHERE id=?', ('removed-bot', row.id))
-        queue.close()
-        manager._outbound_queue = queue = make_queue(history.path)
-        scheduler.queue = queue
-        scheduler.dispatch_once()
-        assert executor.submissions[0][1][-1].sender is sender
-        finish_attempt(executor, scheduler)
-        assert sender.calls[0][0] == operation
-        assert not queue.heads()
-    finally:
-        queue.close()
 
 
 @pytest.mark.parametrize('hold,attempted', [

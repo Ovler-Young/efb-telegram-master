@@ -1404,13 +1404,10 @@ class TelegramBotManager(LocaleMixin):
     ) -> Future:
         del target_chat_id
         request_kwargs = dict(kwargs)
-        source_sender = request_kwargs.pop('_required_sender_bot_id', None)
         metadata = request_kwargs.get(HISTORY_REPLAY_KEY)
         if metadata is not None and not isinstance(metadata, dict):
             raise QueueEnqueueError("History replay metadata must be a mapping.")
         replay = dict(metadata or {})
-        if source_sender is not None:
-            replay.setdefault('source_sender_bot_id', source_sender)
         replay.update(source_key=source_key, entry_ids=list(history_entry_ids))
         request_kwargs[HISTORY_REPLAY_KEY] = replay
         request_kwargs["_slave_id"] = HISTORY_SOURCE_PREFIX + source_key
@@ -1490,9 +1487,6 @@ class TelegramBotManager(LocaleMixin):
         gif = operation == "send_animation" or row.id in self._outbound_queue.gif_rows
         spare = self.LOW_ROW_SPARE_SENDS if row.priority < 0 and not row.overdue else 0
         required = row.required_sender_bot_id
-        if row.slave_id and row.slave_id.startswith(HISTORY_SOURCE_PREFIX):
-            # Older replays stored the acquisition bot here, not a send constraint.
-            required = None
         if self._is_main_sender_id(required):
             return self._select_available_sender(SenderSelection(self._bot, None), chat_id, now, gif, spare)
         if required is not None:
@@ -1505,7 +1499,7 @@ class TelegramBotManager(LocaleMixin):
                     return self._select_available_sender(
                         SenderSelection(auxiliary.bot, str(auxiliary.bot_id)), chat_id, now, gif, spare
                     )
-            if operation not in REPLY_SENDER_OPERATIONS:
+            if operation not in REPLY_SENDER_OPERATIONS | {"copy_message"}:
                 return SenderSelectionResult(terminal_error_class="required_sender_unavailable")
 
         # The bot that sends the source's other messages comes first for these, and later for a low row.

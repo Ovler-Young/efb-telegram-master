@@ -2186,6 +2186,9 @@ class ChatBindingManager(LocaleMixin):
         source = self.db.get_msg_log(master_msg_id=TgChatMsgIDStr(entry.source_master_msg_id))
         if source is None:
             return 'copy_message', kwargs
+        # Telegram lets a bot copy its own message but not another bot's, so the bot that posted it makes the copy.
+        # If that bot is unavailable, another one tries.
+        kwargs['_required_sender_bot_id'] = source.sender_bot_id or '__main__'
         if source.master_msg_id_alt:
             original_chat_id, original_msg_id = utils.message_id_str_to_id(
                 TgChatMsgIDStr(source.master_msg_id_alt)
@@ -2204,8 +2207,8 @@ class ChatBindingManager(LocaleMixin):
             fallback = {argument: source.file_id}
             if argument != 'sticker' and source.text:
                 fallback['caption'] = source.text
-            # The stored file ID is fetched with its owner, not used to pin
-            # the sender. Recovered bytes use the ordinary outbound selection.
+            # The stored file ID is fetched with its owner. The bot that tried
+            # the copy sends the recovered bytes.
             kwargs[HISTORY_REPLAY_KEY] = {
                 'fallback_operation': operation, 'fallback_kwargs': fallback,
                 'source_sender_bot_id': source.file_bot_id,
