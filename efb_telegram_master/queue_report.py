@@ -237,7 +237,7 @@ def queries(dialect: Dialect = SQLITE):
         """),
         # Queues written before the reason was kept have no such column; the
         # report then skips this section.
-        ("held rows: Telegram's error text", f"""
+        ("held rows: error text", f"""
         SELECT delivery_hold AS hold, hold_reason, COUNT(*) AS rows, MIN(id) AS first_id,
                {now} - CAST(MIN(created_at) AS BIGINT) AS oldest_age_s
         FROM outbound_queue

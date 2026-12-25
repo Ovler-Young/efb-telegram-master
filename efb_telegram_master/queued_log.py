@@ -1,6 +1,5 @@
 """Log-only message snapshots. Recovery must never fetch or reopen media."""
 
-import gc
 import io
 import pickle
 from types import SimpleNamespace
@@ -109,6 +108,8 @@ def encode(message: ETMMsg, old_message_id, *, names_author: bool = False) -> by
 
 
 def decode(payload: bytes):
+    if payload[:1] != b"\x02":
+        raise ValueError("Queued database log context has an unknown version.")
     # BytesIO avoids slicing a potentially large historical context just to
     # discard its one-byte version prefix. No writer mutates this buffer.
     with io.BytesIO(payload) as stream:
@@ -116,13 +117,6 @@ def decode(payload: bytes):
         value = LogUnpickler(stream).load()
     if not isinstance(value, tuple) or len(value) != 2 or not isinstance(value[0], ETMMsg):
         raise ValueError("Queued database log context has an invalid shape.")
-    if payload[0] == 1:
-        # Old objects contain member<->group cycles. Release them *now*, rather
-        # than retaining several huge legacy graphs until an unrelated GC run.
-        compact = snapshot(value[0]), value[1]
-        del value
-        gc.collect()
-        return compact
     return value
 
 

@@ -230,11 +230,10 @@ an original-bot constraint. Only saved-file acquisition uses the file-ID issuer.
 See the `history replay guide <docs/history-replay.md>`_ and
 `delivery recovery guide <docs/delivery-recovery.md>`_ for recovery boundaries.
 
-Runtime queue recovery streams oversized legacy media into sidecars while
-retaining filenames. Failed preparation and decoding preserve existing media;
-corrupt queued payloads are held for repair. The encoded queue budget is not a
-total-process memory limit; see the migration guide for the runtime and offline
-import boundaries.
+Failed preparation and decoding preserve existing media. Queued payloads that
+are corrupt, or in the format used until September 2026, are held and not sent.
+The encoded queue budget is not a total-process memory limit; see the migration
+guide for the runtime and offline import boundaries.
 
 New code reads older completion receipts, but older code cannot read new receipts
 that include a separate file-ID issuer; this is not rollback compatibility.

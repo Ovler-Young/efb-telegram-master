@@ -2218,7 +2218,7 @@ class TelegramBotManager(LocaleMixin):
     def _decode_queued_log_context(payload: object) -> tuple['ETMMsg', Optional['OldMsgID']]:
         from .queued_log import decode
 
-        if not isinstance(payload, bytes) or not payload or payload[0] not in (1, 2):
+        if not isinstance(payload, bytes) or not payload or payload[0] != 2:
             raise QueuePersistenceError("Queued database log context has an unknown version.")
         try:
             return decode(payload)

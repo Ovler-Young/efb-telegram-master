@@ -3,7 +3,6 @@
 import io
 import json
 import os
-import pickle
 import subprocess
 import sys
 import textwrap
@@ -57,18 +56,6 @@ def test_durable_log_does_not_copy_group_cache_files_or_reply_graph():
     assert stored.target.uid == "quoted-message"
     assert stored.chat.members == []
     assert message.file.getbuffer().nbytes == 4 * 1024 * 1024
-
-
-def test_legacy_log_recovery_does_not_download_or_open_media():
-    message = message_with_group()
-    message.file_id = "legacy-file"
-    message.target = message_with_group()
-    message.target.file_id = "legacy-quoted-file"
-    legacy = b"\x01" + pickle.dumps((message, None), protocol=5)
-    with patch.object(ETMMsg, "_load_file", side_effect=AssertionError("legacy replay attempted media I/O")):
-        stored, old_id = TelegramBotManager._decode_queued_log_context(legacy)
-    assert stored.uid == message.uid and old_id is None
-    assert stored.target.uid == message.target.uid
 
 
 def test_reconciliation_streams_large_contexts_instead_of_fetchall(tmp_path, make_queue, queue_backend):
@@ -129,8 +116,8 @@ def test_oversized_legacy_record_is_retained_without_loading_it(tmp_path, state,
             else:
                 assert scheduler.stopping
                 assert "Row retained" in str(scheduler.failure)
-            # PostgreSQL reads the first 1 MiB chunk as text and as bytes; the 8 MiB row is never loaded.
-            assert peak < (1 if queue_backend is None else 6) * 1024 * 1024
+            # The 8 MiB row is never loaded.
+            assert peak < 1024 * 1024
             assert queue.connection.execute("SELECT COUNT(*) FROM outbound_queue").fetchone()[0] == 1
             assert adapter.calls == [] and adapter.reconciled == []
     finally:
@@ -170,7 +157,7 @@ def test_oversized_legacy_row_does_not_block_newer_runnable_rows(tmp_path, same_
 
 def test_quarantined_row_is_rechecked_when_replay_budget_changes(tmp_path, make_queue):
     queue = make_queue(tmp_path)
-    payload = b"\x01" + pickle.dumps(((), {"chat_id": 1, "text": "x" * (2 * 1024 * 1024)}), protocol=5)
+    payload = queue.encode_payload((), {"chat_id": 1, "text": "x" * (2 * 1024 * 1024)})
     with queue.connection:
         queue.connection.execute(
             "INSERT INTO outbound_queue(priority, telegram_chat_id, operation, payload, created_at) "
@@ -194,49 +181,6 @@ def test_quarantined_row_is_rechecked_when_replay_budget_changes(tmp_path, make_
             submitted.future.result(timeout=1)
             scheduler.harvest_completed()
         assert adapter.calls and adapter.calls[0][1:] == (1, "send_message")
-    finally:
-        queue.close()
-
-
-def test_oversized_legacy_media_is_compacted_and_sent_without_blocking_same_destination(tmp_path, make_queue):
-    queue = make_queue(tmp_path)
-    queue.MAX_REPLAY_BYTES = 1024 * 1024
-    legacy_payload = b"\x01" + pickle.dumps(
-        ((1, io.BytesIO(b"x" * (2 * 1024 * 1024))), {}), protocol=5
-    )
-    with queue.connection:
-        queue.connection.execute(
-            "INSERT INTO outbound_queue(priority, telegram_chat_id, operation, payload, created_at) "
-            "VALUES(0,1,'send_document',?,0)",
-            (legacy_payload,),
-        )
-    legacy_id = queue.connection.execute("SELECT MAX(id) FROM outbound_queue").fetchone()[0]
-    newer_id, _waiter = queue.enqueue_many(
-        [QueueRequest("send_message", (), {"chat_id": 1, "text": "new"})],
-        lambda name: send_message if name == "send_message" else (lambda chat_id, document: None),
-    )
-    adapter = DurableAdapter(reconcile=True)
-    try:
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            scheduler = OutboundQueueScheduler(queue, adapter, executor, worker_count=1)
-            scheduler.dispatch_once()
-            assert legacy_id in scheduler.in_flight
-            compact = queue.connection.execute(
-                "SELECT substr(payload,1,1), length(payload) FROM outbound_queue WHERE id = ?",
-                (legacy_id,),
-            ).fetchone()
-            assert compact[0] == b"\x02"
-            assert compact[1] < 4096
-            assert len(list(queue.media_dir.iterdir())) == 1
-            scheduler.in_flight[legacy_id].future.result(timeout=1)
-            scheduler.harvest_completed()
-            scheduler.dispatch_once()
-            assert newer_id in scheduler.in_flight
-            scheduler.in_flight[newer_id].future.result(timeout=1)
-            scheduler.harvest_completed()
-        assert [call[0] for call in adapter.calls] == [legacy_id, newer_id]
-        assert queue.heads() == []
-        assert list(queue.media_dir.iterdir()) == []
     finally:
         queue.close()
 
@@ -362,253 +306,6 @@ def test_startup_cleanup_does_not_materialize_a_nonmatching_128_mib_payload(tmp_
 
 
 # SQLite only: child processes measure memory on the SQLite file (sqlite3, zeroblob, SQLite blob reads).
-def test_recovery_streams_an_exact_381320453_byte_v1_payload_and_survives_restart(tmp_path):
-    total_size = 381_320_453
-    baseline_rss = _outbound_import_rss()
-    prepared = _queue_subprocess(
-        """
-        import io, json, pickle, sqlite3, sys
-        from pathlib import Path
-        from efb_telegram_master.outbound import OutboundQueue
-        root, total = sys.argv[1], int(sys.argv[2])
-        sample_content = b"x" * 1024
-        body = pickle.dumps(((1, io.BytesIO(sample_content)), {}), protocol=5)
-        marker = b"B" + len(sample_content).to_bytes(4, "little") + sample_content
-        offset = body.index(marker)
-        content_length = total - 1 - offset - 5 - (len(body) - offset - len(marker))
-        assert content_length > 0
-        head = b"\x01" + body[:offset] + b"B" + content_length.to_bytes(4, "little")
-        # Keep the source pickle valid; recovery removes FRAME before unpickling.
-        head = head[:4] + (total - 1 - 11).to_bytes(8, "little") + head[12:]
-        tail = body[offset + len(marker):]
-        assert len(head) + content_length + len(tail) == total
-        queue = OutboundQueue(root)
-        queue.close()
-        connection = sqlite3.connect(str(Path(root) / OutboundQueue.filename))
-        connection.execute(
-            "INSERT INTO outbound_queue(priority, telegram_chat_id, operation, payload, created_at) "
-            "VALUES(0, 1, 'send_document', zeroblob(?), 0)", (total,)
-        )
-        row_id = connection.execute("SELECT last_insert_rowid()").fetchone()[0]
-        connection.execute(
-            "UPDATE outbound_queue SET payload = CAST(? || zeroblob(?) || ? AS BLOB) WHERE id = ?",
-            (head, content_length, tail, row_id),
-        )
-        stored_size = connection.execute(
-            "SELECT length(CAST(payload AS BLOB)) FROM outbound_queue WHERE id = ?", (row_id,)
-        ).fetchone()[0]
-        connection.commit()
-        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        connection.close()
-        print(json.dumps({"row_id": row_id, "stored_size": stored_size, "media_size": content_length}))
-        """,
-        tmp_path,
-        total_size,
-    )
-    assert prepared["stored_size"] == total_size
-
-    recovered = _queue_subprocess(
-        """
-        import json, resource, sys
-        import efb_telegram_master.outbound as outbound
-        from efb_telegram_master.outbound import OutboundQueue
-        requests = []
-        stages = {}
-        rss = lambda: resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        read_blob = outbound._SQLiteBlobReader.read
-        def measured_read(self, size=-1):
-            value = read_blob(self, size)
-            requests.append(len(value))
-            return value
-        outbound._SQLiteBlobReader.read = measured_read
-        queue = OutboundQueue(sys.argv[1])
-        stages["opened"] = rss()
-        stream = queue._stream_legacy_pickle
-        def measured_stream(source, **kwargs):
-            stages["before_stream"] = rss()
-            value = stream(source, **kwargs)
-            stages["after_stream"] = rss()
-            return value
-        queue._stream_legacy_pickle = measured_stream
-        load = outbound._LegacyRecoveryUnpickler.load
-        def measured_load(self):
-            stages["before_unpickle"] = rss()
-            value = load(self)
-            stages["after_unpickle"] = rss()
-            return value
-        outbound._LegacyRecoveryUnpickler.load = measured_load
-        queue.connection.set_trace_callback(
-            lambda sql: stages.setdefault("before_update", rss())
-            if sql.startswith("UPDATE outbound_queue SET payload") else None
-        )
-        row = queue.recover_legacy_media_payload(int(sys.argv[2]))
-        stages["after_update"] = rss()
-        args, _kwargs = queue.decode_payload(row.payload)
-        media = args[1]
-        media.seek(0)
-        first = media.read(1)
-        media.seek(-1, 2)
-        last = media.read(1)
-        size = media.seek(0, 2)
-        media.close()
-        print(json.dumps({
-            "payload_version": row.payload[0], "payload_size": len(row.payload),
-            "media_size": size, "first": first.hex(), "last": last.hex(),
-            "rss_kib": rss(), "stages": stages,
-            "helper_rss_kib": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,
-            "max_blob_read": max(requests),
-        }))
-        queue.close()
-        """,
-        tmp_path,
-        prepared["row_id"],
-    )
-    assert recovered["payload_version"] == 2
-    assert recovered["payload_size"] < 4096
-    assert recovered["media_size"] == prepared["media_size"]
-    assert recovered["first"] == recovered["last"] == "00"
-    assert recovered["max_blob_read"] <= 1024 * 1024
-    report = {"baseline_rss": baseline_rss, **recovered}
-    assert recovered["rss_kib"] - baseline_rss < 32 * 1024, report
-    assert recovered["helper_rss_kib"] - baseline_rss < 32 * 1024, report
-    assert all(value - baseline_rss < 32 * 1024 for value in recovered["stages"].values()), report
-
-    restarted = _queue_subprocess(
-        """
-        import asyncio, json, resource, sys
-        from concurrent.futures import ThreadPoolExecutor
-        from types import SimpleNamespace
-        import httpx
-        from telegram import Bot
-        from telegram.request import BaseRequest
-        from efb_telegram_master.outbound import (
-            OutboundQueue, OutboundQueueScheduler, SenderSelection, SenderSelectionResult,
-        )
-
-        class UploadSink(BaseRequest):
-            @property
-            def read_timeout(self):
-                return None
-            async def initialize(self):
-                pass
-            async def shutdown(self):
-                pass
-            async def do_request(self, url, method, request_data=None, **kwargs):
-                request = httpx.Request(method, url, data=request_data.json_parameters,
-                                        files=request_data.multipart_data)
-                self.uploaded = 0
-                self.largest_chunk = 0
-                for chunk in request.stream:
-                    self.uploaded += len(chunk)
-                    self.largest_chunk = max(self.largest_chunk, len(chunk))
-                return 200, json.dumps({"ok": True, "result": {
-                    "message_id": 1, "date": 0, "chat": {"id": 1, "type": "private"},
-                }}).encode()
-
-        sink = UploadSink()
-        bot = Bot("123:test", request=sink)
-        class Adapter:
-            def select_sender(self, row, now):
-                return SenderSelectionResult(selection=SenderSelection(bot, None))
-            def acquire_sender_limits(self, selection, chat_id):
-                return True
-            def execute_queued_call(self, row, args, kwargs, selection):
-                args = OutboundQueue.streaming_uploads(args)
-                kwargs = OutboundQueue.streaming_uploads(kwargs)
-                return asyncio.run(bot.send_document(*args, **kwargs))
-            def record_queued_success(self, *args):
-                return SimpleNamespace(kind="success")
-            def queued_aggregation_deadline(self, row):
-                return None
-            def materialize_queued_aggregation(self, row, selection):
-                return row
-
-        queue = OutboundQueue(sys.argv[1])
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            scheduler = OutboundQueueScheduler(queue, Adapter(), executor, worker_count=1)
-            scheduler.dispatch_once()
-            submitted = scheduler.in_flight[int(sys.argv[2])]
-            assert submitted.future.result(timeout=30).message_id == 1
-            scheduler.harvest_completed()
-            assert not scheduler.stopping
-            assert queue.heads() == []
-            assert list(queue.media_dir.iterdir()) == []
-            assert all(stream.closed for stream in submitted.closeables)
-        print(json.dumps({"uploaded": sink.uploaded, "largest_chunk": sink.largest_chunk,
-                          "rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}))
-        queue.close()
-        """,
-        tmp_path,
-        prepared["row_id"],
-    )
-    assert prepared["media_size"] < restarted["uploaded"] < prepared["media_size"] + 4096
-    assert restarted["largest_chunk"] <= 64 * 1024
-    assert restarted["rss_kib"] - baseline_rss < 32 * 1024, {"baseline_rss": baseline_rss, **restarted}
-
-
-# SQLite only: child processes measure memory on the SQLite file (sqlite3, zeroblob, SQLite blob reads).
-def test_oversized_legacy_opaque_bytes_are_retained_without_sidecar_leaks(tmp_path):
-    opaque_size = 32 * 1024 * 1024
-    baseline_rss = _outbound_import_rss()
-    prepared = _queue_subprocess(
-        """
-        import io, json, pickle, sqlite3, sys
-        from pathlib import Path
-        from efb_telegram_master.outbound import OutboundQueue
-        root, opaque_size = sys.argv[1], int(sys.argv[2])
-        queue = OutboundQueue(root)
-        payload = b"\\x01" + pickle.dumps(
-            ((1, io.BytesIO(b"small media")), {"opaque": b"x" * opaque_size}), protocol=5,
-        )
-        with queue.connection:
-            cursor = queue.connection.execute(
-                "INSERT INTO outbound_queue(priority,telegram_chat_id,operation,payload,created_at) "
-                "VALUES(0,1,'send_document',?,0)", (payload,),
-            )
-        print(json.dumps({"row_id": cursor.lastrowid, "stored_size": len(payload)}))
-        queue.close()
-        """,
-        tmp_path, opaque_size,
-    )
-    report = _queue_subprocess(
-        """
-        import json, resource, sys
-        import efb_telegram_master.outbound as outbound
-        from efb_telegram_master.outbound import OutboundQueue, OversizedQueuedPayloadError
-        requested = []
-        read_blob = outbound._SQLiteBlobReader.read
-        def measured_read(self, size=-1):
-            value = read_blob(self, size)
-            requested.append(len(value))
-            return value
-        outbound._SQLiteBlobReader.read = measured_read
-        queue = OutboundQueue(sys.argv[1])
-        queue.MAX_REPLAY_BYTES = 1024 * 1024
-        try:
-            queue.recover_legacy_media_payload(int(sys.argv[2]))
-        except OversizedQueuedPayloadError as error:
-            retained = "Row retained" in str(error)
-        else:
-            retained = False
-        with outbound._SQLiteBlobReader(queue.path, int(sys.argv[2])) as blob:
-            version = blob.read(1)[0]
-        print(json.dumps({
-            "retained": retained, "version": version,
-            "sidecars": [path.name for path in queue.media_dir.iterdir()],
-            "rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-            "max_blob_read": max(requested),
-        }))
-        queue.close()
-        """,
-        tmp_path, prepared["row_id"],
-    )
-    assert report["retained"] and report["version"] == 1
-    assert report["sidecars"] == []
-    assert report["max_blob_read"] <= 64 * 1024
-    assert report["rss_kib"] - baseline_rss < 16 * 1024, {"baseline_rss": baseline_rss, **report}
-
-
-# SQLite only: child processes measure memory on the SQLite file (sqlite3, zeroblob, SQLite blob reads).
 def test_startup_cleanup_retains_sidecars_for_oversized_matching_v2_payload(tmp_path):
     size = 128 * 1024 * 1024
     baseline_rss = _outbound_import_rss()
@@ -650,42 +347,3 @@ def test_startup_cleanup_retains_sidecars_for_oversized_matching_v2_payload(tmp_
     )
     assert report["sidecars"] == ["media-live.bin", "media-orphan.bin"]
     assert report["rss_kib"] - baseline_rss < 32 * 1024, {"baseline_rss": baseline_rss, **report}
-
-
-def test_interrupted_legacy_stream_rolls_back_and_reclaims_crash_sidecar(tmp_path, make_queue, queue_backend):
-    queue = make_queue(tmp_path)
-    payload = b"\x01" + pickle.dumps(((1, io.BytesIO(b"legacy media")), {}), protocol=5)
-    with queue.connection:
-        queue.connection.execute(
-            "INSERT INTO outbound_queue(priority,telegram_chat_id,operation,payload,created_at) "
-            "VALUES(0,1,'send_document',?,0)", (payload,),
-        )
-    row_id = queue.connection.execute("SELECT MAX(id) FROM outbound_queue").fetchone()[0]
-    queue.close()
-    result = subprocess.run([
-        sys.executable, "-c", textwrap.dedent("""
-            import json, os, sys
-            from efb_telegram_master.outbound import OutboundQueue
-            queue = OutboundQueue(sys.argv[1], database=json.loads(sys.argv[3]))
-            store = queue._store_media_stream
-            def interrupted(*args, **kwargs):
-                store(*args, **kwargs)
-                os._exit(17)
-            queue._store_media_stream = interrupted
-            queue.recover_legacy_media_payload(int(sys.argv[2]))
-        """), str(tmp_path), str(row_id), json.dumps(queue_backend),
-    ], check=False)
-    assert result.returncode == 17
-    assert len(list((tmp_path / "outbound-media").iterdir())) == 1
-    queue = make_queue(tmp_path)
-    try:
-        assert list(queue.media_dir.iterdir()) == []
-        assert queue.load_queued(row_id).payload == payload
-        row = queue.recover_legacy_media_payload(row_id)
-        args, kwargs = queue.decode_payload(row.payload)
-        try:
-            assert args[1].read() == b"legacy media"
-        finally:
-            queue.close_payload_resources(queue.payload_closeables(args, kwargs))
-    finally:
-        queue.close()

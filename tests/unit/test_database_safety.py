@@ -1,6 +1,5 @@
 """Offline database acceptance tests: real PostgreSQL, no Telegram credentials."""
 
-import io
 import json
 import os
 import pickle
@@ -729,9 +728,8 @@ def test_null_timestamp_order_is_consistent_across_backends(sqlite_source, postg
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "postgresql"])
-@pytest.mark.parametrize("legacy", [False, True])
 def test_real_log_reconciliation_preserves_message_fields_without_media_io(
-    sqlite_source, postgres_config, manager_factory, backend, legacy,
+    sqlite_source, postgres_config, manager_factory, backend,
 ):
     import logging
     from telegram import Chat, Message as TelegramMessage
@@ -755,8 +753,7 @@ def test_real_log_reconciliation_preserves_message_fields_without_media_io(
     message.reactions = {"👍": tuple(message.chat.members)}
     manager.add_or_update_message_log(message, SimpleNamespace(chat_id=123, message_id=101), sender_bot_id="aux-123")
     original = manager.get_msg_log(master_msg_id="123.101")
-    context = (b"\x01" + pickle.dumps((message, None), protocol=5) if legacy else
-               TelegramBotManager._encode_queued_log_context(QueuedDbLogContext(message, None)))
+    context = TelegramBotManager._encode_queued_log_context(QueuedDbLogContext(message, None))
     receipt = TelegramMessage(message_id=102, date=datetime(2020, 1, 1), chat=Chat(123, "private"), text=message.text)
     row = SimpleNamespace(
         id=1, log_context=context,
@@ -1435,64 +1432,6 @@ def test_postgresql_queue_delivers_holds_retargets_and_reconciles(tmp_path, post
         queue.close()
 
 
-def test_postgresql_queue_recovers_a_raw_legacy_inline_media_row(tmp_path, postgres_config, manager_factory):
-    manager_factory(tmp_path, postgres_config)
-    media = bytes(range(256)) * (3 * 4096 + 7)  # Just over 3 MiB, so the read spans several chunks.
-    legacy = b"\x01" + pickle.dumps(((QUEUE_CHAT, io.BytesIO(media)), {"caption": "c"}), protocol=5)
-    queue = _postgresql_queue(tmp_path, postgres_config)
-    try:
-        with queue.connection:
-            row_id = queue.connection.execute(
-                "INSERT INTO outbound_queue(priority,telegram_chat_id,operation,payload,created_at) "
-                "VALUES(0,?,'send_document',?,1234.5678901234567) RETURNING id", (QUEUE_CHAT, legacy),
-            ).fetchone()[0]
-        assert queue.queued_payload_version(row_id) == 1
-        row = queue.recover_legacy_media_payload(row_id)
-        args, kwargs = queue.decode_payload(row.payload)
-        try:
-            assert args[1].read() == media and kwargs == {"caption": "c"}
-        finally:
-            args[1].close()
-        assert queue.queued_payload_version(row_id) == 2
-    finally:
-        queue.close()
-    reopened = _postgresql_queue(tmp_path, postgres_config)  # The media sweep keeps the recovered sidecar.
-    try:
-        assert len(list(reopened.media_dir.iterdir())) == 1
-        reopened.delete(row_id)
-        assert list(reopened.media_dir.iterdir()) == []
-    finally:
-        reopened.close()
-
-
-def test_postgresql_payload_version_reads_under_the_queue_lock(tmp_path, postgres_config, manager_factory):
-    manager_factory(tmp_path, postgres_config)
-    queue = _postgresql_queue(tmp_path, postgres_config)
-    other_thread_took_lock = []
-
-    def try_lock():
-        acquired = queue._lock.acquire(blocking=False)
-        if acquired:
-            queue._lock.release()
-        other_thread_took_lock.append(acquired)
-
-    def opening_reader(reader, *args, original=OutboundQueue._payload_reader):
-        # The read shares the queue session, so another thread's transaction must wait for it.
-        attempt = threading.Thread(target=try_lock)
-        attempt.start()
-        attempt.join()
-        return original(reader, *args)
-
-    try:
-        row_id, _ = queue.enqueue_many([QueueRequest("send_message", (), {"chat_id": -7, "text": "x"})],
-                                       lambda _: _send_message)
-        with patch.object(OutboundQueue, "_payload_reader", opening_reader):
-            assert queue.queued_payload_version(row_id) == 2
-        assert other_thread_took_lock == [False]
-    finally:
-        queue.close()
-
-
 def test_postgresql_queue_has_one_owner_and_sends_an_interrupted_send_once_more(tmp_path, postgres_config, manager_factory):
     manager_factory(tmp_path, postgres_config)
     queue = _postgresql_queue(tmp_path / "first", postgres_config)
@@ -1575,7 +1514,10 @@ def _member(uid):
 
 def _build_every_queue_state(directory, external, now):
     """A queue as the current code writes it, plus the raw updates other versions leave behind."""
-    from efb_telegram_master.outbound import RequiredSenderUnavailableError
+    from efb_telegram_master.outbound import (
+        InvalidQueuedPayloadError,
+        RequiredSenderUnavailableError,
+    )
     from efb_telegram_master.queued_log import encode_aggregation
 
     key = ("slave", -2000, None)
@@ -1601,7 +1543,7 @@ def _build_every_queue_state(directory, external, now):
         queue.begin_delivery_attempt(row("uncertain", -1004), MOVE_ATTEMPT)
         queue.hold_uncertain_delivery(rows["uncertain"], TimeoutError("lost"))
         row("operator hold", -1005)
-        queue.hold_invalid_payload(row("invalid payload", -1006))
+        queue.hold_invalid_payload(row("invalid payload", -1006), InvalidQueuedPayloadError("unreadable"))
         queue.hold_failed_history(row("history failed", -1007), RuntimeError("rejected"))
         queue.hold_failed_history(row("history sender", -1017, _slave_id="__history__:slave"),
                                   RequiredSenderUnavailableError("gone"))
@@ -1638,11 +1580,7 @@ def _build_every_queue_state(directory, external, now):
             "send_document", (), {"chat_id": -3000, "document": b"sidecar media bytes", "caption": "v2"}))
         rows["external media"] = _enqueue(queue, QueueRequest(
             "send_document", (), {"chat_id": -3001, "document": external.as_uri()}, cleanup_files=(str(external),)))
-        legacy = b"\x01" + pickle.dumps(((-3002, io.BytesIO(b"legacy inline media")), {"caption": "v1"}), protocol=5)
         with queue.connection:
-            rows["legacy media"] = queue.connection.execute(
-                "INSERT INTO outbound_queue(priority,telegram_chat_id,operation,payload,created_at) "
-                "VALUES(0,-3002,'send_document',?,?)", (legacy, now)).lastrowid
             queue.connection.execute("UPDATE outbound_queue SET delivery_hold=? WHERE id=?",
                                      ("uncertain:operator_observed_delivery", rows["operator hold"]))
             queue.connection.execute("UPDATE outbound_queue SET delivery_hold='paused_by_newer_version' WHERE id=?",
@@ -1687,20 +1625,14 @@ def _observe_queue(queue, now):
 
 
 def _progress_moved_queue(queue, rows, now):
-    """Load every row, then drive each one through the same events; returns what happened.
-
-    Legacy media recovery names its new sidecar at random, so rows are compared before it.
-    """
+    """Load the media rows, then drive each row through the same events; returns what happened."""
     seen = [_observe_queue(queue, now), ("rows after loading", _queue_tables(queue))]
     member = _member("e")
     seen.append(("cancelled", queue.cancelled_source((member["origin_uid"], member["source_id"]))))
     seen.append(("history", queue.history_ownership_page(), sorted(queue.owned_history_entries(["history.1", "other"]))))
-    legacy = rows["legacy media"]
-    seen.append(("legacy version", queue.queued_payload_version(legacy)))
-    for name in ("legacy media", "sidecar media", "external media"):
-        row = queue.recover_legacy_media_payload(legacy) if name == "legacy media" else queue.load_queued(rows[name])
-        args, kwargs = queue.decode_payload(row.payload)
-        media = args[1] if name == "legacy media" else kwargs["document"]
+    for name in ("sidecar media", "external media"):
+        args, kwargs = queue.decode_payload(queue.load_queued(rows[name]).payload)
+        media = kwargs["document"]
         if isinstance(media, str):
             seen.append((name, media))
         else:
@@ -1708,7 +1640,6 @@ def _progress_moved_queue(queue, rows, now):
             seen.append((name, stream.read() if hasattr(stream, "read") else stream))
             for closeable in queue.payload_closeables(args, kwargs):
                 closeable.close()
-    seen.append(("legacy version", queue.queued_payload_version(legacy)))
     events = (
         ("begin", lambda row_id: queue.begin_delivery_attempt(row_id, MOVE_ATTEMPT)),
         ("complete", lambda row_id: queue.record_telegram_completion(row_id, b"\x01receipt")),
@@ -1779,7 +1710,6 @@ def test_moved_queue_loads_and_progresses_exactly_as_its_sqlite_copy(
     assert states[rows["in flight"]] == ("waiting", 0)  # Opening sends the interrupted send once more.
     assert states[rows["sent pending"]][0] == "sent_pending"
     assert len({state for state, _ in states.values()}) >= 6
-    assert ("legacy media", b"legacy inline media") in on_postgresql
     assert ("sidecar media", b"sidecar media bytes") in on_postgresql
     assert ("external media", external.as_uri()) in on_postgresql
     assert ("waiting", "delete", "ok") in on_postgresql and ("logical", "complete", "IllegalAggregationTransitionError") in on_postgresql
@@ -1797,6 +1727,33 @@ def _sqlite_queue(directory, rows=2):
     finally:
         queue.close()
     return directory
+
+
+def test_import_keeps_an_old_payload_whole_and_the_moved_queue_holds_it(tmp_path, postgres_config, manager_factory):
+    from tests.unit.test_outbound import DurableAdapter
+    from tests.unit.test_queue_format import (
+        OLD_PAYLOAD,
+        OLD_PAYLOAD_REASON,
+        insert_row,
+        send_all,
+    )
+
+    queue = OutboundQueue(tmp_path)
+    old = insert_row(queue, -1001, "send_document", OLD_PAYLOAD)
+    queue.close()
+    _sqlite_queue(tmp_path)
+    before = _sqlite_rows(tmp_path)
+    migrate_db.migrate(tmp_path, postgres_config, queue_only=True)
+    manager_factory(tmp_path, postgres_config)
+    queue, adapter = _postgresql_queue(tmp_path, postgres_config), DurableAdapter(reconcile=True)
+    try:
+        assert queue.connection.execute(f"SELECT {QUEUE_SELECT} FROM outbound_queue ORDER BY id").fetchall() == before
+        send_all(queue, adapter)
+        assert [call[0] for call in adapter.calls] == [row[0] for row in before if row[0] != old]
+        assert queue.connection.execute("SELECT id, payload, delivery_hold, hold_reason FROM outbound_queue").fetchall() == [
+            (old, OLD_PAYLOAD, "invalid_payload", OLD_PAYLOAD_REASON)]
+    finally:
+        queue.close()
 
 
 def _queue_tables_in(config):

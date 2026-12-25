@@ -61,11 +61,10 @@ then 60 seconds. A failed receipt is retained, never resent as a Telegram messag
 and never discarded just to reduce CPU. Restarting does not reset the delay.
 
 Durable log contexts store only the inputs needed for MsgLog, not group member
-caches, local file buffers, vendor data, or recursively quoted messages. Both
-historical format 1 and new format 2 are readable. Historical message restoration
-is log-only: it must not download, reopen or transcode attachments. Pending
-contexts are loaded one at a time; history preparation and resumed history work
-use batches of 32.
+caches, local file buffers, vendor data, or recursively quoted messages. Restoring
+a message from one is log-only: it must not download, reopen or transcode
+attachments. Pending contexts are loaded one at a time; history preparation and
+resumed history work use batches of 32.
 
 The scheduler waits for enqueue/completion events or the actual retry deadline,
 not four full queue scans per second. Automatic receipt recovery yields between
@@ -74,29 +73,23 @@ Fresh live completions still write their own receipt immediately.
 
 The encoded in-flight queue data budget is 128 MiB. New media is streamed into
 queue-owned sidecars; local Bot API `file://` media that ETM already owns can
-remain an external durable reference. Runtime payload-version checks and startup
-media inspection use incremental BLOB access. On SQLite, Python 3.11+ uses native
-`sqlite3.Connection.blobopen`; Python 3.10 uses an isolated helper process with a
-system SQLite library. The helper does not load a second SQLite library into the
-queue process, so closing its handles cannot release the queue's writer locks.
-On PostgreSQL the same reads fetch the payload with `substring()` in 1 MiB chunks on
-the queue's own session; the payload column is created with `STORAGE EXTERNAL`, so a
-chunk does not decompress the whole value, and no helper process is involved.
-If incremental access is unavailable, recovery fails rather than falling back to
-an unbounded payload read.
+remain an external durable reference. The size of a payload is checked in SQL
+before the payload is read.
 
-Oversized legacy v1 media is converted on demand before dispatch. The converter
-reads pickle opcodes incrementally and streams recognized inline `BytesIO` media
-to sidecars, preserving filenames and media metadata. Non-media values and log/
-receipt metadata must fit the encoded budget; oversized opaque data is retained
-for offline recovery. A reserved writer transaction (on PostgreSQL, a transaction
-that locks the row) protects the original row until the compact v2 replacement
-commits. This conversion is distinct from the
-first-start schema/index upgrade; startup does not bulk-rewrite every v1 row.
+The queue reads only payload version 2. Until September 2026 rows had version 1,
+with the bytes of their files inside the payload. When the turn of such a row
+comes, it is held with `delivery_hold='invalid_payload'`, and its `hold_reason`
+names the version; one over 128 MiB only stays `queued`, with no hold and no reason,
+like any oversized row. It is never sent or removed by the bot, and later rows go out.
+The queue move copies the row unchanged and the moved queue holds it. To have the
+messages sent, let the version that wrote them empty its queue before the upgrade;
+`clear_unsendable` removes held ones. A row of that time that was delivered but is
+not yet in the message log (`sent_pending`, log context format 1) also stays; it
+is not sent again, and each try to log it writes a warning with the row's number.
 
-Oversized non-v1 queued rows are quarantined. Payloads that fail decoding are
+Oversized queued rows are quarantined. Payloads that fail decoding are
 retained with `delivery_hold='invalid_payload'`; later runnable rows, including
-those for the same destination, can continue. Failed preparation or conversion
+those for the same destination, can continue. Failed preparation
 removes only newly created sidecars, preserving preexisting media and external
 files. Partial decode failure closes handles already opened. Oversized
 sent-pending reconciliation state fails closed because it contains the durable
@@ -106,8 +99,7 @@ blindly.
 The encoded budget is not a total-process RSS limit: ordinary dispatch still
 materializes size-checked payloads, and decoded objects, upstream caches and
 media conversion add allocations. The offline migration backup/digest routines
-also read queue rows directly; runtime incremental recovery is not a streaming
-contract for those separate routines. During a memory incident, stop the bot and
+also read queue rows directly, whatever their size. During a memory incident, stop the bot and
 automatic restarts before diagnosis, keeping both databases, any SQLite WAL files
 and `outbound-media/` intact.
 
@@ -140,10 +132,9 @@ slave chat ID contains one cannot be queued on PostgreSQL: its enqueue fails wit
 `Unable to commit queued Telegram call.` The queue move refuses a queue row, in any
 text column, that contains one and names the row (see below).
 
-Startup inspects payload markers incrementally and skips known v1 payloads.
-An unknown payload version, or any live v2 payload exceeding the inspection
-budget or failing to decode, disables orphan cleanup to preserve potentially
-referenced files. Otherwise, unreferenced queue-owned sidecars are removed.
+At startup, a payload above 1 MiB (`MAX_INSPECT_BYTES`), of another version or
+failing to decode disables orphan cleanup to preserve potentially referenced files.
+Otherwise, unreferenced queue-owned sidecars are removed.
 Missing media referenced by a valid inspected row fails queue startup instead
 of silently discarding the row.
 
@@ -457,7 +448,7 @@ schema. Coverage includes forced process death before and after commit, active
 WAL, old archive preservation, divergent recovery, missing historical columns,
 next-ID allocation, pool reuse across short-lived threads, new/reply/edit/reaction
 message logs, history backfill persistence, incremental import verification,
-scheduler byte checks, incremental legacy-media recovery, startup BLOB inspection,
+scheduler byte checks, rows in the old payload format, startup payload inspection,
 retry deadlines across restarts, the queue move (every row state, receipts, holds,
 cancellations, old column sets, refused sources, a changed source, a crash after the
 commit, an upgrade install refused until moved) and the single queue owner. These are database/queue tests, not a claim

@@ -102,27 +102,16 @@ their presence is not evidence that they ran successfully for a release.
 
 ## Queue recovery and memory boundary
 
-[`_SQLiteBlobReader`](../efb_telegram_master/outbound.py) supplies incremental
-payload access for version checks, startup inspection and legacy-media recovery.
-Python 3.11+ uses native `blobopen`. Python 3.10 runs the system SQLite reader in
-an isolated helper process, preserving the queue process's writer locks when the
-helper closes its handles. Unavailable incremental access fails closed.
-On PostgreSQL `_PostgresqlBlobReader` offers the same interface with `substring()` in
-1 MiB chunks on the queue's own session; the payload column is `STORAGE EXTERNAL`, so a
-chunk does not decompress the whole value.
-
-`OutboundQueue._stream_legacy_pickle` streams recognized inline `BytesIO` media
-to sidecars while bounding the retained non-media pickle and accounting for log/
-receipt metadata. `recover_legacy_media_payload` holds a reserved writer
-transaction (on PostgreSQL a row lock) until the compact replacement commits. Filenames, MIME metadata and
-aliased media references survive conversion. Oversized opaque data is retained;
-this is not a blanket conversion of arbitrary bytes into attachments.
+[`OutboundQueue`](../efb_telegram_master/outbound.py) checks the size of a stored
+payload in SQL before it reads the payload, for dispatch, the startup inspection and
+the removal of a row. It decodes payload version 2 only; an oversized row or one
+of another version is retained.
 
 Preparation and enqueue failures clean up newly created sidecars only. Partial
 decode failure closes opened handles. Invalid payloads receive a durable
 `invalid_payload` hold instead of being discarded, allowing later runnable rows
-to proceed. Startup skips known v1 payloads after reading their markers. An
-unknown version, or an oversized or corrupt v2 payload, disables orphan deletion.
+to proceed. A payload of another version, or an oversized or corrupt one, disables
+orphan deletion at startup.
 A lifetime `.outbound-queue.lock` excludes another queue owner from the same data
 directory. Preparation and publication also hold the instance lock so shutdown
 cannot release ownership while an unpublished sidecar is still being created.
@@ -132,19 +121,18 @@ from another directory or host, and `hold_send` and the queue move take the same
 queue does not reconnect: when its session ends, queue calls fail and the outbound worker
 stops until ETM restarts, with every row retained.
 
-[`test_restart_memory.py`](../tests/unit/test_restart_memory.py) covers incremental
-recovery, startup inspection, oversized opaque-data retention and interrupted
-conversion. [`test_outbound.py`](../tests/unit/test_outbound.py) covers partial
-preparation/decode cleanup, pickle aliases, filename/MIME preservation and a
-competing writer remaining blocked until the recovery transaction commits.
+[`test_restart_memory.py`](../tests/unit/test_restart_memory.py) covers startup
+inspection and oversized-data retention. [`test_queue_format.py`](../tests/unit/test_queue_format.py)
+covers rows in the old payload format and rows written by an earlier version.
+[`test_outbound.py`](../tests/unit/test_outbound.py) covers partial
+preparation/decode cleanup.
 These are regression sources, not a report that final exact-revision CI passed.
 
 The 128 MiB limit bounds encoded queue data, not total RSS. Ordinary dispatch
 materializes size-checked payloads and decoding adds allocations. Offline
-`migrate_db._backup_queue` and `_queue_digest` still read queue rows directly;
-they do not use the runtime incremental legacy converter. Their external-media
-file copies and hashes are streamed, but this does not establish bounded memory
-for arbitrary inline queue BLOBs during offline migration.
+`migrate_db._backup_queue` and `_queue_digest` read queue rows directly, without
+that limit. Their external-media file copies and hashes are streamed, but this does
+not establish bounded memory for arbitrary queue BLOBs during offline migration.
 
 ## Running verification
 
