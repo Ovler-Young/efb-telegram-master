@@ -51,7 +51,7 @@ from .aggregate import (
     AggregatePayload, MemberEvent, MemberStatus, SourceMember, apply_member_event, member_identity, member_message,
     shown_media,
 )
-from .queued_log import MESSAGE_PART_VENDOR_KEY, message_part
+from .queued_log import MESSAGE_PART_VENDOR_KEY, REPLY_TO_VENDOR_KEY, message_part, reply_to
 from .utils import TelegramChatID, EFBChannelChatIDStr, TgChatMsgIDStr, message_id_to_str, \
     chat_id_to_str, OldMsgID, chat_id_str_to_id, TelegramMessageID, TelegramTopicID, message_id_str_to_id, quote_text_key
 
@@ -126,6 +126,7 @@ PickledDict = TypedDict('PickledDict', {
     "attributes": MessageAttribute,
     "commands": MessageCommands,
     "message_part": Dict[str, Any],
+    "reply_to": str,
     "substitutions": Dict[Tuple[int, int], EFBChannelChatIDStr],
     "reactions": Dict[ReactionName, Collection[EFBChannelChatIDStr]]
 }, total=False)
@@ -137,6 +138,7 @@ Dict entries for ``pickle`` field of ``msglog`` log.
 - ``attributes``
 - ``commands``
 - ``message_part``: which part of a split message this is
+- ``reply_to``: ``slave_message_id`` of the message this one quotes in its text, in the same slave chat
 - ``substitutions``: ``Dict[Tuple[int, int], SlaveChatID]``
 - ``reactions``: ``Dict[str, Collection[SlaveChatID]]``
 """
@@ -308,6 +310,8 @@ class MsgLog(BaseModel):
                 msg.commands = misc_data['commands']
             if 'message_part' in misc_data:
                 msg.vendor_specific = {MESSAGE_PART_VENDOR_KEY: misc_data['message_part']}
+            if 'reply_to' in misc_data:
+                msg.vendor_specific = {**(msg.vendor_specific or {}), REPLY_TO_VENDOR_KEY: misc_data['reply_to']}
             if 'substitutions' in misc_data:
                 subs = Substitutions({})
                 for sk, sv in misc_data['substitutions'].items():
@@ -861,6 +865,9 @@ class DatabaseManager:
         part = message_part(message)
         if part:
             data['message_part'] = part
+        answered = reply_to(message)
+        if answered:
+            data['reply_to'] = answered
         if message.reactions:
             data['reactions'] = {
                 k: tuple(chat_id_to_str(chat=i) for i in v)

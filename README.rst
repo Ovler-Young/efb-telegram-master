@@ -1062,6 +1062,11 @@ Development notes (CI and tooling)
   ``msg.vendor_specific["blueset.telegram.message_part"]``. ETM then sends them
   as one Telegram message with the pictures in their places. See
   ``docs/text-aggregation.md``.
+- **Replies that quote in their text**: a slave channel that writes the quoted
+  message into the text of a reply may set
+  ``msg.vendor_specific["blueset.telegram.reply_to"]`` to the ``uid`` of that
+  message in the same chat. ETM only keeps it in the message log, for programs
+  that read the log. With ``msg.target``, Telegram would show the reply twice.
 - **Pictures in a row**: a slave channel may set
   ``msg.vendor_specific["blueset.telegram.sent_time"]`` to the Unix time at
   which a message was sent in its app. Pictures and GIFs that one sender posts
