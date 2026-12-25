@@ -1,9 +1,11 @@
+import datetime
+from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
-from telegram import Update
+from telegram import Chat, Message as TelegramMessage, Update
 from telegram.error import BadRequest
 
 from ehforwarderbot import Message
@@ -37,6 +39,14 @@ def _build_slave_message(slave, chat=None, author=None):
     msg.author = author
     msg.text = "topic group text"
     return msg
+
+
+def _receive(channel, update, while_waiting=lambda: None):
+    """Put a message from Telegram into the queue and hand it on, as the worker does."""
+    with patch.object(channel.master_messages, "message_queue", Queue()) as waiting:
+        channel.master_messages.enqueue_message(update, None)
+        while_waiting()
+        channel.master_messages.msg(*waiting.get_nowait())
 
 
 def test_topic_assoc_crud(channel, slave):
@@ -138,7 +148,7 @@ def test_master_message_routes_forum_thread_to_slave(channel, slave):
     update = Update(update_id=1, message=message)
 
     with patch.object(channel.master_messages, "process_telegram_message") as process_telegram_message:
-        channel.master_messages.msg(update, None)
+        _receive(channel, update)
 
     process_telegram_message.assert_called_once()
     args = process_telegram_message.call_args.args
@@ -163,7 +173,7 @@ def test_master_message_ignores_forum_topic_auto_reply_without_mutating_message(
     update = Update(update_id=3, message=message)
 
     with patch.object(channel.master_messages, "process_telegram_message") as process_telegram_message:
-        channel.master_messages.msg(update, None)
+        _receive(channel, update)
 
     process_telegram_message.assert_called_once()
     kwargs = process_telegram_message.call_args.kwargs
@@ -201,10 +211,52 @@ def test_master_message_ignores_unknown_forum_thread(channel, slave):
     update = Update(update_id=2, message=message)
 
     with patch.object(channel.master_messages, "process_telegram_message") as process_telegram_message:
-        channel.master_messages.msg(update, None)
+        _receive(channel, update)
 
     process_telegram_message.assert_not_called()
     channel.db.remove_topic_assoc(slave_uid=other_slave_uid)
+
+
+@pytest.mark.parametrize("topics, later, thread_id, kind, expected", [
+    pytest.param([11, 12], None, None, "new", None, id="main-topic-all-chats-in-topics"),
+    pytest.param([11], None, None, "new", None, id="main-topic-one-chat-in-its-topic"),
+    pytest.param([None], None, None, "new", (0, False), id="main-topic-one-chat-without-topic"),
+    pytest.param([11, 12], None, 12, "edit", (0, True), id="edit-goes-where-the-message-went"),
+    pytest.param([11, 12], [12, 11], 11, "new", (0, False), id="topics-swapped-while-waiting"),
+    pytest.param([None, None], [None, 12], 13, "reply", (0, False), id="first-topic-made-while-waiting"),
+])
+def test_forum_message_goes_to_the_chat_known_on_arrival(channel, slave, topics, later, thread_id, kind, expected):
+    """``topics`` are those of the linked chats; the message replied to or edited is logged for the first of them."""
+    forum_chat_id = TelegramChatID(-100500006)
+    master_uid = utils.chat_id_to_str(channel.channel_id, ChatID(str(forum_chat_id)))
+    slave_uids = [utils.chat_id_to_str(chat=chat) for chat in (slave.chat_with_alias, slave.chat_without_alias)]
+
+    def link(threads):
+        channel.db.remove_chat_assoc(master_uid=master_uid)
+        for slave_uid, thread in zip(slave_uids, threads):
+            channel.db.add_chat_assoc(master_uid, slave_uid, multiple_slave=True)
+            if thread:
+                channel.db.add_topic_assoc(forum_chat_id, TelegramTopicID(thread), slave_uid)
+
+    def message(message_id, **kwargs):
+        return TelegramMessage(message_id, datetime.datetime.now(datetime.timezone.utc),
+                               Chat(forum_chat_id, "supergroup", is_forum=True), text="text",
+                               message_thread_id=thread_id, **kwargs)
+
+    received = message(2, reply_to_message=message(1) if kind == "reply" else None)
+    update = Update(4, **{"edited_message" if kind == "edit" else "message": received})
+    logged = Mock(slave_origin_uid=slave_uids[0], aggregate=None, source_member=None)
+    link(topics)
+    try:
+        with patch.object(channel.db, "get_msg_log", return_value=logged), \
+             patch.object(channel.master_messages, "process_telegram_message") as process_telegram_message:
+            _receive(channel, update, while_waiting=lambda: later and link(later))
+    finally:
+        channel.db.remove_chat_assoc(master_uid=master_uid)
+
+    handed_on = [(slave_uids.index(call.args[2]), call.kwargs["quote"])
+                 for call in process_telegram_message.call_args_list]
+    assert handed_on == ([expected] if expected else [])
 
 
 TOPIC_EMOJI_CASES = [

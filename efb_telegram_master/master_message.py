@@ -248,30 +248,11 @@ class MasterMessageProcessor(LocaleMixin):
                         quote = False
                         return
 
-        if destination is None:
-            if message.chat.is_forum:
-                topic_destinations = self.db.get_topic_slaves(topic_chat_id=TelegramChatID(message.chat.id))
-                thread_id = message.message_thread_id
-                if thread_id and topic_destinations:
-                    for (dest, topic_id) in topic_destinations:
-                         if topic_id == thread_id:
-                             self.logger.debug("[%s] Chat %s is singly-linked to %s in topic %s", mid, message.chat, dest, topic_id)
-                             destination = dest
-                             reply_to_message = message.reply_to_message
-                             quote = (
-                                 reply_to_message is not None
-                                 and reply_to_message.message_id != reply_to_message.message_thread_id
-                             )
-                             break
-                    if destination is None:
-                        self.logger.debug("[%s] Ignored message as it's a topic which wasn't created by this bot", mid)
-                        return
-                else:
-                    self.logger.debug("[%s] Chat %s is a forum, but no thread ID is found.", mid, message.chat)
-                    destinations = get_linked_slave_chats()
-                    if topic_destinations is not None and len(destinations) == len(topic_destinations):
-                        self.logger.debug("[%s] Chat %s is a forum, and all destinations are in topics. The new message is not in any topic, so ignore it.", mid, message.chat)
-                        return
+        if destination is None and message.chat.is_forum:
+            topic_destinations = self.db.get_topic_slaves(topic_chat_id=TelegramChatID(message.chat.id))
+            if topic_destinations is not None and len(get_linked_slave_chats()) == len(topic_destinations):
+                self.logger.debug("[%s] Chat %s is a forum, and all destinations are in topics. The new message is not in any topic, so ignore it.", mid, message.chat)
+                return
 
         if destination is None:  # not singly linked
             quote = False
