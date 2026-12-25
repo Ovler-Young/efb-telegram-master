@@ -1536,6 +1536,33 @@ def test_a_message_delivered_again_after_a_restart_is_sent_once(runtime, make_qu
     assert len(manager.transport.calls) == 2
 
 
+@pytest.mark.parametrize("logged_after, new", [
+    (datetime.timedelta(days=-250), True),  # the row is of an older message with this ID
+    (datetime.timedelta(seconds=2), False),
+    (datetime.timedelta(seconds=-2), False),  # the clock here is behind the one of the remote chat
+])
+@pytest.mark.parametrize("send", [send_picture, send_sticker, send_private_text])
+def test_only_a_message_sent_long_after_the_logged_one_with_its_id_is_new(runtime, make_queue, send, logged_after, new):
+    manager = runtime
+    sent = datetime.datetime.now() - datetime.timedelta(days=5)
+    send(manager, processor(manager), "one")
+    drain(manager)
+    MsgLog.update(time=sent + logged_after).execute()
+    for _ in range(2):
+        restart(manager, make_queue=make_queue)
+        handler = processor(manager)
+
+        def send_dated(message, send_message=handler.send_message):
+            message.vendor_specific = {**(message.vendor_specific or {}),
+                                       SlaveMessageProcessor.SENT_TIME_VENDOR_KEY: int(sent.timestamp())}
+            send_message(message)
+
+        handler.send_message = send_dated
+        send(manager, handler, "one")
+        drain(manager)
+    assert len(manager.transport.calls) == (2 if new else 1)
+
+
 @pytest.mark.parametrize("state", ["sent", "queued"])
 def test_a_repeated_picture_delivered_again_after_a_restart_stays_one_line(runtime, make_queue, state):
     manager = runtime

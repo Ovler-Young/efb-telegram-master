@@ -1049,7 +1049,9 @@ Development notes (CI and tooling)
   ``msg.vendor_specific["blueset.telegram.sent_time"]`` to the Unix time at
   which a message was sent in its app. Pictures and GIFs that one sender posts
   at most 15 seconds apart then share one Telegram message. See
-  ``docs/text-aggregation.md``.
+  ``docs/text-aggregation.md``. ETM also takes a message for a new one if
+  it was sent more than a day after the logged message with the same ``uid``.
+  A message that is delivered again must therefore keep its time.
 - **Sticker pictures from slave channels**: a slave channel may set
   ``msg.vendor_specific["blueset.telegram.qq_sticker"] = True`` on a
   ``MsgType.Image`` or ``MsgType.Animation`` message without text that the

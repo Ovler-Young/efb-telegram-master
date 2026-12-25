@@ -3,7 +3,9 @@
 import contextlib
 import datetime
 import os
+import pickle
 import re
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -575,6 +577,28 @@ def test_new_private_pictures_with_the_ids_of_old_ones_are_sent(runtime, chat):
     drain(runtime)
     assert [re.sub("Alice: <code>.*?</code>(?:<br/>)?", "HEADER ", message) for message in visible(chat)] == [
         "<tg-collage>[a.png][b.png]</tg-collage>", "[message removed][c.png]<br/>HEADER [d.png]"]
+
+
+def test_a_picture_with_the_id_of_one_in_a_much_older_message_is_sent_once(runtime, chat):
+    def from_a_friend(message):
+        message.chat = PrivateChat(module_id="tests.source", uid="alice", name="Alice")
+        message.author = message.chat.other
+
+    slave_messages = processor(runtime)
+    for uid, at in (("a", 0), ("b", 1)):
+        post(slave_messages, uid, at, adapt=from_a_friend)
+        drain(runtime)
+    row = MsgLog.get()
+    saved = row._misc()
+    for child in saved["aggregate"]["children"]:
+        child["received_time"] -= datetime.timedelta(days=250)
+    row.pickle = pickle.dumps(saved)
+    row.save(only=[MsgLog.pickle])
+    now = int(time.time()) - 1000
+    for _ in range(2):  # The same message comes once more.
+        post(slave_messages, "b", now, "c.png", adapt=from_a_friend)
+        drain(runtime)
+    assert visible(chat) == ["<tg-collage>[a.png][b.png]</tg-collage>", "photo c.png: Alice:\n🖼️"]
 
 
 def test_a_photo_with_a_text_shows_that_it_was_removed(runtime, chat):
