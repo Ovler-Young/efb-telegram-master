@@ -331,7 +331,7 @@ def test_video_copy_missing_fetches_with_owner_but_sends_normally(history, auxil
     try:
         queue = manager._outbound_queue
         original = queue.heads()[0]
-        assert original.required_sender_bot_id is None
+        assert original.required_sender_bot_id == ('aux-7' if auxiliary else '__main__')
         assert queue.decode_payload_raw(original.payload)[1][HISTORY_REPLAY_KEY]['entry_ids'] == [target.id]
         scheduler.dispatch_once()
         finish_attempt(executor, scheduler)
@@ -358,7 +358,7 @@ def test_edited_video_replay_copies_the_latest_alternate_message(history):
     assert op == 'copy_message'
     assert (kwargs['from_chat_id'], kwargs['message_id']) == (-1009, 88)
     assert kwargs[HISTORY_REPLAY_KEY]['source_sender_bot_id'] == 'aux-7'
-    assert '_required_sender_bot_id' not in kwargs
+    assert kwargs['_required_sender_bot_id'] == 'aux-7'
 
 
 def test_unavailable_original_sender_never_reuses_its_file_id_with_main_bot(history, make_queue):

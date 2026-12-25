@@ -502,6 +502,7 @@ def test_process_pending_history_migrations_transfers_entries_to_durable_queue_b
                 "from_chat_id": 10,
                 "message_id": 22,
                 "disable_notification": True,
+                "_required_sender_bot_id": "__main__",
             },
             history_entry_ids=[3], history_keys=["legacy:3"],
         ),
