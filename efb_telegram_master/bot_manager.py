@@ -85,7 +85,7 @@ from .ptb_compat import Filters
 from .qq_sticker import MAKING_SECONDS, PENDING_PREFIX, STICKER_KEY
 from .rate_limiter import SlidingWindowRateLimiter
 from .transfer_timeout import media_size, parse_transfer_min_mbps, transfer_timeout
-from .utils import TELEGRAM_READS_VIDEO, TgChatMsgIDStr, video_details
+from .utils import TELEGRAM_READS_VIDEO, TgChatMsgIDStr, message_id_to_str, video_details
 
 
 BotChatKey: TypeAlias = Tuple[Optional[str], int]
@@ -3143,6 +3143,30 @@ class TelegramBotManager(LocaleMixin):
                 shutdown_done = getattr(self, "_shutdown_complete_event", None)
                 if shutdown_done is not None and not shutdown_done.is_set():
                     shutdown_done.set()
+
+    def stop_updates(self) -> None:
+        """Take no more updates from Telegram, and let the handlers finish those already taken, for 30 s at most."""
+        updater = self.application.updater
+        if updater is None or not updater.running:
+            return
+        queue = self.application.update_queue
+
+        async def finish_updates() -> None:
+            await updater.stop()
+            try:
+                await asyncio.wait_for(queue.join(), timeout=30)
+            except asyncio.TimeoutError:
+                left = []
+                while not queue.empty():
+                    left.append(message_id_to_str(update=cast(Update, queue.get_nowait())))
+                    queue.task_done()
+                self.logger.warning("A command held up the stop; these messages from Telegram were not handled: %s",
+                                    ", ".join(left))
+
+        try:
+            self._runtime.call(finish_updates(), timeout=60)
+        except Exception as exc:
+            self.logger.warning("Updates from Telegram did not stop cleanly: %r", exc)
 
     def graceful_stop(self):
         """Gracefully stop the bot"""

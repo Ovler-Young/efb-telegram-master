@@ -802,8 +802,13 @@ class TelegramChannel(MasterChannel):
     def stop_polling(self):
         if getattr(self, "_stop_polling_called", False):
             return
-        self._stop_polling_called = True
         self.logger.debug("Gracefully stopping %s (%s).", self.channel_name, self.channel_id)
+        # This can take minutes, so messages from the slaves are still taken and sent meanwhile.
+        self.bot_manager.stop_updates()
+        self.master_messages.stop_worker()
+        if getattr(self, "_stop_polling_called", False):
+            return  # Another stop signal came meanwhile and did the rest.
+        self._stop_polling_called = True
         self.rpc_utilities.shutdown()
         self.custom_emoji_creator.stop()
         self.qq_stickers.stop()
@@ -812,7 +817,6 @@ class TelegramChannel(MasterChannel):
         self.chat_binding.title_sync_worker.shutdown(wait=False, cancel_futures=True)
         self.slave_messages.send_all_parts()
         self.bot_manager.graceful_stop()
-        self.master_messages.stop_worker()
         self.db.stop_worker()
         self.logger.debug("%s (%s) gracefully stopped.", self.channel_name, self.channel_id)
 
