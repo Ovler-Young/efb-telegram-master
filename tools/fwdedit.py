@@ -164,6 +164,9 @@ class ForwardEdit(Middleware):
         if any(text in (message.text or "") for text in FAILED):
             self.faults.append("a failure text")
         self.total = part.get("total")
+        # As ETM does for a message it sends: its cached chat knows only who has written since EFB started.
+        message.chat = slaves.chat_manager.update_chat_obj(message.chat)
+        message.author = slaves.chat_manager.get_or_enrol_member(message.chat, message.author)
         member = slaves._part_member(slaves._with_smaller_picture(message), "", received_time=old["received_time"],
                                      source_time=slaves._source_time(message))
         return {**member, "display_prefix": old["display_prefix"], "author_name": old["author_name"]}

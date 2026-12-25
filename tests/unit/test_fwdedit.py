@@ -29,6 +29,7 @@ from efb_telegram_master.aggregate import (
     make_aggregate,
     make_source_member,
 )
+from efb_telegram_master.chat_object_cache import ChatObjectCacheManager
 from efb_telegram_master.custom_emoji import UserEmoji
 from efb_telegram_master.db import DatabaseManager, MsgLog, MsgLogMember
 from efb_telegram_master.message import ETMMsg
@@ -78,10 +79,15 @@ SENT_TEXT = "2026-01-02 11:04:05"  # In the time zone that ETM shows.
 APPLIED, NOT_APPLIED = (1, 1), (0, 2)  # Lost answers, then lost requests: Telegram has made the edit or not.
 
 
+def group():
+    """The QQ group as the plugin gives it: without its members."""
+    return GroupChat(channel=MagicMock(spec=SlaveChannel, channel_id="milkice.qq", channel_name="QQ",
+                                       channel_emoji="Q"), uid="group_7", name="Group")
+
+
 def message(uid, content, author="Ann", **fields):
     """A message in the QQ group: a text, or the file with this name."""
-    chat = GroupChat(channel=MagicMock(spec=SlaveChannel, channel_id="milkice.qq", channel_name="QQ",
-                                       channel_emoji="Q"), uid="group_7", name="Group")
+    chat = group()
     result = Message(uid=uid, chat=chat, author=chat.add_member(name=author, uid=author), type=MsgType.Text,
                      text=content, deliver_to=coordinator.master, **fields)
     if content.endswith((".png", ".mp4")):
@@ -257,9 +263,12 @@ def bridge(tmp_path, monkeypatch, queue_backend, make_queue, request):
     channel.send_message = passed.append
     qq = QQ()
     monkeypatch.setattr(coordinator, "master", channel, raising=False)
-    monkeypatch.setattr(coordinator, "slaves", {"milkice.qq": SimpleNamespace(QQClient=qq)})
+    slave = SimpleNamespace(QQClient=qq, get_chats=lambda: [group()])
+    monkeypatch.setattr(coordinator, "slaves", {"milkice.qq": slave})
     monkeypatch.setattr(coordinator, "middlewares", [])
     store_messages(manager, telegram)
+    # EFB has started since: ETM's cache has the group, but nobody has written in it yet.
+    channel.chat_manager = channel.slave_messages.chat_manager = ChatObjectCacheManager(channel)
 
     def start():
         coordinator.middlewares[:] = [fwdedit.ForwardEdit()]
