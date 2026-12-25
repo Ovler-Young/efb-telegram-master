@@ -90,6 +90,8 @@ class SlaveMessageProcessor(LocaleMixin):
     REACTION_DB_WAIT_INTERVAL = 0.05
     SOURCE_TIME_VENDOR_KEY = "blueset.telegram.source_time"
     SENT_TIME_VENDOR_KEY = "blueset.telegram.sent_time"
+    REUSED_ID_AGE = datetime.timedelta(days=1)
+    """A message sent this long after the log got one with its ID is another one. Clocks and time zones differ by less."""
     PICTURE_FILL_VENDOR_KEY = "qqimg_fill"
     """Set by the QQ image middleware on a picture that was missing when its message was sent."""
     LOW_FILE_BYTES = 100_000_000
@@ -150,13 +152,13 @@ class SlaveMessageProcessor(LocaleMixin):
     def _join_run(self, aggregation, key, msg: Message, msg_template: str, digest: bytes | None, silent: bool) -> bool:
         """Add the picture to the message with the pictures its sender posted just before, if there is one.
 
-        The user's own private picture with the ID of an older one is saved as the newer of the two, also on its own.
+        A private picture with the ID of an older message is saved as the newer of the two, also on its own.
         """
         sent_time = self._run_time(msg)
         if sent_time is None or not msg.file:
             return False
         if not aggregation.in_run(key, str(utils.chat_id_to_str(chat=msg.author)), sent_time):
-            older = isinstance(msg.author, SelfChatMember) and self.db.resolve_source_member(
+            older = isinstance(msg.chat, PrivateChat) and self.db.resolve_source_member(
                 key[0], str(msg.uid), str(key[1]), key[2])
             if not older or not older[1]:
                 return False
@@ -191,6 +193,7 @@ class SlaveMessageProcessor(LocaleMixin):
 
         Its ID alone does not tell: the articles of one WeChat push share an ID, QQ reuses the IDs
         of private messages, and messages sent from Telegram are logged as well.
+        A message delivered again keeps the time at which it was sent, so it is never much newer than its log.
         A message with buttons is always new: the requests to join a QQ group share an ID, and two
         of them can have the same text.
         Outside private chats, a shop sticker is known by its ID: it can come as a picture first and as its name later.
@@ -202,10 +205,14 @@ class SlaveMessageProcessor(LocaleMixin):
                     and isinstance(msg.chat, PrivateChat) and isinstance(msg.author, SelfChatMember))
         any_content = shop_sticker.VENDOR_KEY in (msg.vendor_specific or {}) and not isinstance(msg.chat, PrivateChat)
         digest = self._file_digest(msg) if own_part else None
+        sent_time = (msg.vendor_specific or {}).get(self.SENT_TIME_VENDOR_KEY)
+        oldest = (datetime.datetime.min if sent_time is None
+                  else datetime.datetime.fromtimestamp(sent_time) - self.REUSED_ID_AGE)
 
         def in_container(row) -> bool:
-            return not own_part or any(
-                member_identity(child) == key and member_message(child).text == msg.text and child.get("digest") == digest
+            return any(
+                member_identity(child) == key and child["received_time"] >= oldest and (not own_part or (
+                    member_message(child).text == msg.text and child.get("digest") == digest))
                 for child in row.aggregate["children"])
 
         def source_type(row) -> str:
@@ -213,7 +220,8 @@ class SlaveMessageProcessor(LocaleMixin):
             return MsgType.Text.name if row.media_type == TGMsgType.VideoSticker.value and row.text else row.msg_type
 
         return not msg.commands and any(
-            in_container(row) if row.aggregate else (row.sent_to == msg.deliver_to.channel_id and (
+            in_container(row) if row.aggregate else (
+                row.sent_to == msg.deliver_to.channel_id and (row.time or datetime.datetime.min) >= oldest and (
                 any_content or content(source_type(row), row.text, row._misc().get("attributes"))
                 == content(msg.type.name, msg.text, msg.attributes)))
             for row in self.db.get_source_message_logs(*key))
@@ -577,7 +585,7 @@ class SlaveMessageProcessor(LocaleMixin):
             collected.digest = member.get("digest")
 
     def _new_part(self, key: tuple[str, int, str | None], msg: Message, msg_template: str) -> SourceMember:
-        # QQ reuses the IDs of the user's own private messages.
+        # QQ reuses the IDs of private messages.
         resolved = self.db.resolve_source_member(key[0], str(msg.uid), str(key[1]), key[2])
         revision = resolved[1]["source_revision"] + 1 if resolved and resolved[1] else 1
         member = self._part_member(msg, msg_template, source_time=self._source_time(msg), source_revision=revision)

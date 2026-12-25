@@ -3,7 +3,9 @@
 import contextlib
 import datetime
 import os
+import pickle
 import re
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -571,6 +573,33 @@ def test_new_private_pictures_with_the_ids_of_old_ones_are_sent(runtime, chat):
         drain(runtime)
     recalled = message_of("m", "")
     from_the_user(recalled)
+    slave_messages.send_status(MessageRemoval(Mock(spec=Channel), Mock(spec=Channel), recalled))
+    drain(runtime)
+    assert [re.sub("Alice: <code>.*?</code>(?:<br/>)?", "HEADER ", message) for message in visible(chat)] == [
+        "<tg-collage>[a.png][b.png]</tg-collage>", "[message removed][c.png]<br/>HEADER [d.png]"]
+
+
+def test_a_picture_with_the_id_of_one_in_a_much_older_message_is_sent_once(runtime, chat):
+    def from_a_friend(message):
+        message.chat = PrivateChat(module_id="tests.source", uid="alice", name="Alice")
+        message.author = message.chat.other
+
+    slave_messages = processor(runtime)
+    for uid, at in (("a", 0), ("b", 1)):
+        post(slave_messages, uid, at, adapt=from_a_friend)
+        drain(runtime)
+    row = MsgLog.get()
+    saved = row._misc()
+    for child in saved["aggregate"]["children"]:
+        child["received_time"] -= datetime.timedelta(days=250)
+    row.pickle = pickle.dumps(saved)
+    row.save(only=[MsgLog.pickle])
+    now = int(time.time()) - 1000
+    for uid, at, content in (("b", now, "c.png"), ("b", now, "c.png"), ("n", now + 1, "d.png")):
+        post(slave_messages, uid, at, content, adapt=from_a_friend)
+        drain(runtime)
+    recalled = message_of("b", "")
+    from_a_friend(recalled)
     slave_messages.send_status(MessageRemoval(Mock(spec=Channel), Mock(spec=Channel), recalled))
     drain(runtime)
     assert [re.sub("Alice: <code>.*?</code>(?:<br/>)?", "HEADER ", message) for message in visible(chat)] == [
