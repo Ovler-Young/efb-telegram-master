@@ -58,7 +58,7 @@ from .message import ETMMsg
 from .msg_type import TGMsgType, get_msg_type
 from .outbound import RequiredSenderUnavailableError, SenderSelection
 from .ptb_compat import sync_reply_text
-from .queued_log import MESSAGE_PART_VENDOR_KEY, message_part
+from .queued_log import MESSAGE_PART_VENDOR_KEY, REPLY_TO_VENDOR_KEY, message_part, reply_to
 from .transfer_timeout import media_size
 from .utils import TelegramChatID, TelegramTopicID, TelegramMessageID, OldMsgID, link_text, removal_edit
 
@@ -645,9 +645,10 @@ class SlaveMessageProcessor(LocaleMixin):
         return kind, self.bot._outbound_queue._store_media_stream(msg.file, name)
 
     def _edited_part(self, previous: SourceMember, msg: Message, msg_template: str) -> SourceMember:
-        """The new version of a part; an edit does not say which part it changes."""
+        """The new version of a part; an edit does not say which part it changes, or which message that answers."""
+        before = member_message(previous)
         msg.vendor_specific = {**(msg.vendor_specific or {}),
-                               MESSAGE_PART_VENDOR_KEY: message_part(member_message(previous))}
+                               MESSAGE_PART_VENDOR_KEY: message_part(before), REPLY_TO_VENDOR_KEY: reply_to(before)}
         return apply_member_event(previous, MemberEvent.NEW_REVISION, self._part_member(
             msg, msg_template, source_revision=previous["source_revision"] + 1,
             received_time=previous["received_time"], source_time=previous["source_time"])).member

@@ -7,23 +7,24 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
-from ehforwarderbot import MsgType, coordinator
+from ehforwarderbot import Channel, MsgType, coordinator
 from ehforwarderbot.chat import PrivateChat
+from ehforwarderbot.status import MessageReactionsUpdate
 from PIL import Image
 from telegram import Chat, Message, PhotoSize, Sticker
 from telegram.error import RetryAfter
 
-from efb_telegram_master.aggregate import ANIMATION_LIMIT
+from efb_telegram_master.aggregate import ANIMATION_LIMIT, member_message
 from efb_telegram_master.db import MsgLog, MsgLogMember
 from efb_telegram_master.live_aggregate import LiveTextAggregation
 from efb_telegram_master.msg_type import TGMsgType
 from efb_telegram_master.qq_sticker import VENDOR_KEY
-from efb_telegram_master.queued_log import MESSAGE_PART_VENDOR_KEY
+from efb_telegram_master.queued_log import MESSAGE_PART_VENDOR_KEY, REPLY_TO_VENDOR_KEY, reply_to
 from efb_telegram_master.slave_message import SlaveMessageProcessor
 from tests.unit.test_live_aggregate import source
 from tests.unit.test_live_aggregate_members import click, handler, incoming  # noqa: F401
 from tests.unit.test_live_aggregate_runtime import complete, runtime  # noqa: F401
-from tests.unit.test_live_aggregate_source import drain, processor, remove, restart
+from tests.unit.test_live_aggregate_source import drain, processor, queue_worker, remove, restart
 
 KINDS = {".png": MsgType.Image, ".gif": MsgType.Animation, ".mp4": MsgType.Video}
 
@@ -372,6 +373,49 @@ def test_a_text_and_a_repeated_picture_join_the_message(runtime, shown):  # noqa
         "Alice: TIME<br/>one<tg-collage>[a.png][b.png]</tg-collage>"
         "<br/>Alice: TIME<br/>(+1)<br/><br/>Alice: TIME<br/>two")
     assert len(shown) == 1
+
+
+REPLY = "「Bob：how much?」\n- - - - -\n20"
+
+
+def test_a_single_reply_is_logged_with_the_answered_message_and_sent_like_any_text(runtime, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(coordinator, "master", Mock(spec=Channel, channel_id="tests.master"), raising=False)
+    slave_messages = processor(runtime)
+    for uid, mark in (("text", {}), ("reply", {REPLY_TO_VENDOR_KEY: "group_-5"})):
+        slave_messages.send_message(message_of(uid, REPLY, **mark))
+        drain(runtime)
+    as_text, as_reply = runtime.transport.calls
+    assert as_reply == as_text
+
+    def answered():
+        return {row.slave_message_id: row._misc().get("reply_to") for row in MsgLog.select()}
+
+    assert answered() == {"text": None, "reply": "group_-5"}
+    # A reaction writes the row again from what it holds.
+    message = message_of("reply", REPLY)
+    slave_messages.chat_manager.get_chat = lambda *_, **__: message.chat
+    slave_messages.chat_manager.get_chat_member = lambda *_, **__: message.author
+    with queue_worker(runtime):
+        slave_messages.update_reactions(MessageReactionsUpdate(message.chat, "reply", {"👍": [message.author]}))
+    assert "👍" in MsgLog.get(MsgLog.slave_message_id == "reply")._misc()["reactions"]
+    assert answered() == {"text": None, "reply": "group_-5"}
+
+
+def test_every_part_of_a_reply_is_logged_with_the_answered_message(runtime, make_queue, shown):  # noqa: F811
+    runtime.channel.flag.config["text_aggregation"] = True
+    slave_messages = processor(runtime)
+    send(slave_messages, "m", REPLY, "a.png", "old.png",
+         adapt=lambda message: message.vendor_specific.update({REPLY_TO_VENDOR_KEY: "group_-5"}))
+    restart(runtime, make_queue)
+    drain(runtime)
+    slave_messages.send_message(message_of("next", "two"))
+    change(slave_messages, "m_2", "b.png")  # The edit does not say that the message is a reply.
+    drain(runtime)
+    assert [re.sub("<code>.*?</code>", "TIME", message) for message in shown.values()] == [
+        "Alice: TIME<br/>" + REPLY.replace("\n", "<br/>") + "<tg-collage>[a.png][b.png]</tg-collage>"
+        "<br/>Alice: TIME<br/>two"]
+    assert {child["source_id"]: reply_to(member_message(child)) for child in MsgLog.get().aggregate["children"]} == {
+        "m": "group_-5", "m_1": "group_-5", "m_2": "group_-5", "next": None}
 
 
 def test_a_new_private_message_with_the_id_of_an_old_one_is_sent(runtime, shown):  # noqa: F811

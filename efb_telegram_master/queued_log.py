@@ -16,6 +16,10 @@ MESSAGE_PART_VENDOR_KEY = "blueset.telegram.message_part"
 """Set by a slave that splits one message into several: ``{"id": ..., "number": 1 to total, "total": ...}``.
 
 Part 1 has the message's own uid, part n this uid with ``_<n-1>`` added."""
+REPLY_TO_VENDOR_KEY = "blueset.telegram.reply_to"
+"""Set by a slave on a reply whose text quotes the answered message already: the uid of that message, in the same chat.
+
+It is only kept in the message log; with a ``target``, Telegram would show the reply a second time."""
 
 
 class LogMessage(ETMMsg):
@@ -56,10 +60,14 @@ def message_part(message) -> dict | None:
     return (getattr(message, "vendor_specific", None) or {}).get(MESSAGE_PART_VENDOR_KEY)
 
 
+def reply_to(message) -> str | None:
+    return (getattr(message, "vendor_specific", None) or {}).get(REPLY_TO_VENDOR_KEY)
+
+
 def snapshot(message: ETMMsg) -> LogMessage:
     # These are precisely the message inputs consumed by add_or_update_message_log
-    # and pickle_misc_msg, plus the body's custom emoji that a combined message shows
-    # and which part of a message this is.
+    # and pickle_misc_msg, plus the body's custom emoji that a combined message shows,
+    # which part of a message this is, and which message it answers.
     # In particular, do not copy __dict__, file/path, other vendor data, or the
     # recursively quoted message graph.
     result = LogMessage(
@@ -87,6 +95,9 @@ def snapshot(message: ETMMsg) -> LogMessage:
     part = message_part(message)
     if part:
         result.vendor_specific = {**(result.vendor_specific or {}), MESSAGE_PART_VENDOR_KEY: part}
+    answered = reply_to(message)
+    if answered:
+        result.vendor_specific = {**(result.vendor_specific or {}), REPLY_TO_VENDOR_KEY: answered}
     return result
 
 
