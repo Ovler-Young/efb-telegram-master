@@ -6,6 +6,8 @@ and saved its id in the ``useremojicache`` table (and, before that, in
 that sending a message needs only a dict lookup, never database or network work.
 Emoji for new users are created on one background thread (``UserEmojiCreator``),
 which also replaces an author's emoji when their avatar has changed.
+
+``StickerSets`` puts the emoji, and the stickers of ``qq_sticker``, into sticker sets.
 """
 
 import asyncio
@@ -14,6 +16,7 @@ import hashlib
 import html
 import io
 import logging
+import math
 import re
 import threading
 import time
@@ -22,7 +25,7 @@ from collections.abc import Callable, Coroutine, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Any, BinaryIO, NoReturn, TypeVar
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 import telegram
 from ehforwarderbot.exceptions import EFBOperationNotSupported
@@ -40,7 +43,6 @@ if TYPE_CHECKING:
     from .db import DatabaseManager
 
 logger = logging.getLogger(__name__)
-T = TypeVar("T")
 
 DEFAULT_STICKER_SET_NAME = "etm_user_avatars"
 MAX_STICKER_SET_NAME_LENGTH = 64
@@ -379,15 +381,6 @@ class FeatureState(Enum):
     """Telegram refused the bot, or saving keeps failing; no more emoji are created this session."""
 
 
-class StickerSetState(Enum):
-    UNKNOWN = "unknown"
-    """The current set has not been looked up in this session, or a write to it failed for an unclear reason."""
-    OPEN = "open"
-    """The current set has room, or does not exist yet and is created by the next upload."""
-    FULL = "full"
-    ERROR = "error"
-
-
 STICKER_SET_LIMIT = 200
 QUEUE_SIZE = 100
 CHECK_QUEUE_SIZE = 50
@@ -400,16 +393,27 @@ RETRY_BASE = 600.0
 RETRY_CAP = 12 * 3600.0
 SAVE_FAILURE_LIMIT = 3
 JOIN_TIMEOUT = 5.0
-MAX_STICKER_SET_INDEX = 999
 CUSTOM_EMOJI_SIZE = 100
 _SET_FULL_MARKERS = ("stickers_too_much", "too many stickers")
 _SET_MISSING_MARKERS = ("stickerset_invalid",)
-# Errors that mean this bot cannot create emoji for the configured owner at all.
+# The sticker may still go into this set or another one: look again.
+_SET_CHANGED_MARKERS = (*_SET_FULL_MARKERS, *_SET_MISSING_MARKERS, "occupied")
+# Errors that mean this bot cannot make stickers for the owner at all.
 _REFUSAL_MARKERS = ("peer_id_invalid", "user_id_invalid", "user_is_bot", "not enough rights")
 
 
-def _error_text(error: TelegramError) -> str:
-    return error.message.lower()
+def has_marker(error: TelegramError, markers: Iterable[str]) -> bool:
+    return isinstance(error, BadRequest) and any(marker in error.message.lower() for marker in markers)
+
+
+def refused_seconds(error: TelegramError) -> float:
+    """How long Telegram takes no more stickers: 0 if it names no wait, no end if it takes none from this bot."""
+    if isinstance(error, (Forbidden, InvalidToken)) or has_marker(error, _REFUSAL_MARKERS):
+        return math.inf
+    if isinstance(error, RetryAfter):
+        value = error.retry_after
+        return value.total_seconds() if isinstance(value, datetime.timedelta) else float(value)
+    return 0.0
 
 
 def user_emoji_set_index(name: str, base_name: str, bot_username: str | None) -> int | None:
@@ -465,10 +469,97 @@ class _Author:
     while the new id is still to be read back."""
 
 
-class _AuthorFailed(Exception):
-    def __init__(self, reason: str, retry_after: float = 0.0):
-        super().__init__(reason)
-        self.retry_after = retry_after
+class Dropped(Exception):
+    """This sticker is not made, or goes into no set now; a later message tries again."""
+
+
+@dataclass
+class StickerSets:
+    """The sticker sets of one kind that a bot makes for an owner, one after the other. For one worker thread."""
+
+    bot: telegram.Bot
+    """Has its own connection pool, so it never takes connections from message sending."""
+    owner: int
+    base_name: str
+    bot_username: str | None
+    index: int
+    """Number of the current set, which gets the next sticker."""
+    limit: int
+    sticker_type: str
+    title: Callable[[int], str]
+    stopping: threading.Event
+    """Set to give up a write that waits for its time."""
+    _exists: bool | None = None  # None: look the current set up before the next write
+    _count: int = 0
+    _next_write_at: float = 0.0
+    _loop: asyncio.AbstractEventLoop = field(default_factory=asyncio.new_event_loop)
+
+    def close(self) -> None:
+        with suppress(Exception):
+            self._loop.run_until_complete(self.bot.request.shutdown())
+        self._loop.close()
+
+    def add(self, sticker: InputSticker) -> tuple[str, int]:
+        """Add the sticker to the current set, moving to the next set when it is full.
+
+        Returns the set's name and the sticker's position in it.
+
+        Raises:
+            TelegramError: Telegram did not take it, or its answer was lost.
+            Dropped: the worker is to stop.
+        """
+        for tries_left in (2, 1, 0):
+            name = self._open_set()
+            try:
+                if self._exists:
+                    self.write(self.bot.add_sticker_to_set, name=name, sticker=sticker)
+                else:
+                    self.write(self.bot.create_new_sticker_set, name=name, title=self.title(self.index),
+                               stickers=[sticker], sticker_type=self.sticker_type)
+                break
+            except TelegramError as error:
+                if has_marker(error, _SET_FULL_MARKERS):
+                    self._count = self.limit
+                else:
+                    self._exists = None  # it may be gone, or a lost reply may hide that it was made
+                if not tries_left or not has_marker(error, _SET_CHANGED_MARKERS):
+                    raise
+        position, self._exists, self._count = self._count, True, self._count + 1
+        return name, position
+
+    def _open_set(self) -> str:
+        """The name of a set with room, which need not exist yet."""
+        while True:
+            name = user_emoji_set_name(self.base_name, self.index, self.bot_username)
+            if self._exists is None:
+                self.read(name)
+            if self._count < self.limit:
+                return name
+            self.index, self._exists = self.index + 1, None
+
+    def read(self, name: str) -> tuple[Sticker, ...]:
+        """The stickers of a set, none if it does not exist. Notes how full the current set is."""
+        stickers: tuple[Sticker, ...] | None = None
+        try:
+            stickers = self._loop.run_until_complete(self.bot.get_sticker_set(name)).stickers
+        except BadRequest as error:
+            if not has_marker(error, _SET_MISSING_MARKERS):
+                raise
+        if name == user_emoji_set_name(self.base_name, self.index, self.bot_username):
+            self._exists, self._count = stickers is not None, len(stickers or ())
+        return stickers or ()
+
+    def write(self, method: Callable[..., Coroutine[Any, Any, bool]], **arguments: Any) -> None:
+        """Change one of the owner's sets, once the pause after the last change or a flood wait is over."""
+        delay = self._next_write_at - time.monotonic()
+        if delay > 0 and self.stopping.wait(delay):
+            raise Dropped("stopping")
+        self._next_write_at = time.monotonic() + WRITE_INTERVAL
+        try:
+            self._loop.run_until_complete(method(user_id=self.owner, **arguments))
+        except RetryAfter as error:
+            self._next_write_at = time.monotonic() + refused_seconds(error)
+            raise
 
 
 class UserEmojiCreator:
@@ -476,9 +567,8 @@ class UserEmojiCreator:
 
     ``request`` and ``refresh`` are cheap enough for the send path: they read
     only memory and never block. Avatar fetches, image work, Telegram calls and
-    saving happen on the worker thread, which uses its own bot and connection
-    pool so it never takes connections from message sending. New authors are
-    served before avatar checks.
+    saving happen on the worker thread. New authors are served before avatar
+    checks.
     """
 
     def __init__(
@@ -492,12 +582,7 @@ class UserEmojiCreator:
         self._bot_factory = bot_factory
         self._bot_username = bot_username
         self._title = title
-        config = store.config
-        self.feature_state = FeatureState.ENABLED if config.enabled else FeatureState.DISABLED_BY_CONFIG
-        self.set_state = StickerSetState.UNKNOWN
-        self.set_index = highest_set_index(store.sticker_set_names, config.sticker_set_name, bot_username)
-        self._set_count = 0
-        self._set_exists = False
+        self.feature_state = FeatureState.ENABLED if store.config.enabled else FeatureState.DISABLED_BY_CONFIG
         self._authors: dict[str, _Author] = {}
         self._queue: deque[str] = deque()
         self._checks: deque[str] = deque()
@@ -507,9 +592,7 @@ class UserEmojiCreator:
         self._stopping = threading.Event()
         self._left_behind = False
         self._thread: threading.Thread | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._bot: telegram.Bot | None = None
-        self._next_write_at = 0.0
+        self._sets: StickerSets  # the worker's own
         self._save_failures = 0
 
     # -- send path ---------------------------------------------------------
@@ -601,9 +684,14 @@ class UserEmojiCreator:
     # -- worker ------------------------------------------------------------
 
     def _run(self) -> None:
-        self._loop = asyncio.new_event_loop()
+        config = self._store.config
+        assert config.owner_user_id is not None
+        self._sets = StickerSets(
+            bot=self._bot_factory(), owner=config.owner_user_id, base_name=config.sticker_set_name,
+            bot_username=self._bot_username, limit=STICKER_SET_LIMIT, sticker_type=Sticker.CUSTOM_EMOJI,
+            index=highest_set_index(self._store.sticker_set_names, config.sticker_set_name, self._bot_username),
+            title=lambda index: self._title, stopping=self._stopping)
         try:
-            self._bot = self._bot_factory()
             while True:
                 with self._lock:
                     while not self._queue and not self._checks and not self._stopping.is_set():
@@ -621,10 +709,7 @@ class UserEmojiCreator:
         except Exception:
             logger.warning("Custom emoji worker stopped after an unexpected error.", exc_info=True)
         finally:
-            if self._bot is not None:
-                with suppress(Exception):
-                    self._loop.run_until_complete(self._bot.request.shutdown())
-            self._loop.close()
+            self._sets.close()
 
     def _check(self, uid: str, author: _Author) -> None:
         """Compare the avatar with the one the saved emoji shows; a changed avatar continues as a creation."""
@@ -633,9 +718,9 @@ class UserEmojiCreator:
             saved = self._store.saved(uid)
             try:
                 if load_avatar is None or saved is None:
-                    raise _AuthorFailed("no avatar source")
+                    raise Dropped("no avatar source")
                 png, avatar_hash = self._avatar_png(load_avatar)
-            except _AuthorFailed as failure:
+            except Dropped as failure:
                 logger.debug("Avatar of %s not checked; keeping its custom emoji: %s", uid, failure)
                 with self._lock:
                     self._authors.pop(uid, None)
@@ -659,20 +744,24 @@ class UserEmojiCreator:
                     if png is None:
                         load_avatar, author.load_avatar = author.load_avatar, None
                         if load_avatar is None:
-                            raise _AuthorFailed("no avatar source")
+                            raise Dropped("no avatar source")
                         png, author.avatar_hash = self._avatar_png(load_avatar)
                     if author.replaces is not None:
                         author.replaced = self._replace(uid, png, author.replaces)
                     if author.replaced is None:
-                        author.added_to = self._upload(uid, png)
+                        author.added_to = self._sets.add(self._sticker(uid, png))
                 if author.replaced is not None:
                     author.unsaved = self._read_back_replaced(*author.replaced)
                 else:
                     assert author.added_to is not None
                     author.unsaved = self._read_back(*author.added_to)
             self._save(uid, author)
-        except _AuthorFailed as failure:
-            self._fail(uid, author, str(failure), failure.retry_after)
+        except Dropped as failure:
+            self._fail(uid, author, str(failure))
+        except TelegramError as error:
+            if refused_seconds(error) == math.inf:
+                self._make_unavailable(f"Telegram refused to create the emoji: {error}")
+            self._fail(uid, author, f"Telegram error: {error}", refused_seconds(error))
         except Exception as error:
             logger.warning("Failed to create a custom emoji for %s.", uid, exc_info=True)
             self._fail(uid, author, f"{type(error).__name__}: {error}")
@@ -681,22 +770,18 @@ class UserEmojiCreator:
         try:
             picture = load_avatar()
         except EFBOperationNotSupported:
-            raise _AuthorFailed("the slave channel does not provide avatars") from None
+            raise Dropped("the slave channel does not provide avatars") from None
         except Exception as error:
-            raise _AuthorFailed(f"avatar unavailable: {type(error).__name__}: {error}") from error
+            raise Dropped(f"avatar unavailable: {type(error).__name__}: {error}") from error
         if picture is None:
-            raise _AuthorFailed("no avatar")
+            raise Dropped("no avatar")
         try:
             return make_avatar_png(picture)
         except Exception as error:
-            raise _AuthorFailed(f"avatar image unreadable: {type(error).__name__}: {error}") from error
+            raise Dropped(f"avatar image unreadable: {type(error).__name__}: {error}") from error
         finally:
             with suppress(Exception):
                 picture.close()
-
-    def _call(self, coroutine: Coroutine[Any, Any, T]) -> T:
-        assert self._loop is not None
-        return self._loop.run_until_complete(coroutine)
 
     @staticmethod
     def _sticker(uid: str, png: bytes) -> InputSticker:
@@ -707,51 +792,15 @@ class UserEmojiCreator:
             keywords=["etm-" + hashlib.sha1(uid.encode("utf-8")).hexdigest()[:16]],
         )
 
-    def _upload(self, uid: str, png: bytes) -> tuple[str, int]:
-        """Add the sticker to the current set, moving to the next set when it is full.
-
-        Returns the set's name and the sticker's position in it.
-        """
-        assert self._bot is not None
-        owner = self._store.config.owner_user_id
-        assert owner is not None
-        sticker = self._sticker(uid, png)
-        while True:
-            name = self._open_set()
-            self._pace()
-            try:
-                if self._set_exists:
-                    self._call(self._bot.add_sticker_to_set(user_id=owner, name=name, sticker=sticker))
-                else:
-                    self._call(self._bot.create_new_sticker_set(
-                        user_id=owner, name=name, title=self._title, stickers=[sticker],
-                        sticker_type=Sticker.CUSTOM_EMOJI))
-                    self._set_exists = True
-            except TelegramError as error:
-                if isinstance(error, BadRequest) and any(
-                        marker in _error_text(error) for marker in _SET_FULL_MARKERS):
-                    self.set_state = StickerSetState.FULL
-                    continue
-                # A lost reply may hide a set that now exists, and a set may be deleted behind
-                # our back: look the set up again before the next write.
-                self.set_state = StickerSetState.UNKNOWN
-                self._telegram_failed(error)
-            position, self._set_count = self._set_count, self._set_count + 1
-            return name, position
-
     def _read_back(self, name: str, position: int) -> tuple[str, str]:
         """The custom emoji id of the sticker added at ``position`` of the set ``name``.
 
         Other authors' stickers may have been added since, so the last sticker is not necessarily this one.
         """
-        sticker_set = self._read_set(name)
-        emoji_id = sticker_set.stickers[position].custom_emoji_id if position < len(sticker_set.stickers) else None
+        stickers = self._sets.read(name)
+        emoji_id = stickers[position].custom_emoji_id if position < len(stickers) else None
         if not emoji_id:
-            raise _AuthorFailed(f"sticker set {name} has no new custom emoji")
-        if name == self._set_name() and self.set_state is StickerSetState.OPEN:
-            # A retry may read a set that was filled and left behind, or arrive while the set is being looked up again.
-            self._set_count = len(sticker_set.stickers)
-            self.set_state = StickerSetState.FULL if self._set_count >= STICKER_SET_LIMIT else StickerSetState.OPEN
+            raise Dropped(f"sticker set {name} has no new custom emoji")
         return emoji_id, name
 
     def _replace(self, uid: str, png: bytes, old: SavedEmoji) -> tuple[str, int, frozenset[str]] | None:
@@ -761,30 +810,16 @@ class UserEmojiCreator:
         ``None`` when the old sticker is not in one of this bot's user emoji
         sets any more, and the new sticker is added like a new author's.
         """
-        assert self._bot is not None
-        owner = self._store.config.owner_user_id
-        assert owner is not None
         name = old.sticker_set_name
         if not name or user_emoji_set_index(name, self._store.config.sticker_set_name, self._bot_username) is None:
             return None
-        try:
-            stickers = self._read_set(name).stickers
-        except _AuthorFailed as failure:
-            if isinstance(failure.__cause__, BadRequest) and any(
-                    marker in _error_text(failure.__cause__) for marker in _SET_MISSING_MARKERS):
-                return None
-            raise
+        stickers = self._sets.read(name)
         position = next((index for index, sticker in enumerate(stickers)
                          if sticker.custom_emoji_id == old.custom_emoji_id), None)
         if position is None:
             return None
-        self._pace()
-        try:
-            self._call(self._bot.replace_sticker_in_set(
-                user_id=owner, name=name, old_sticker=stickers[position].file_id,
-                sticker=self._sticker(uid, png)))
-        except TelegramError as error:
-            self._telegram_failed(error)
+        self._sets.write(self._sets.bot.replace_sticker_in_set, name=name, old_sticker=stickers[position].file_id,
+                         sticker=self._sticker(uid, png))
         return name, position, frozenset(sticker.custom_emoji_id for sticker in stickers if sticker.custom_emoji_id)
 
     def _read_back_replaced(self, name: str, position: int, before: frozenset[str]) -> tuple[str, str]:
@@ -792,75 +827,17 @@ class UserEmojiCreator:
 
         Telegram puts the new sticker where the old one was; stickers of other authors may have been added since.
         """
-        stickers = self._read_set(name).stickers
+        stickers = self._sets.read(name)
         emoji_id = stickers[position].custom_emoji_id if position < len(stickers) else None
         if not emoji_id or emoji_id in before:
-            raise _AuthorFailed(f"sticker set {name} has no new custom emoji at position {position}")
+            raise Dropped(f"sticker set {name} has no new custom emoji at position {position}")
         return emoji_id, name
-
-    def _open_set(self) -> str:
-        """Name of a set with room, looking up each set at most once per session."""
-        while self.set_state is not StickerSetState.OPEN:
-            if self.set_state is StickerSetState.ERROR:
-                raise _AuthorFailed("no sticker set available")
-            index = self.set_index + 1 if self.set_state is StickerSetState.FULL else self.set_index
-            if index > MAX_STICKER_SET_INDEX:
-                self.set_state = StickerSetState.ERROR
-                self._make_unavailable(f"all {MAX_STICKER_SET_INDEX} sticker sets are full")
-                raise _AuthorFailed("no sticker set available")
-            name = self._set_name(index)
-            try:
-                sticker_set = self._read_set(name)
-            except _AuthorFailed as failure:
-                if isinstance(failure.__cause__, BadRequest) and any(
-                        marker in _error_text(failure.__cause__) for marker in _SET_MISSING_MARKERS):
-                    self.set_index, self._set_exists, self._set_count = index, False, 0
-                    self.set_state = StickerSetState.OPEN
-                    continue
-                raise  # the set is looked up again for the next author
-            self.set_index, self._set_exists, self._set_count = index, True, len(sticker_set.stickers)
-            self.set_state = StickerSetState.FULL if self._set_count >= STICKER_SET_LIMIT else StickerSetState.OPEN
-        return self._set_name()
-
-    def _set_name(self, index: int | None = None) -> str:
-        return user_emoji_set_name(
-            self._store.config.sticker_set_name, self.set_index if index is None else index, self._bot_username)
-
-    def _read_set(self, name: str) -> telegram.StickerSet:
-        assert self._bot is not None
-        try:
-            return self._call(self._bot.get_sticker_set(name))
-        except TelegramError as error:
-            raise _AuthorFailed(f"reading sticker set {name} failed: {error}",
-                                self._retry_after(error)) from error
-
-    def _pace(self) -> None:
-        delay = self._next_write_at - time.monotonic()
-        if delay > 0 and self._stopping.wait(delay):
-            raise _AuthorFailed("stopping")
-        self._next_write_at = time.monotonic() + WRITE_INTERVAL
-
-    @staticmethod
-    def _retry_after(error: TelegramError) -> float:
-        if not isinstance(error, RetryAfter):
-            return 0.0
-        value = error.retry_after
-        return value.total_seconds() if isinstance(value, datetime.timedelta) else float(value)
-
-    def _telegram_failed(self, error: TelegramError) -> NoReturn:
-        if isinstance(error, (Forbidden, InvalidToken)) or (
-                isinstance(error, BadRequest) and any(marker in _error_text(error) for marker in _REFUSAL_MARKERS)):
-            self._make_unavailable(f"Telegram refused to create the emoji: {error}")
-        retry_after = self._retry_after(error)
-        if retry_after:
-            self._next_write_at = max(self._next_write_at, time.monotonic() + retry_after)
-        raise _AuthorFailed(f"Telegram error: {error}", retry_after)
 
     def _save(self, uid: str, author: _Author) -> None:
         assert author.unsaved is not None
         custom_emoji_id, set_name = author.unsaved
         if self._left_behind:
-            raise _AuthorFailed("stopping")  # stop gave up waiting, so the database may be closed
+            raise Dropped("stopping")  # stop gave up waiting, so the database may be closed
         self._checked_at[uid] = time.monotonic()  # the emoji shows the avatar just loaded
         try:
             if author.replaces is not None:
@@ -872,7 +849,7 @@ class UserEmojiCreator:
             self._save_failures += 1
             if self._save_failures >= SAVE_FAILURE_LIMIT:
                 self._make_unavailable(f"saving custom emoji failed {self._save_failures} times: {error}")
-            raise _AuthorFailed(f"saving failed: {type(error).__name__}: {error}") from error
+            raise Dropped(f"saving failed: {type(error).__name__}: {error}") from error
         self._save_failures = 0
         with self._lock:
             self._authors.pop(uid, None)  # the store knows the emoji now

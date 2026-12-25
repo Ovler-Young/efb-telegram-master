@@ -29,7 +29,7 @@ from telegram import InputFile, InputSticker, Sticker
 from telegram.error import BadRequest, RetryAfter, TelegramError
 
 from . import qq_sticker
-from .custom_emoji import user_emoji_set_name
+from .custom_emoji import _SET_MISSING_MARKERS, user_emoji_set_name
 from .qq_sticker import NotConvertible, _SetFailed
 
 if TYPE_CHECKING:
@@ -229,7 +229,7 @@ class ShopStickerPacks:
         try:
             return (await bot.get_sticker_set(name)).stickers
         except BadRequest as error:
-            if any(marker in error.message.lower() for marker in qq_sticker._SET_MISSING_MARKERS):
+            if any(marker in error.message.lower() for marker in _SET_MISSING_MARKERS):
                 return ()
             raise
 

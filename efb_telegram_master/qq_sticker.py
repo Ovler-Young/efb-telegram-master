@@ -17,8 +17,6 @@ A picture that cannot become a sticker (too long or too large after conversion, 
 or refused by Telegram) is sent as a photo or GIF, and the reason is logged.
 """
 
-import asyncio
-import datetime
 import hashlib
 import io
 import itertools
@@ -29,31 +27,29 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Coroutine
-from contextlib import suppress
-from typing import IO, TYPE_CHECKING, Any, TypeVar
+from collections.abc import Callable
+from typing import IO, TYPE_CHECKING, Any
 
 import peewee
 import telegram
 from ehforwarderbot.constants import MsgType
 from PIL import Image
 from telegram import InputFile, InputSticker, Sticker
-from telegram.error import (
-    BadRequest,
-    Forbidden,
-    InvalidToken,
-    RetryAfter,
-    TelegramError,
-)
+from telegram.error import TelegramError
 
 from . import utils
-from .custom_emoji import highest_set_index, user_emoji_set_name
+from .custom_emoji import (
+    Dropped,
+    StickerSets,
+    has_marker,
+    highest_set_index,
+    refused_seconds,
+)
 
 if TYPE_CHECKING:
     from .db import DatabaseManager
 
 logger = logging.getLogger(__name__)
-T = TypeVar("T")
 Made = tuple[str, bytes, str]  # what make_sticker returns
 
 VENDOR_KEY = "blueset.telegram.qq_sticker"
@@ -84,17 +80,10 @@ MAKING_SECONDS = 60.0
 KEPT_STICKERS = 32
 """Made stickers kept in memory until the messages that wait for them are sent."""
 QUEUE_SIZE = 50
-WRITE_INTERVAL = 1.0
 JOIN_TIMEOUT = 5.0
 SET_RETRY_SECONDS = 600.0
 """How long stickers are sent without a set after a failed set write that names no wait."""
-MAX_SET_INDEX = 99_999
-_SET_FULL_MARKERS = ("stickers_too_much", "too many stickers")
-_SET_MISSING_MARKERS = ("stickerset_invalid",)
-_SET_TAKEN_MARKERS = ("occupied",)
 _PICTURE_MARKERS = ("sticker_",)  # STICKER_FILE_INVALID, STICKER_VIDEO_LONG, ...: not in a set
-# Errors that mean this bot cannot make stickers for the owner at all.
-_REFUSAL_MARKERS = ("peer_id_invalid", "user_id_invalid", "user_is_bot", "not enough rights")
 
 
 class NotConvertible(Exception):
@@ -208,10 +197,6 @@ def sticker_digest(file: IO[bytes]) -> tuple[str, bytes]:
     return hashlib.sha256(data).hexdigest(), data
 
 
-class _Dropped(Exception):
-    """This sticker goes into no set now; a later copy tries again."""
-
-
 class _SetFailed(Exception):
     """No sticker set can be written now; stickers are sent without one and a later copy tries again."""
 
@@ -235,8 +220,6 @@ class QQStickers:
         self._owner = owner_user_id
         self._wake = wake
         self._set_index = 1
-        self._set_exists: bool | None = None  # None: look the set up before the next write
-        self._set_count = 0
         self._queue: deque[tuple[str, bytes, Made | None]] = deque()
         self._pending: set[str] = set()
         self._made: dict[str, Made | str] = {}  # by digest: the sticker, or why there is none
@@ -245,9 +228,7 @@ class QQStickers:
         self._wakeup = threading.Condition(self._lock)
         self._stopping = threading.Event()
         self._thread: threading.Thread | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._bot: telegram.Bot | None = None
-        self._next_write_at = 0.0
+        self._sets: StickerSets  # the worker's own
 
     # -- send path ---------------------------------------------------------
 
@@ -360,7 +341,10 @@ class QQStickers:
     # -- worker ------------------------------------------------------------
 
     def _run(self) -> None:
-        self._loop = asyncio.new_event_loop()
+        self._sets = StickerSets(
+            bot=self._bot_factory(), owner=self._owner, base_name=SET_BASE_NAME, bot_username=self._bot_username,
+            limit=SET_LIMIT, sticker_type=Sticker.REGULAR, index=self._set_index,
+            title=lambda index: SET_TITLE if index <= 1 else f"{SET_TITLE} {index}", stopping=self._stopping)
         try:
             while True:
                 with self._lock:
@@ -371,7 +355,7 @@ class QQStickers:
                     digest, data, made = self._queue.popleft()
                 try:
                     self._make(digest, data, made)
-                except _Dropped as reason:
+                except Dropped as reason:
                     logger.info("QQ sticker %s goes into no set now: %s", digest[:16], reason)
                 except Exception:
                     logger.info("QQ sticker %s was not made or saved now.", digest[:16], exc_info=True)
@@ -379,10 +363,7 @@ class QQStickers:
                     with self._lock:
                         self._pending.discard(digest)
         finally:
-            if self._bot is not None:
-                with suppress(Exception):
-                    self._loop.run_until_complete(self._bot.request.shutdown())
-            self._loop.close()
+            self._sets.close()
 
     def _make(self, digest: str, data: bytes, made: Made | None) -> None:
         """Make the sticker if it is not made yet, then put a repeated one into a set."""
@@ -415,92 +396,30 @@ class QQStickers:
         logger.warning("QQ stickers are sent without a sticker set %s: %s",
                        "until the next start" if error.seconds == math.inf else f"for {error.seconds:.0f} s", error)
 
-    def _call(self, coroutine: Coroutine[Any, Any, T]) -> T:
-        assert self._loop is not None
-        return self._loop.run_until_complete(coroutine)
-
     def _add(self, sticker: InputSticker) -> tuple[str, str]:
         """Add the sticker to the current set and return ``(set name, file ID)``.
 
         Raises:
-            _Dropped: Telegram refused the sticker file in a set.
+            Dropped: Telegram refused the sticker file in a set.
             _SetFailed: no set could be written now.
         """
-        if self._bot is None:
-            self._bot = self._bot_factory()
-        last_error = ""
-        for _ in range(6):
-            name = user_emoji_set_name(SET_BASE_NAME, self._set_index, self._bot_username)
-            if self._set_exists is None:
-                self._look_up(name)
-                continue
-            if self._set_count >= SET_LIMIT:
-                if self._set_index >= MAX_SET_INDEX:
-                    raise _SetFailed(f"all {MAX_SET_INDEX} sticker sets are full", math.inf)
-                self._set_index, self._set_exists = self._set_index + 1, None
-                continue
-            self._pace()
-            count_before = self._set_count if self._set_exists else 0
-            try:
-                if self._set_exists:
-                    self._call(self._bot.add_sticker_to_set(user_id=self._owner, name=name, sticker=sticker))
-                else:
-                    title = SET_TITLE if self._set_index <= 1 else f"{SET_TITLE} {self._set_index}"
-                    self._call(self._bot.create_new_sticker_set(
-                        user_id=self._owner, name=name, title=title, stickers=[sticker],
-                        sticker_type=Sticker.REGULAR))
-            except BadRequest as error:
-                text, last_error = error.message.lower(), f": {error}"
-                if any(marker in text for marker in _SET_FULL_MARKERS):
-                    self._set_count = SET_LIMIT
-                    continue
-                if any(marker in text for marker in _SET_MISSING_MARKERS + _SET_TAKEN_MARKERS):
-                    self._set_exists = None
-                    continue
-                if any(marker in text for marker in _PICTURE_MARKERS):
-                    raise _Dropped(f"Telegram refused it: {error}") from error
-                raise self._set_failed(error) from error
-            except TelegramError as error:
-                self._set_exists = None  # a lost reply may hide a write that happened
-                raise self._set_failed(error) from error
-            stickers = self._look_up(name)
-            if len(stickers) <= count_before:
-                raise _SetFailed(f"sticker set {name} did not grow after the upload")
-            return name, stickers[-1].file_id
-        raise _SetFailed(f"no sticker set could be written{last_error}")
-
-    def _look_up(self, name: str) -> tuple[Sticker, ...]:
-        """Read the set and note whether it exists and how full it is."""
-        assert self._bot is not None
         try:
-            stickers = self._call(self._bot.get_sticker_set(name)).stickers
+            name, position = self._sets.add(sticker)
+            stickers = self._sets.read(name)
         except TelegramError as error:
-            if not (isinstance(error, BadRequest)
-                    and any(marker in error.message.lower() for marker in _SET_MISSING_MARKERS)):
-                raise self._set_failed(error) from error
-            self._set_exists, self._set_count = False, 0
-            return ()
-        self._set_exists, self._set_count = True, len(stickers)
-        return stickers
-
-    def _pace(self) -> None:
-        delay = self._next_write_at - time.monotonic()
-        if delay > 0 and self._stopping.wait(delay):
-            raise _Dropped("stopping")
-        self._next_write_at = time.monotonic() + WRITE_INTERVAL
+            if has_marker(error, _PICTURE_MARKERS):
+                raise Dropped(f"Telegram refused it: {error}") from error
+            raise self._set_failed(error) from error
+        if len(stickers) <= position:
+            raise _SetFailed(f"sticker set {name} did not grow after the upload")
+        return name, stickers[-1].file_id
 
     @staticmethod
     def _set_failed(error: TelegramError) -> _SetFailed:
         """What a failed set call raises: the bot may make no sets at all, or no set can be written now."""
-        if isinstance(error, (Forbidden, InvalidToken)) or (
-                isinstance(error, BadRequest) and any(marker in error.message.lower() for marker in _REFUSAL_MARKERS)):
-            return _SetFailed(error, math.inf)
-        if isinstance(error, RetryAfter):
-            value = error.retry_after
-            return _SetFailed(error, value.total_seconds() if isinstance(value, datetime.timedelta) else float(value))
-        return _SetFailed(error)
+        return _SetFailed(error, refused_seconds(error) or SET_RETRY_SECONDS)
 
     def _save(self, digest: str, file_id: str | None, set_name: str | None, sent_without_set: bool | None = None) -> None:
         if self._stopping.is_set():
-            raise _Dropped("stopping")  # the database may be closed
+            raise Dropped("stopping")  # the database may be closed
         self._db.add_qq_sticker(digest, file_id, set_name, sent_without_set)
