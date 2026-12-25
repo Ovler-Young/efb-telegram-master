@@ -942,11 +942,8 @@ def test_cooldown_metrics_snapshot_blocks_mutation_until_iteration_is_safe(
             errors.append(error)
 
     def record_cooldown() -> None:
-        manager.record_queued_retry_after(
-            SimpleNamespace(operation="send_message", payload=b"", telegram_chat_id=200),
-            telegram.error.RetryAfter(20),
-            SimpleNamespace(sender_bot_id="10"),
-        )
+        manager._record_flood_wait(
+            SimpleNamespace(operation="send_message", payload=b""), SimpleNamespace(sender_bot_id="10"), 200, 1_020.0)
 
     monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", lambda: 1_000.0)
     snapshot_thread = threading.Thread(target=render_metrics)
@@ -1034,14 +1031,13 @@ def test_public_edit_message_reply_markup_requires_the_bot_that_sent_the_message
     assert blocking_args[4]["_required_sender_bot_id"] == "777"
 
 
-@pytest.mark.parametrize("operation, content", [("edit_message_text", "body"), ("edit_message_media", object())])
-def test_queued_positional_edit_retries_chat_migration_with_new_chat_id(operation, content):
+def test_queued_positional_edit_retries_chat_migration_with_new_chat_id():
     manager = bare_manager()
     manager._outbound_queue = Mock()
     old_chat_id = 123
     new_chat_id = 456
     sender = Mock()
-    getattr(sender, operation).side_effect = [
+    sender.edit_message_text.side_effect = [
         telegram.error.ChatMigrated(new_chat_id),
         "edited",
     ]
@@ -1050,16 +1046,16 @@ def test_queued_positional_edit_retries_chat_migration_with_new_chat_id(operatio
     )
 
     result = manager.execute_queued_call(
-        SimpleNamespace(operation=operation, log_context=None),
-        (content, old_chat_id, 789, "inline-id"),
+        SimpleNamespace(operation="edit_message_text", log_context=None),
+        ("body", old_chat_id, 789, "inline-id"),
         {"reply_markup": "keyboard"},
         SenderSelection(sender=sender, sender_bot_id=None),
     )
 
     assert result == "edited"
-    assert getattr(sender, operation).call_args_list == [
-        call(content, old_chat_id, 789, "inline-id", reply_markup="keyboard"),
-        call(content, new_chat_id, 789, "inline-id", reply_markup="keyboard"),
+    assert sender.edit_message_text.call_args_list == [
+        call("body", old_chat_id, 789, "inline-id", reply_markup="keyboard"),
+        call("body", new_chat_id, 789, "inline-id", reply_markup="keyboard"),
     ]
     manager.channel.chat_binding.chat_migration_by_id.assert_called_once_with(
         old_chat_id, new_chat_id

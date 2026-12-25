@@ -40,6 +40,11 @@ on a GIF, which means that Telegram failed to take it, the bot is also the last
 choice for GIFs in every chat for ten minutes. Waits are not stored: after a
 restart each bot is asked once more, which does not lengthen its wait.
 
+A blocking call (its caller waits for the answer) fails at once on a flood wait.
+Only a call that replaces the media of a message waits in the queue like other
+rows, if the wait ends before its caller gives up. If ETM stops during the wait,
+the caller gets an error, and the edit is sent after the restart.
+
 A text or caption edit (`edit_message_text`, `edit_message_caption`) whose
 result is ambiguous for the same reasons is not held, unless it appends new
 messages to an aggregated container: that edit is their only copy, so it is held
@@ -481,8 +486,8 @@ deferred head is ready but waits for `retry_in_s`.
 ## Outbound worker
 
 One worker thread delivers the queue. Each pass harvests finished calls,
-reconciles receipts, retries blocked media edits and then offers each
-destination's head, and then each [low-priority](#low-priority) row, a worker slot. A pass ends in one of the ways below, and the
+reconciles receipts and then offers each destination's head, and then each
+[low-priority](#low-priority) row, a worker slot. A pass ends in one of the ways below, and the
 way it ends decides how long the worker sleeps before the next pass. Enqueues and
 completions always wake it early. `OutboundQueueScheduler.dispatch_once` sets
 `next_deadline` and leaves calls in flight accordingly; when several apply, the
@@ -495,7 +500,7 @@ first one in this table wins.
 | cycle | No head was ready and every waiting row defers to another waiting row that is not failing; the oldest row per destination was sent anyway. | For that call to complete, or for a retry deadline. The next pass re-elects every head. | `deferred by predecessor links that never resolve` |
 | permit_leak | Every worker slot was taken while nothing was in flight, so no completion could free one; the slots were reset. | For the calls this pass started, or for a retry deadline. | `Outbound worker permits were held without a submitted call; resetting them. Queued rows are retained.` |
 | busy | A call is in flight. | For a completion, or for a retry deadline. | None. |
-| deferred | Nothing is in flight; a row, receipt or blocked media edit has a retry deadline. | Until the earliest deadline. | None. |
+| deferred | Nothing is in flight; a row or receipt has a retry deadline. | Until the earliest deadline. | None. |
 | idle | Nothing is waiting and nothing is in flight. | For the next enqueue, or 30 seconds (`STALL_RESCAN_SECONDS`) at most, then a pass that finds a database session that died while idle. | None. |
 
 `N` in the stall line counts the heads the pass looked at. It is 0 when every
