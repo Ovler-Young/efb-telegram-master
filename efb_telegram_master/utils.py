@@ -167,9 +167,7 @@ class ExperimentalFlagsManager(LocaleMixin):
         "chats_per_page": 10,
         "multiple_slave_chats": True,
         "network_error_prompt_interval": 100,
-        "prevent_message_removal": True,
         "auto_locale": True,
-        "retry_on_error": False,
         "send_image_as_file": False,
         "message_muted_on_slave": "normal",
         "your_message_on_slave": "silent",
@@ -532,7 +530,7 @@ def _transparent_palette(stream):
     return ffmpeg.filter([frames[1], palette], "paletteuse", alpha_threshold=128, dither="none")
 
 
-def gif_conversion(file: IO[bytes], channel_id: str, webm_sticker: bool = False) -> IO[bytes]:
+def gif_conversion(file: IO[bytes], webm_sticker: bool = False) -> IO[bytes]:
     """Convert Telegram GIF to real GIF.
 
     If the result is larger than :data:`GIF_SIZE_LIMIT`, convert once more
@@ -543,19 +541,12 @@ def gif_conversion(file: IO[bytes], channel_id: str, webm_sticker: bool = False)
     # Only this decoder reads the transparency of a WebM.
     decoder = {"c:v": "libvpx-vp9"} if webm_sticker else {}
     file.seek(0)
-    metadata = json.loads(_run_ffmpeg_command([
-        'ffprobe', '-show_format', '-show_streams', '-of', 'json', file.name,
-    ]).decode('utf-8'))
 
     for attempt in range(2):
         gif_file = NamedTemporaryFile(suffix='.gif')
         stream = ffmpeg.input(file.name, **decoder)
         if attempt == 1:
             stream = stream.filter("fps", fps=GIF_RETRY_FPS)
-        if channel_id.startswith("blueset.wechat") and metadata.get('width', 0) > 600:
-            # Workaround: Compress GIF for slave channel `blueset.wechat`
-            # TODO: Move this logic to `blueset.wechat` in the future
-            stream = stream.filter("scale", 600, -2)
         if webm_sticker:
             stream = _transparent_palette(stream)
         args = stream.output(gif_file.name).overwrite_output().compile()

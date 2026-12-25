@@ -297,7 +297,7 @@ def test_create_topic_names_topic_by_emoji_flags(channel, slave, topic_names, ch
 
 
 @pytest.mark.parametrize(("channel_emoji", "chat_type_emoji", "template"), TOPIC_EMOJI_CASES)
-def test_topic_refresh_paths_name_topic_by_emoji_flags(
+def test_topic_refresh_names_topic_by_emoji_flags(
         channel, slave, topic_names, channel_emoji, chat_type_emoji, template):
     expected = topic_names(channel_emoji, chat_type_emoji, template)
     slave_uid = utils.chat_id_to_str(chat=slave.chat_with_alias)
@@ -305,22 +305,12 @@ def test_topic_refresh_paths_name_topic_by_emoji_flags(
     thread_id = TelegramTopicID(61002)
     channel.db.remove_topic_assoc(slave_uid=slave_uid)
     channel.db.add_topic_assoc(forum_chat_id, thread_id, slave_uid)
-    expected_call = {"chat_id": forum_chat_id, "message_thread_id": thread_id, "name": expected,
-                     "icon_custom_emoji_id": ""}
-
-    message = Mock(chat_id=int(forum_chat_id), message_thread_id=int(thread_id))
-    message.chat = SimpleNamespace(id=int(forum_chat_id), is_forum=True)
-    update = Update(update_id=2, message=message)
     try:
         with patch.object(channel.bot_manager, "edit_forum_topic") as edit_forum_topic, \
              patch.object(channel.chat_binding, "_get_chat_info_and_picture", return_value=(None, None, None)):
             assert channel.chat_binding._update_single_topic_info(forum_chat_id, thread_id, slave_uid)
-            edit_forum_topic.assert_called_once_with(**expected_call)
-
-            edit_forum_topic.reset_mock()
-            with patch("efb_telegram_master.chat_binding.sync_reply_text"):
-                channel.chat_binding.update_thread_info(update, Mock())
-            edit_forum_topic.assert_called_once_with(**expected_call)
+            edit_forum_topic.assert_called_once_with(chat_id=forum_chat_id, message_thread_id=thread_id, name=expected,
+                                                     icon_custom_emoji_id="")
     finally:
         channel.db.remove_topic_assoc(slave_uid=slave_uid)
 

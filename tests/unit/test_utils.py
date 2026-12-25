@@ -162,14 +162,12 @@ def test_gif_conversion_uses_process_timeout(monkeypatch, tmp_path):
     def run(args, **kwargs):
         assert kwargs["timeout"] == 60
         assert "-timeout" not in args
-        if args[0] == "ffprobe":
-            return SimpleNamespace(returncode=0, stdout=b'{"streams": [], "format": {}}', stderr=b"")
         Path(args[-2]).write_bytes(b"GIF89a")
         return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(utils.subprocess, "run", run)
     with source.open("rb") as input_file:
-        with utils.gif_conversion(input_file, "tests.slave") as output:
+        with utils.gif_conversion(input_file) as output:
             assert output.read() == b"GIF89a"
         assert input_file.closed
 
@@ -181,7 +179,7 @@ def _slave_file(monkeypatch, path, type_telegram):
         file_path=str(path), download_to_memory=lambda out: out.write(path.read_bytes()))
     manager._runtime.call = lambda result, timeout: result
     monkeypatch.setattr(coordinator, "master", Mock(bot_manager=manager), raising=False)
-    message = ETMMsg(deliver_to=Mock(channel_id="tests.slave"))
+    message = ETMMsg()
     message.file_id, message.type_telegram = "file-id", type_telegram
     return message.file
 
@@ -221,12 +219,12 @@ def test_a_telegram_gif_is_converted_by_the_plain_command(monkeypatch, tmp_path)
 
     def run(args, **kwargs):
         conversions.append(args)
-        return SimpleNamespace(returncode=0, stdout=b"{}", stderr=b"")
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(utils.subprocess, "run", run)
     output = _slave_file(monkeypatch, source, TGMsgType.Animation)
-    downloaded = conversions[0][-1]
-    assert conversions[1:] == [["ffmpeg", "-i", downloaded, output.name, "-y"]]
+    downloaded = conversions[0][2]
+    assert conversions == [["ffmpeg", "-i", downloaded, output.name, "-y"]]
 
 
 @pytest.mark.parametrize("webm_sticker", [False, True])
@@ -240,15 +238,13 @@ def test_gif_conversion_retries_once_at_12_fps_only_when_over_limit(
     conversions = []
 
     def run(args, **kwargs):
-        if args[0] == "ffprobe":
-            return SimpleNamespace(returncode=0, stdout=b'{"streams": [], "format": {}}', stderr=b"")
         conversions.append(args)
         size = first_size if len(conversions) == 1 else 10
         Path(args[-2]).write_bytes(b"\0" * size)
         return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(utils.subprocess, "run", run)
-    with source.open("rb") as input_file, utils.gif_conversion(input_file, "tests.slave", webm_sticker) as output:
+    with source.open("rb") as input_file, utils.gif_conversion(input_file, webm_sticker) as output:
         assert len(output.read()) == (10 if retried else first_size)
 
     assert len(conversions) == (2 if retried else 1)

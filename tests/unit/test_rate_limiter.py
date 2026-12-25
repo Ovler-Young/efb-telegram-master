@@ -26,7 +26,7 @@ def test_global_capacity_is_28_acquisitions_per_bot_per_second() -> None:
     for _ in range(28):
         assert limiter.try_acquire_global()
 
-    assert limiter.global_delay() > 0.0
+    assert limiter.peek_delay(100) > 0.0
     assert not limiter.try_acquire_global()
 
     clock.value = 1.0004
@@ -43,7 +43,7 @@ def test_chat_capacity_is_18_acquisitions_per_bot_chat_per_60_seconds() -> None:
     for _ in range(18):
         assert limiter.try_acquire_chat(100)
 
-    assert limiter.chat_delay(100) > 0.0
+    assert limiter.peek_delay(100) > 0.0
     assert not limiter.try_acquire_chat(100)
     assert limiter.try_acquire_chat(200)
 
@@ -56,8 +56,8 @@ def test_each_limiter_instance_has_independent_bot_global_key() -> None:
     for _ in range(28):
         assert first_bot.try_acquire_global()
 
-    assert first_bot.global_delay() > 0.0
-    assert second_bot.global_delay() == 0.0
+    assert first_bot.peek_delay(100) > 0.0
+    assert second_bot.peek_delay(100) == 0.0
     assert second_bot.try_acquire_global()
 
 
@@ -70,7 +70,7 @@ def test_acquisition_uses_monotonic_clock_not_wall_clock(monkeypatch) -> None:
         lambda: (_ for _ in ()).throw(AssertionError("wall clock used")),
     )
     assert limiter.try_acquire_global()
-    assert limiter.global_delay() == 0.0
+    assert limiter.peek_delay(100) == 0.0
 
 
 def test_global_acquisition_precedes_chat_and_is_not_returned_after_chat_failure() -> None:
@@ -81,7 +81,7 @@ def test_global_acquisition_precedes_chat_and_is_not_returned_after_chat_failure
         assert limiter.try_acquire_chat(100)
 
     assert not limiter.try_acquire(100)
-    assert limiter.get_counts(100) == (18, 1)
+    assert limiter.occupancy_snapshot() == {"global": 1 / 28, "chat": 1.0}
 
 
 def test_limiter_state_resets_on_process_restart() -> None:
@@ -92,7 +92,7 @@ def test_limiter_state_resets_on_process_restart() -> None:
         assert first_process.try_acquire_global()
 
     restarted_process = _make_limiter(clock)
-    assert restarted_process.global_delay() == 0.0
+    assert restarted_process.peek_delay(100) == 0.0
     assert restarted_process.try_acquire_global()
 
 

@@ -743,22 +743,10 @@ e.g.:
    as you do with an unlinked chat. Disable to link remote chats and
    Telegram group one-to-one.
 
--  ``prevent_message_removal`` *(bool)* [Default: ``true``]
-
-   When a slave channel requires to remove a message, EFB will ignore
-   the request if this value is ``true``.
-
 -  ``auto_locale`` *(str)* [Default: ``true``]
 
    Detect the locale from admins’ messages automatically. Locale
    defined in environment variables will be used otherwise.
-
--   ``retry_on_error`` *(bool)* [Default: ``false``]
-
-    Retry infinitely when an error occurred while sending request
-    to Telegram Bot API. Note that this may lead to repetitive
-    message delivery, as the respond of Telegram Bot API is
-    not reliable, and may not reflect the actual result.
 
 -   ``send_image_as_file`` *(bool)* [Default: ``false``]
 

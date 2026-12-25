@@ -549,16 +549,6 @@ class DatabaseManager:
                 data_lock.close()
 
     @staticmethod
-    def _create():
-        """
-        Initializing tables.
-        """
-        database.create_tables([
-            ChatAssoc, MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, HistoryMigrationEntry, HistoryMigrationTarget,
-            UserEmojiCache, QQStickerCache,
-        ])
-
-    @staticmethod
     def _create_missing_tables():
         """Create tables introduced after the original schema without touching existing data."""
         database.create_tables([
@@ -1395,32 +1385,6 @@ class DatabaseManager:
         except DoesNotExist:
             return None
 
-    @observe_database_method("delete_msg_log")
-    def delete_msg_log(self, master_msg_id: Optional[TgChatMsgIDStr] = None,
-                       slave_msg_id: Optional[EFBChannelChatIDStr] = None,
-                       slave_origin_uid: Optional[EFBChannelChatIDStr] = None):
-        """Remove a message log by message ID.
-
-        Args:
-            master_msg_id: Telegram message ID in string
-            slave_msg_id: Slave message identifier in string
-            slave_origin_uid: Slave chat identifier in string
-        """
-        if (master_msg_id and (slave_msg_id or slave_origin_uid)) \
-                or not (master_msg_id or (slave_msg_id or slave_origin_uid)):
-            raise ValueError('master_msg_id and slave_msg_id is mutual exclusive')
-        if not master_msg_id and not (slave_msg_id and slave_origin_uid):
-            raise ValueError('slave_msg_id and slave_origin_uid must exists together.')
-        try:
-            if master_msg_id:
-                MsgLog.delete().where(MsgLog.master_msg_id == master_msg_id).execute()
-            else:
-                MsgLog.delete().where((MsgLog.slave_message_id == slave_msg_id) &
-                                      (MsgLog.slave_origin_uid == slave_origin_uid)
-                                      ).execute()
-        except DoesNotExist:
-            return
-
     @observe_database_method("get_slave_chat_info")
     def get_slave_chat_info(self, slave_channel_id: Optional[ModuleID] = None,
                             slave_chat_uid: Optional[ChatID] = None,
@@ -1837,17 +1801,6 @@ class DatabaseManager:
             pair for pair in sorted(pairs, key=lambda pair: (pair[0], -1 if pair[1] is None else pair[1]))
             if self.get_next_history_migration_target(*pair) is not None
         ]
-
-    @observe_database_method("get_pending_history_migration_target_ids")
-    def get_pending_history_migration_target_ids(self) -> List[int]:
-        published = HistoryMigrationTarget.select(HistoryMigrationTarget.target_chat_id)
-        legacy = HistoryMigrationEntry.select(HistoryMigrationEntry.target_chat_id).where(
-            HistoryMigrationEntry.generation.is_null(True) & ~fn.EXISTS(self._history_entry_target())
-        )
-        target_ids = {int(row.target_chat_id) for row in published}
-        target_ids.update(int(row.target_chat_id) for row in legacy)
-        return [target_id for target_id in sorted(target_ids)
-                if self.get_next_history_migration_target(target_id) is not None]
 
     @observe_database_method("get_history_migration_entries")
     def get_history_migration_entries(
