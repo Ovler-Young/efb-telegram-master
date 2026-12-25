@@ -161,8 +161,9 @@ def test_startup_keeps_one_association_row_per_key_and_adds_unique_indexes(start
     assert [(master, slave) for _, master, slave in chats] == [("m1", "s1"), ("m3", "s2")]
     assert [(thread, slave) for _, _, thread, slave in topics] == [("1", "s2"), ("2", "s3")]
     assert indexes == {
-        "chatassoc": sorted(NEW_ASSOCIATION_INDEXES["chatassoc"] + [(["slave_uid"], False)]),
-        "topicassoc": sorted(NEW_ASSOCIATION_INDEXES["topicassoc"] + [(["topic_chat_id", "message_thread_id"], False)]),
+        "chatassoc": {**NEW_ASSOCIATION_INDEXES["chatassoc"], "chatassoc_slave_lookup": (["slave_uid"], False)},
+        "topicassoc": {**NEW_ASSOCIATION_INDEXES["topicassoc"],
+                       "topicassoc_topic_lookup": (["topic_chat_id", "message_thread_id"], False)},
     }
 
     manager = DatabaseManager(startup_channel)

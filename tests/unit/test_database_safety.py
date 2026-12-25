@@ -123,17 +123,23 @@ def source_rows(directory):
 
 
 def association_indexes(db):
-    """(columns, unique) of each index on the chat and topic links, without the primary keys."""
+    """Columns and uniqueness of each index on the chat and topic links, without the primary keys."""
     return {
-        table: sorted((index.columns, index.unique) for index in db.get_indexes(table, schema=current_schema(db))
-                      if index.columns != ["id"])
+        table: {index.name: (index.columns, index.unique)
+                for index in db.get_indexes(table, schema=current_schema(db)) if index.columns != ["id"]}
         for table in ("chatassoc", "topicassoc")
     }
 
 
 NEW_ASSOCIATION_INDEXES = {
-    "chatassoc": [(["master_uid"], False), (["slave_uid"], True)],
-    "topicassoc": [(["slave_uid", "topic_chat_id"], False), (["topic_chat_id", "message_thread_id"], True)],
+    "chatassoc": {
+        "chatassoc_master_lookup": (["master_uid"], False),
+        "chatassoc_slave_unique": (["slave_uid"], True),
+    },
+    "topicassoc": {
+        "topicassoc_slave_lookup": (["slave_uid", "topic_chat_id"], False),
+        "topicassoc_topic_unique": (["topic_chat_id", "message_thread_id"], True),
+    },
 }
 
 
