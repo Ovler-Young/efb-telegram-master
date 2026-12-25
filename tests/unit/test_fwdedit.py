@@ -46,13 +46,16 @@ ALONE, SHARED, TEXT, CAPTIONED, VIDEO, FIRST, SECOND = "7_21", "7_-22", "7_23", 
 LINK, CAPTION_LINK = "7_31", "7_-32"
 # More pictures than one edit brings; and a forward of another QQ group, in the same Telegram chat and in another one.
 LONG, NEIGHBOUR, ELSEWHERE = "7_41", "8_51", "8_-52"
+LOST = "7_42"  # Two of its three pictures are gone.
 CHATS = [ELSEWHERE, "9_61", "9_-62", "9_63", "9_-64"]  # Each in another Telegram chat, with one picture or GIF.
 LINES = {LINK: "The forward is at https://example.org/one", CAPTION_LINK: "The forward is at https://example.org/two"}
 LIST = {
     "link": {LINK: ["-100.17", LINES[LINK]], CAPTION_LINK: ["-100.18", LINES[CAPTION_LINK]]},
     "fill": {ALONE: ["-100.11", 2], SHARED: ["-100.12", 3], TEXT: ["-100.13", 0], CAPTIONED: ["-100.14", 0],
              VIDEO: ["-100.15", 1], FIRST: ["-100.16", 1], SECOND: ["-100.16", 2], LONG: ["-100.19", 6],
-             NEIGHBOUR: ["-100.20", 0], **{uid: [f"-{200 + index}.{21 + index}", 1] for index, uid in enumerate(CHATS)}},
+             NEIGHBOUR: ["-100.20", 0], LOST: ["-100.26", 3],
+             **{uid: [f"-{200 + index}.{21 + index}", 1] for index, uid in enumerate(CHATS)}},
+    "gone": {LOST: ["22.png", "24.png"]},
 }
 # The messages in Telegram: what QQ sent into each of them, and the bot that posted it.
 MESSAGES = {
@@ -66,6 +69,7 @@ MESSAGES = {
     18: (["7_10", CAPTION_LINK], "900"),
     19: (["7_11", LONG, "7_12"], None),
     20: ([NEIGHBOUR], None),
+    26: (["7_13", LOST, "7_14"], None),
     **{21 + index: ([uid], None) for index, uid in enumerate(CHATS)},
 }
 PHOTOS = {"7_5": 14, "7_10": 18}  # These two messages are a photo with the texts as its caption.
@@ -81,6 +85,7 @@ PARTS = {
     SECOND: ["start\nBob: nine", "9.png", "10.png", "end"],
     LONG: ["start\nBob: ten", "11.png", "12.png", "13.png", "14.png", "Bob: eleven", "15.png", "16.png", "end"],
     NEIGHBOUR: ["start\nBob: twelve\nend"],
+    LOST: ["start\nBob [12:00]: fourteen", "22.png", "Bob [12:01]: fifteen", "23.png", "Bob [12:02]:", "24.png", "end"],
     **{uid: ["start\nBob: thirteen", f"{index}.png", "end"] for index, uid in enumerate(CHATS, 17)},
 }
 FORWARDS = {*PARTS, *LINES}
@@ -113,10 +118,18 @@ def message(uid, content, author="Ann", **fields):
     return result
 
 
+class Decorator:
+    """The part of the QQ plugin that finds a forward with one picture too long for a photo's caption."""
+
+    def fits_telegram(self, parts):
+        return sum(part.type == MsgType.Image for part in parts) != 1
+
+
 class QQ:
     """The client of the QQ plugin, in a loop of its own: for the event of a forward it hands the parts over."""
 
     def __init__(self):
+        self.msg_decorator, self.lost, self.failure = Decorator(), [], "[Image download failed]"
         self.is_logged_in = self.is_connected = True
         self.parts, self.author, self.segment = {uid: list(parts) for uid, parts in PARTS.items()}, "Ann", "forward"
         self.coolq_bot, self.loop = self, asyncio.new_event_loop()
@@ -133,14 +146,22 @@ class QQ:
 
     async def _handle_event(self, event):
         uid = f"{event['group_id']}_{event['message_id']}"
-        parts = self.parts[uid]
-        for index, content in enumerate(parts):
+        given, parts = self.parts[uid], []
+        for index, content in enumerate(given):
             if content is None:
                 continue
             vendor = {SlaveMessageProcessor.SOURCE_TIME_VENDOR_KEY: event["source_time"]}
-            if len(parts) > 1:
-                vendor[MESSAGE_PART_VENDOR_KEY] = {"id": event["message_id"], "number": index + 1, "total": len(parts)}
-            part = message(f"{uid}_{index}" if index else uid, content, self.author, vendor_specific=vendor)
+            if len(given) > 1:
+                vendor[MESSAGE_PART_VENDOR_KEY] = {"id": event["message_id"], "number": index + 1, "total": len(given)}
+            part = message(f"{uid}_{index}" if index else uid, self.failure if content in self.lost else content,
+                           self.author, vendor_specific=vendor)
+            if content in self.lost:
+                part.filename = content
+            parts.append(part)
+        timed = self.msg_decorator.fits_telegram(parts)
+        for part in parts:
+            if not timed:
+                part.text = re.sub(r" \[12:\d+\]", "", part.text)
             coordinator.send_message(part)
             if part.file:
                 part.file.close()
@@ -395,8 +416,10 @@ def assert_message(bridge, uid, name, old):
     pictures = [part for part in parts if part.endswith((".png", ".mp4"))]
     texts = [part for part in parts if part not in pictures]
     assert files == ([PHOTO] if number(uid) in PHOTOS.values() else []) + pictures
-    places = [row["text"].index(text) for text in texts]
-    assert places == sorted(places) and row["text"].count(fwdedit.NOTE) == (name == "undo")
+    place = 0
+    for text in texts:  # In this order. Two of them can be the same.
+        place = row["text"].index(text, place) + len(text)
+    assert row["text"].count(fwdedit.NOTE) == (name == "undo")
     before = [child["source_id"] for child in old["children"]].index(uid)
     assert [child["source_id"] for child in new["children"]] == [
         *(child["source_id"] for child in old["children"][:before]),
@@ -476,6 +499,44 @@ def test_a_doubt_leaves_the_message_untouched(bridge, fault, reason):
     assert "left as it is" in log and reason in log
     assert record(SHARED) == before and bridge.telegram.calls == []
     assert_settled(bridge)
+
+
+def with_marks(lost):
+    """The parts of the forward with a mark in the place of each of these pictures."""
+    return [fwdedit.MARK if part in lost else part for part in PARTS[LOST]]
+
+
+@pytest.mark.parametrize("lost", [["22.png", "24.png"], ["24.png"]])
+def test_a_lost_picture_has_a_mark_in_its_place(bridge, monkeypatch, lost):
+    """Those that come after all go in as pictures. The times are there although the plugin would leave them out."""
+    before, old, bridge.qq.lost = record(LOST), aggregate(LOST), lost
+    old_html, pictures = rendered(LOST, old["children"]), 3 - len(lost)
+    for _ in range(2):
+        assert run(bridge, LOST).endswith(f"edited: 7 parts, {pictures} of 3 pictures, {len(lost)} marked as gone, "
+                                          "revision 1 to 2, everything else the same")
+        own = fwdedit.own_parts(aggregate(LOST), LOST)
+        assert [fwdedit.member_message(part).text for part in own] == [
+            "" if part.endswith(".png") else part for part in with_marks(lost)]
+        with monkeypatch.context() as patched:
+            patched.setitem(PARTS, LOST, with_marks(lost))
+            assert_message(bridge, LOST, "go", old)
+        assert "old text and row are back" in run(bridge, LOST, "undo")
+        assert record(LOST) == before and bridge.telegram.shown[number(LOST)][0] == old_html
+    assert bridge.telegram.calls == ["edit"] * 4 and "fits_telegram" not in vars(bridge.qq.msg_decorator)
+
+
+@pytest.mark.parametrize(("fault", "reason"), [
+    ({"lost": ["22.png", "23.png", "24.png"]}, "a failure text"),
+    ({"lost": ["22.png", "24.png"], "failure": "[Image exceeds size limit (9 MB)]"}, "a failure text"),
+    ({"lost": ["22.png"], "parts": {LOST: [*PARTS[LOST][:-2], "end"]}}, "not all of the 3 pictures came"),
+])
+def test_any_other_failure_leaves_a_forward_with_lost_pictures_out(bridge, fault, reason):
+    before = record(LOST)
+    vars(bridge.qq).update(fault)
+    log = run(bridge, LOST)
+    assert "left as it is" in log and reason in log and record(LOST) == before and bridge.telegram.calls == []
+    assert_settled(bridge)
+    assert "fits_telegram" not in vars(bridge.qq.msg_decorator)
 
 
 @pytest.mark.parametrize("uid", [SHARED, LINK])

@@ -6,12 +6,14 @@ the profile's ``config.yaml``. The messages to change are listed in ``targets.js
 
     {
       "link": {"<QQ ID>": ["<Telegram message>", "<line with a link>"]},
-      "fill": {"<QQ ID>": ["<Telegram message>", <number of pictures and videos in the forward>]}
+      "fill": {"<QQ ID>": ["<Telegram message>", <number of pictures and videos in the forward>]},
+      "gone": {"<QQ ID>": ["<name of the picture's file at QQ>", ...]}
     }
 
 A QQ ID is ``<group>_<message ID>``, a Telegram message is ``<chat ID>.<message ID>``, both as in ETM's database.
 ``link`` is for a forward that is in Telegram a second time, whole. There the text that says it could not be fetched
-becomes the line with a link to that copy; QQ is not asked.
+becomes the line with a link to that copy; QQ is not asked. ``gone`` can be left out. It names the pictures of a
+forward in ``fill`` that QQ does not have any more: where one of them does not come, the forward says so.
 
 The middleware does nothing until a file ``<QQ ID>.go`` is in its data folder. Then it lets the QQ plugin build the
 forward once more, keeps every part for itself, and gives ETM's queue one edit of the old message, or several if it has
@@ -67,6 +69,7 @@ from efb_telegram_master.queued_log import (
 
 NOTE = "[合并转发消息无法获取]"
 FAILED = (NOTE, "[Image ", "[Video ")
+MARK = "[图片无法读取]"  # Instead of the plugin's text for a picture that is gone.
 FETCH_SECONDS = 600
 # So many new pictures go in with one edit. Telegram may put an edit with many off again and again, and each new try
 # uploads them all.
@@ -89,11 +92,11 @@ class NotYet(Exception):
 
 
 def read_list(file):
-    """The Telegram message and number of pictures and videos of each forward, and the lines with a link."""
+    """Telegram message and number of pictures and videos of each forward, the lines with a link, the lost pictures."""
     entries = json.loads(file.read_text(encoding="utf-8"))
     targets = {uid: (container, 0) for uid, (container, _) in entries["link"].items()}
     targets.update((uid, (container, pictures)) for uid, (container, pictures) in entries["fill"].items())
-    return targets, {uid: line for uid, (_, line) in entries["link"].items()}
+    return targets, {uid: line for uid, (_, line) in entries["link"].items()}, entries.get("gone", {})
 
 
 def pieces(aggregate):
@@ -113,6 +116,11 @@ def own_parts(aggregate, uid):
     """The parts of the forward that are in the message."""
     return [member for member in aggregate["children"] if is_own(member_identity(member), uid)] if has_forward(
         aggregate, uid) else []
+
+
+def marks(parts):
+    """How many pictures of the forward have the mark in their place."""
+    return sum(member_message(part).text == MARK for part in parts)
 
 
 def count_of_all(parts):
@@ -154,7 +162,7 @@ class ForwardEdit(Middleware):
         super().__init__(instance_id)
         self.folder = get_data_path(self.middleware_id)
         self.folder.chmod(0o700)
-        self.targets, self.links = read_list(self.folder / "targets.json")
+        self.targets, self.links, self.gone = read_list(self.folder / "targets.json")
         self.lock = threading.Lock()
         self.fetching = None  # QQ ID of the forward that is being fetched, and the member it replaces.
         self.parts, self.faults = [], []
@@ -186,7 +194,10 @@ class ForwardEdit(Middleware):
         part = message_part(message) or {"number": 1, "total": 1}  # The plugin does not number a single part.
         if part.get("number") != len(self.parts) + 1:
             self.faults.append("a part is missing")
-        if any(text in (message.text or "") for text in FAILED):
+        failed = (message.text or "").startswith("[Image download failed")
+        if failed and message.filename in self.gone.get(self.fetching[0], ()):
+            message.text = MARK
+        elif any(text in (message.text or "") for text in FAILED):
             self.faults.append("a failure text")
         self.total = part.get("total")
         # As ETM does for a message it sends: its cached chat knows only who has written since EFB started.
@@ -305,7 +316,7 @@ class ForwardEdit(Middleware):
                     yield from self._turn(log, parts[len(there):])
                     if not parts:
                         parts = self._fetch(uid, placed[0])
-                        if sum("media" in part for part in parts) != self.targets[uid][1]:
+                        if sum("media" in part for part in parts) + marks(parts) != self.targets[uid][1]:
                             raise Left(f"not all of the {self.targets[uid][1]} pictures came")
                         continue  # That took a while.
                     try:
@@ -425,9 +436,14 @@ class ForwardEdit(Middleware):
 
         with self.lock:
             self.fetching, self.parts, self.faults, self.total = (uid, old), [], [], None
+        decorator, plugins_own = qq.msg_decorator, type(qq.msg_decorator).fits_telegram
+        if uid in self.gone:  # With one picture left, the plugin leaves the times out to fit a photo's caption.
+            decorator.fits_telegram = lambda parts: (
+                any(part.filename in self.gone[uid] for part in parts) or plugins_own(decorator, parts))
         try:
             asyncio.run_coroutine_threadsafe(feed(), qq.loop).result(FETCH_SECONDS)
         finally:
+            vars(decorator).pop("fits_telegram", None)
             with self.lock:
                 self.fetching, parts = None, self.parts
                 complete = parts and len(parts) == self.total and not self.faults
@@ -574,9 +590,10 @@ class ForwardEdit(Middleware):
         log = self.db.get_msg_log(master_msg_id=container)
         self._save(f"{uid}.after", log)
         own = own_parts(log.aggregate, uid)
-        shown = sum(bool(member_message(member).file_id) for member in own)
-        done = "edited" if shown == pictures else "INCOMPLETE"
-        return f"{done}: {len(own)} parts, {shown} of {pictures} pictures, {self._compared(uid, log)}"
+        shown, gone = sum(bool(member_message(member).file_id) for member in own), marks(own)
+        done = "edited" if shown + gone == pictures else "INCOMPLETE"
+        lost = f"{gone} marked as gone, " if gone else ""
+        return f"{done}: {len(own)} parts, {shown} of {pictures} pictures, {lost}{self._compared(uid, log)}"
 
     def _compared(self, uid, log):
         """The stored message against the one before the edit, in words."""
