@@ -152,13 +152,13 @@ class SlaveMessageProcessor(LocaleMixin):
     def _join_run(self, aggregation, key, msg: Message, msg_template: str, digest: bytes | None, silent: bool) -> bool:
         """Add the picture to the message with the pictures its sender posted just before, if there is one.
 
-        The user's own private picture with the ID of an older one is saved as the newer of the two, also on its own.
+        A private picture with the ID of an older message is saved as the newer of the two, also on its own.
         """
         sent_time = self._run_time(msg)
         if sent_time is None or not msg.file:
             return False
         if not aggregation.in_run(key, str(utils.chat_id_to_str(chat=msg.author)), sent_time):
-            older = isinstance(msg.author, SelfChatMember) and self.db.resolve_source_member(
+            older = isinstance(msg.chat, PrivateChat) and self.db.resolve_source_member(
                 key[0], str(msg.uid), str(key[1]), key[2])
             if not older or not older[1]:
                 return False
@@ -585,7 +585,7 @@ class SlaveMessageProcessor(LocaleMixin):
             collected.digest = member.get("digest")
 
     def _new_part(self, key: tuple[str, int, str | None], msg: Message, msg_template: str) -> SourceMember:
-        # QQ reuses the IDs of the user's own private messages.
+        # QQ reuses the IDs of private messages.
         resolved = self.db.resolve_source_member(key[0], str(msg.uid), str(key[1]), key[2])
         revision = resolved[1]["source_revision"] + 1 if resolved and resolved[1] else 1
         member = self._part_member(msg, msg_template, source_time=self._source_time(msg), source_revision=revision)

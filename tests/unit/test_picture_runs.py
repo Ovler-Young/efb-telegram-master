@@ -595,10 +595,15 @@ def test_a_picture_with_the_id_of_one_in_a_much_older_message_is_sent_once(runti
     row.pickle = pickle.dumps(saved)
     row.save(only=[MsgLog.pickle])
     now = int(time.time()) - 1000
-    for _ in range(2):  # The same message comes once more.
-        post(slave_messages, "b", now, "c.png", adapt=from_a_friend)
+    for uid, at, content in (("b", now, "c.png"), ("b", now, "c.png"), ("n", now + 1, "d.png")):
+        post(slave_messages, uid, at, content, adapt=from_a_friend)
         drain(runtime)
-    assert visible(chat) == ["<tg-collage>[a.png][b.png]</tg-collage>", "photo c.png: Alice:\n🖼️"]
+    recalled = message_of("b", "")
+    from_a_friend(recalled)
+    slave_messages.send_status(MessageRemoval(Mock(spec=Channel), Mock(spec=Channel), recalled))
+    drain(runtime)
+    assert [re.sub("Alice: <code>.*?</code>(?:<br/>)?", "HEADER ", message) for message in visible(chat)] == [
+        "<tg-collage>[a.png][b.png]</tg-collage>", "[message removed][c.png]<br/>HEADER [d.png]"]
 
 
 def test_a_photo_with_a_text_shows_that_it_was_removed(runtime, chat):
