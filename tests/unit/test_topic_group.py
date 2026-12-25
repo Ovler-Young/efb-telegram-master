@@ -245,7 +245,7 @@ def test_forum_message_goes_to_the_chat_known_on_arrival(channel, slave, topics,
 
     received = message(2, reply_to_message=message(1) if kind == "reply" else None)
     update = Update(4, **{"edited_message" if kind == "edit" else "message": received})
-    logged = Mock(slave_origin_uid=slave_uids[0], aggregate=None, source_member=None)
+    logged = Mock(slave_origin_uid=slave_uids[0], slave_message_id="1", aggregate=None, source_member=None)
     link(topics)
     try:
         with patch.object(channel.db, "get_msg_log", return_value=logged), \

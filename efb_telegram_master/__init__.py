@@ -628,6 +628,8 @@ class TelegramChannel(MasterChannel):
                      "    Only works in singly linked group where the bot is an admin.\n"
                      "/rm\n"
                      "    Remove the quoted message from its remote chat.\n"
+                     "/confirm_send <queue-row-id>\n"
+                     "    Confirm that a held message was delivered, by quoting it. Nothing is sent again.\n"
                      "/help\n"
                      "    Print this command list.")
         sync_reply_text(self.bot_manager, update.message, txt)

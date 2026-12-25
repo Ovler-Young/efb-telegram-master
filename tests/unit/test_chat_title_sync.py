@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pytest
 from ehforwarderbot.chat import GroupChat
+from ehforwarderbot.exceptions import EFBChatNotFound
 from PIL import Image
 from telegram import Update
 from telegram.error import BadRequest
@@ -17,6 +18,8 @@ CUT = "北京化工大学2023迎新"
 FORUM = TelegramChatID(-100500010)
 THREAD = TelegramTopicID(61010)
 GROUP = TelegramChatID(-100500011)
+UPDATE_INFO = Update.de_json({"update_id": 1, "message": {
+    "message_id": 10, "date": 1, "text": "/update_info", "chat": {"id": GROUP, "type": "supergroup"}}}, None)
 
 
 @pytest.fixture
@@ -330,8 +333,6 @@ def test_update_info_in_a_group_is_not_repeated_by_the_check(channel, slave, rem
     chat = channel.chat_manager.update_chat_obj(remote(FULL))
     link_group(channel, chat)
     channel.db.set_applied(chat, applied_group_photo=f"{GROUP} {bytes(64).hex()}")
-    update = Update.de_json({"update_id": 1, "message": {
-        "message_id": 10, "date": 1, "text": "/update_info", "chat": {"id": GROUP, "type": "supergroup"}}}, None)
     bot = channel.bot_manager
 
     with patch.object(bot, "get_chat_info", return_value=SimpleNamespace(title=chat.chat_title, is_forum=False)), \
@@ -340,11 +341,36 @@ def test_update_info_in_a_group_is_not_repeated_by_the_check(channel, slave, rem
             patch.object(bot, "set_chat_title"), patch.object(bot, "set_chat_description"), \
             patch.object(bot, "set_chat_photo") as set_photo, \
             patch("efb_telegram_master.chat_binding.sync_reply_text") as reply:
-        channel.chat_binding.update_group_info(update, None)
+        channel.chat_binding.update_group_info(UPDATE_INFO, None)
         check_photo(channel, slave, chat, "red", "JPEG")
 
     reply.assert_called_once()
     set_photo.assert_called_once()
+
+
+def test_update_info_cuts_a_long_group_title_at_the_limit_of_telegram(channel, slave, remote):
+    link_group(channel, channel.chat_manager.update_chat_obj(remote("长" * 300)))
+
+    with patch.object(slave, "get_chat", return_value=remote("长" * 300)), \
+            patch.object(slave, "get_chat_picture", return_value=None), \
+            patch.object(channel.bot_manager, "set_chat_description"), \
+            patch.object(channel.bot_manager, "reply_error"), \
+            patch.object(channel.bot_manager, "set_chat_title") as set_title:
+        channel.chat_binding.update_group_info(UPDATE_INFO, None)
+
+    set_title.assert_called_once()
+    assert len(set_title.call_args.args[1]) == 128
+
+
+def test_update_info_for_a_chat_that_is_gone_says_so(channel, slave, remote):
+    link_group(channel, channel.chat_manager.update_chat_obj(remote(FULL)))
+
+    with patch.object(slave, "get_chat", side_effect=EFBChatNotFound()), \
+            patch.object(channel.bot_manager, "reply_error") as reply:
+        channel.chat_binding.update_group_info(UPDATE_INFO, None)
+
+    reply.assert_called_once()
+    assert "is not found in the slave channel" in reply.call_args.args[1]
 
 
 def test_sweep_reaches_a_quiet_linked_chat(channel, slave, remote):

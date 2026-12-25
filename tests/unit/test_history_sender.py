@@ -306,7 +306,7 @@ def test_legacy_media_owner_column_is_used_only_for_acquisition(history, make_qu
         queue.close()
 
 
-def test_etm_message_acquisition_uses_shared_owner_route_without_main_fallback(history, monkeypatch, make_queue):
+def test_etm_message_acquisition_uses_shared_owner_route_without_main_fallback(history, monkeypatch, make_queue, caplog):
     from efb_telegram_master import message as message_module
     main, owner = Sender(), Sender()
     manager, _, _ = prepare_runtime(history, main, make_queue=make_queue)
@@ -319,6 +319,7 @@ def test_etm_message_acquisition_uses_shared_owner_route_without_main_fallback(h
         message._load_file()
         owner.get_file.assert_called_once_with('owned-file')
         assert main.file_requests == []
+        assert 'could not resolve saved file metadata' in caplog.text
     finally:
         manager._outbound_queue.close()
 

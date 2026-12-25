@@ -22,7 +22,7 @@ from .msg_type import TGMsgType
 if TYPE_CHECKING:
     pass
 
-logger = logging.Logger(__name__)
+logger = logging.getLogger(__name__)
 
 FILE_DOWNLOAD_TIMEOUT = 120
 

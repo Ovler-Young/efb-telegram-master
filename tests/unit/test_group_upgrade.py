@@ -33,6 +33,12 @@ class UpgradedGroup(Transport):
     def get_chat(self, chat_id):
         if int(chat_id) == OLD:
             raise ChatMigrated(NEW)
+        return SimpleNamespace(is_forum=True)
+
+    def create_forum_topic(self, chat_id, name):
+        self.get_chat(chat_id)
+        self.calls.append(("create_forum_topic", chat_id, name))
+        return SimpleNamespace(message_thread_id=len(self.calls))
 
 
 @pytest.fixture
@@ -97,3 +103,21 @@ def test_all_links_move_once_and_the_message_arrives_once(manager, use_old_group
     assert sorted(db.get_chat_assoc(master_uid=NEW_UID)) == CHATS
     assert db.get_chat_assoc(master_uid=OLD_UID) == []
     assert db.get_topic_slaves(NEW) == [(CHATS[1], 7)]
+
+
+@pytest.mark.parametrize("first, second", [("to", "from"), ("from", "to")])
+def test_new_group_with_topics_gets_one_for_each_chat(manager, first, second):
+    binding, db = manager.channel.chat_binding, manager.channel.db
+    binding.bot, binding._topic_mutex = manager, threading.RLock()
+    binding.chat_manager = SimpleNamespace(get_chat=lambda channel, chat, **kwargs: chat)
+    binding._ask_full_name = binding._topic_title = lambda chat: chat
+    # Telegram tells it in both groups.
+    messages = {"to": (Chat(OLD, "group"), {"migrate_to_chat_id": NEW}),
+                "from": (Chat(NEW, "supergroup"), {"migrate_from_chat_id": OLD})}
+    with queue_running(manager):
+        for chat, ids in (messages[first], messages[second]):
+            message = Message(5, datetime.datetime.now().astimezone(), chat, **ids)
+            binding.chat_migration(Update(1, message=message), None)
+
+    assert [call[1:] for call in manager.transport.calls] == [(NEW, "alice"), (NEW, "bob")]
+    assert sorted(db.get_topic_slaves(NEW)) == [(CHATS[0], 1), (CHATS[1], 2)]
