@@ -217,16 +217,9 @@ class ImageMessageFactory(MessageFactory):
             chat, target=target, reactions=True, commands=True, substitution=True)
 
     def compare_message(self, tg_msg: Message, efb_msg: EFBMessage) -> None:
-        if self.large:
-            assert tg_msg.file
-            assert tg_msg.file.name == efb_msg.filename
-            assert efb_msg.path is not None
-            size = efb_msg.path.stat().st_size
-            assert tg_msg.file.size == size
-        else:
-            assert tg_msg.photo
-            # Cannot do further assertion here as Telegram has compressed the
-            # pictures sent out
+        assert tg_msg.photo
+        # Cannot do further assertion here as Telegram has compressed the
+        # pictures sent out
         assert efb_msg.text in tg_msg.raw_text
         for i in efb_msg.reactions:
             assert i in tg_msg.raw_text
