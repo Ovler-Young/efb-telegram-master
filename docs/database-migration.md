@@ -79,7 +79,8 @@ before the payload is read.
 The queue reads only payload version 2. Until September 2026 rows had version 1,
 with the bytes of their files inside the payload. When the turn of such a row
 comes, it is held with `delivery_hold='invalid_payload'`, and its `hold_reason`
-names the version. It is never sent or removed by the bot, and later rows go out.
+names the version; one over 128 MiB only stays `queued`, with no hold and no reason,
+like any oversized row. It is never sent or removed by the bot, and later rows go out.
 The queue move copies the row unchanged and the moved queue holds it. To have the
 messages sent, let the version that wrote them empty its queue before the upgrade;
 `clear_unsendable` removes held ones. A row of that time that was delivered but is
@@ -132,7 +133,8 @@ slave chat ID contains one cannot be queued on PostgreSQL: its enqueue fails wit
 text column, that contains one and names the row (see below).
 
 At startup, a payload above 1 MiB (`MAX_INSPECT_BYTES`), of another version or
-failing to decode disables orphan cleanup to preserve potentially referenced files. Otherwise, unreferenced queue-owned sidecars are removed.
+failing to decode disables orphan cleanup to preserve potentially referenced files.
+Otherwise, unreferenced queue-owned sidecars are removed.
 Missing media referenced by a valid inspected row fails queue startup instead
 of silently discarding the row.
 
