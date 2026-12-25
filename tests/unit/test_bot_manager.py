@@ -1066,60 +1066,14 @@ def test_public_edit_message_reply_markup_requires_the_bot_that_sent_the_message
     assert blocking_args[4]["_required_sender_bot_id"] == "777"
 
 
-def test_public_positional_edit_retries_chat_migration_without_replacing_text():
-    manager = _make_queueing_manager()
-    old_chat_id = 123
-    new_chat_id = 456
-    message_id = 789
-    later_argument = "inline-message-id"
-    result_message = SimpleNamespace(message_id=message_id)
-    manager._bot.edit_message_text.side_effect = [
-        telegram.error.ChatMigrated(new_chat_id),
-        result_message,
-    ]
-    manager.channel = SimpleNamespace(
-        chat_binding=SimpleNamespace(chat_migration_by_id=Mock())
-    )
-    manager._outbound_queue = Mock()
-
-    def send_and_wait(_slave_id, _chat_id, fn, args, kwargs, cleanup_files=None,
-                      db_log_context=None):
-        send_kwargs = {key: value for key, value in kwargs.items() if not key.startswith("_")}
-        return SendReceipt(
-            message=fn(*args, **send_kwargs),
-            durable_db_logged=db_log_context is not None,
-        )
-
-    manager._enqueue_blocking_send_and_wait = Mock(side_effect=send_and_wait)
-
-    receipt = manager.edit_message_text(
-        "body",
-        old_chat_id,
-        message_id,
-        later_argument,
-        parse_mode="HTML",
-    )
-
-    assert receipt.message is result_message
-    calls = manager._bot.edit_message_text.call_args_list
-    assert len(calls) == 2
-    assert calls[0].args == ("body", old_chat_id, message_id, later_argument)
-    assert calls[0].kwargs == {"parse_mode": "HTML"}
-    assert calls[1].args[0] == "body"
-    assert calls[1].args[1] == new_chat_id
-    assert calls[1].args[2:] == (message_id, later_argument)
-    assert calls[1].kwargs == {"parse_mode": "HTML"}
-    manager.channel.chat_binding.chat_migration_by_id.assert_called_once_with(old_chat_id, new_chat_id)
-
-
-def test_queued_positional_media_edit_retries_chat_migration_with_new_chat_id():
+@pytest.mark.parametrize("operation, content", [("edit_message_text", "body"), ("edit_message_media", object())])
+def test_queued_positional_edit_retries_chat_migration_with_new_chat_id(operation, content):
     manager = bare_manager()
     manager._outbound_queue = Mock()
     old_chat_id = 123
     new_chat_id = 456
-    media = object()
     sender = Mock()
-    sender.edit_message_media.side_effect = [
+    getattr(sender, operation).side_effect = [
         telegram.error.ChatMigrated(new_chat_id),
         "edited",
     ]
@@ -1128,16 +1082,16 @@ def test_queued_positional_media_edit_retries_chat_migration_with_new_chat_id():
     )
 
     result = manager.execute_queued_call(
-        SimpleNamespace(operation="edit_message_media", log_context=None),
-        (media, old_chat_id, 789, "inline-id"),
+        SimpleNamespace(operation=operation, log_context=None),
+        (content, old_chat_id, 789, "inline-id"),
         {"reply_markup": "keyboard"},
         SenderSelection(sender=sender, sender_bot_id=None),
     )
 
     assert result == "edited"
-    assert sender.edit_message_media.call_args_list == [
-        call(media, old_chat_id, 789, "inline-id", reply_markup="keyboard"),
-        call(media, new_chat_id, 789, "inline-id", reply_markup="keyboard"),
+    assert getattr(sender, operation).call_args_list == [
+        call(content, old_chat_id, 789, "inline-id", reply_markup="keyboard"),
+        call(content, new_chat_id, 789, "inline-id", reply_markup="keyboard"),
     ]
     manager.channel.chat_binding.chat_migration_by_id.assert_called_once_with(
         old_chat_id, new_chat_id
