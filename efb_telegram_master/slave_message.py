@@ -12,7 +12,6 @@ import threading
 import tempfile
 import time
 import traceback
-import urllib.parse
 from collections import defaultdict
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -89,7 +88,6 @@ class SlaveMessageProcessor(LocaleMixin):
     """The parts that came are sent this long after the first one if the last one does not come."""
     REACTION_DB_WAIT_TIMEOUT = 2.0
     REACTION_DB_WAIT_INTERVAL = 0.05
-    REMOTE_IMAGE_URL_VENDOR_KEY = "blueset.telegram.image_url"
     SOURCE_TIME_VENDOR_KEY = "blueset.telegram.source_time"
     SENT_TIME_VENDOR_KEY = "blueset.telegram.sent_time"
     PICTURE_FILL_VENDOR_KEY = "qqimg_fill"
@@ -1224,74 +1222,6 @@ class SlaveMessageProcessor(LocaleMixin):
             )
         return kwargs
 
-    @classmethod
-    def _remote_image_url(cls, msg: Message) -> Optional[str]:
-        url = (msg.vendor_specific or {}).get(cls.REMOTE_IMAGE_URL_VENDOR_KEY)
-        if not isinstance(url, str):
-            return None
-        parsed = urllib.parse.urlparse(url)
-        if parsed.scheme in {"http", "https"} and parsed.netloc:
-            return url
-        return None
-
-    @staticmethod
-    def _remote_image_filename(msg: Message, remote_image_url: str) -> str:
-        if msg.filename:
-            return msg.filename
-        parsed = urllib.parse.urlparse(remote_image_url)
-        parsed_path = parsed.path
-        if parsed.params:
-            parsed_path = f"{parsed_path};{parsed.params}"
-        return urllib.parse.unquote(os.path.basename(parsed_path)) or "image"
-
-    def _remote_image_placeholder(self) -> IO[bytes]:
-        placeholder = tempfile.NamedTemporaryFile(
-            suffix=".png",
-            dir=utils.ExperimentalFlagsManager.get_temp_dir(self.channel),
-        )
-        Image.new("RGB", (64, 64), (245, 245, 245)).save(placeholder, "PNG")
-        placeholder.seek(0)
-        return placeholder
-
-    def _send_remote_image_placeholder(self, tg_dest: TelegramChatID,
-                                       thread_id: Optional[TelegramTopicID],
-                                       msg_template: str,
-                                       reactions: str,
-                                       text: str,
-                                       target_msg_id: Optional[TelegramMessageID],
-                                       reply_markup: Optional[ReplyMarkup],
-                                       silent: bool,
-                                       *,
-                                       msg: Message,
-                                       on_db_complete: Optional[Callable[[], None]] = None,
-                                       as_document: bool = False) -> telegram.Message:
-        placeholder = self._remote_image_placeholder()
-        filename = "remote-image-placeholder.png"
-        try:
-            file = self.process_file_obj(placeholder, placeholder.name, filename)
-            if as_document:
-                return self.bot.send_document(tg_dest, file, prefix=msg_template, suffix=reactions,
-                                              caption=text, parse_mode="HTML", filename=filename,
-                                              reply_to_message_id=target_msg_id,
-                                              message_thread_id=thread_id,
-                                              reply_markup=reply_markup,
-                                              disable_notification=silent,
-                                              **self._make_send_kwargs(
-                                                  msg, mode='blocking', on_complete=on_db_complete,
-                                              ))
-            return self.bot.send_photo(tg_dest, file, prefix=msg_template, suffix=reactions,
-                                       caption=text, parse_mode="HTML",
-                                       reply_to_message_id=target_msg_id,
-                                       message_thread_id=thread_id,
-                                       reply_markup=reply_markup,
-                                       disable_notification=silent,
-                                       **self._make_send_kwargs(
-                                           msg, mode='blocking', on_complete=on_db_complete,
-                                       ))
-        finally:
-            placeholder.close()
-            self._cleanup_pending_local_api_files()
-
     def slave_message_text(self, msg: Message, tg_dest: TelegramChatID,
                            thread_id: Optional[TelegramTopicID], msg_template: str, reactions: str,
                            old_msg_id: Optional[OldMsgID] = None,
@@ -1443,9 +1373,7 @@ class SlaveMessageProcessor(LocaleMixin):
                             reply_markup: Optional[ReplyMarkup] = None,
                             silent: bool = False,
                             on_db_complete: Optional[Callable[[], None]] = None) -> telegram.Message | None:
-        remote_image_url = self._remote_image_url(msg)
-        if not remote_image_url:
-            assert msg.file or (old_msg_id and not msg.edit_media)  # An edit of the text alone needs no file.
+        assert msg.file or (old_msg_id and not msg.edit_media)  # An edit of the text alone needs no file.
         if not self._is_picture_fill(msg):
             self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_PHOTO, message_thread_id=thread_id)
         self.logger.debug("[%s] Message is of %s type; Path: %s; MIME: %s", msg.uid, msg.type, msg.path, msg.mime)
@@ -1458,47 +1386,6 @@ class SlaveMessageProcessor(LocaleMixin):
             text = utils.media_prompt("picture", self.flag("default_media_prompt"), self._)
         else:
             text = ""
-
-        if remote_image_url:
-            if old_msg_id:
-                try:
-                    edit_kwargs = self._get_edit_kwargs(msg)
-                    if msg.edit_media:
-                        res = self._edit_media(msg, old_msg_id, lambda: InputMediaPhoto(remote_image_url),
-                                               reply_markup, edit_kwargs)
-                        if not text:
-                            return res
-                    return self.bot.edit_message_caption(chat_id=old_msg_id[0], message_id=old_msg_id[1],
-                                                         reply_markup=reply_markup,
-                                                         prefix=msg_template, suffix=reactions, caption=text,
-                                                         parse_mode="HTML", **edit_kwargs)
-                except telegram.error.BadRequest as e:
-                    if (msg.vendor_specific or {}).get('_edit_in_place'):
-                        self.logger.warning("[%s] Failed to edit remote image/caption in place (BadRequest: %s). "
-                                            "Nothing is sent.", msg.uid, e)
-                        return None
-                    self.logger.warning("[%s] Failed to edit remote image/caption (BadRequest: %s). "
-                                        "Sending new message instead.", msg.uid, e)
-                    if old_msg_id[0] == tg_dest:
-                        target_msg_id = target_msg_id or old_msg_id[1]
-
-            try:
-                return self.bot.send_photo(tg_dest, remote_image_url, prefix=msg_template, suffix=reactions,
-                                           caption=text, parse_mode="HTML",
-                                           reply_to_message_id=target_msg_id,
-                                           message_thread_id=thread_id,
-                                           reply_markup=reply_markup,
-                                           disable_notification=silent,
-                                           _fallback_to_document=False,
-                                           **self._make_send_kwargs(
-                                               msg, mode='blocking', on_complete=on_db_complete,
-                                           ))
-            except telegram.error.BadRequest as e:
-                self.logger.warning('[%s] Failed to send remote image URL, sending editable placeholder. Reason: %s',
-                                    msg.uid, e)
-                return self._send_remote_image_placeholder(tg_dest, thread_id, msg_template, reactions, text,
-                                                           target_msg_id, reply_markup, silent,
-                                                           msg=msg, on_db_complete=on_db_complete)
 
         msg_file = msg.file
         try:
@@ -1795,10 +1682,7 @@ class SlaveMessageProcessor(LocaleMixin):
         if not self._is_picture_fill(msg):
             self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_DOCUMENT, message_thread_id=thread_id)
 
-        remote_image_url = self._remote_image_url(msg) if msg.type == MsgType.Image else None
-        if remote_image_url:
-            file_name = self._remote_image_filename(msg, remote_image_url)
-        elif msg.filename is None and msg.path is not None:
+        if msg.filename is None and msg.path is not None:
             file_name = os.path.basename(msg.path)
         else:
             assert msg.filename is not None  # mypy compliance
@@ -1817,40 +1701,6 @@ class SlaveMessageProcessor(LocaleMixin):
             text = ""
 
         try:
-            if remote_image_url:
-                if old_msg_id:
-                    edit_kwargs = self._get_edit_kwargs(msg)
-                    if msg.edit_media:
-                        res = self.bot.edit_message_media(
-                            chat_id=old_msg_id[0],
-                            message_id=old_msg_id[1],
-                            media=InputMediaDocument(remote_image_url),
-                            **edit_kwargs
-                        )
-                        if not text:
-                            return res
-                    return self.bot.edit_message_caption(chat_id=old_msg_id[0], message_id=old_msg_id[1],
-                                                         reply_markup=reply_markup,
-                                                         prefix=msg_template, suffix=reactions, caption=text,
-                                                         parse_mode="HTML", **edit_kwargs)
-                try:
-                    return self.bot.send_document(tg_dest, remote_image_url,
-                                                  prefix=msg_template, suffix=reactions,
-                                                  caption=text, parse_mode="HTML", filename=file_name,
-                                                  reply_to_message_id=target_msg_id,
-                                                  message_thread_id=thread_id,
-                                                  reply_markup=reply_markup,
-                                                  disable_notification=silent,
-                                                  **self._make_send_kwargs(
-                                                      msg, mode='blocking', on_complete=on_db_complete,
-                                                  ))
-                except telegram.error.BadRequest as e:
-                    self.logger.warning('[%s] Failed to send remote image URL as document, sending editable placeholder. '
-                                        'Reason: %s', msg.uid, e)
-                    return self._send_remote_image_placeholder(tg_dest, thread_id, msg_template, reactions, text,
-                                                               target_msg_id, reply_markup, silent, as_document=True,
-                                                               msg=msg, on_db_complete=on_db_complete)
-
             file_too_large = self.check_file_size(msg.file)
             edit_media = msg.edit_media
             if file_too_large:

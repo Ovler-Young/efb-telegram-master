@@ -85,7 +85,7 @@ from .ptb_compat import Filters
 from .qq_sticker import MAKING_SECONDS, PENDING_PREFIX, STICKER_KEY
 from .rate_limiter import SlidingWindowRateLimiter
 from .transfer_timeout import media_size, parse_transfer_min_mbps, transfer_timeout
-from .utils import TELEGRAM_READS_VIDEO, TgChatMsgIDStr, video_details
+from .utils import TELEGRAM_READS_VIDEO, TgChatMsgIDStr, message_id_to_str, video_details
 
 
 BotChatKey: TypeAlias = Tuple[Optional[str], int]
@@ -463,21 +463,10 @@ class TelegramBotManager(LocaleMixin):
                 try:
                     return fn(self, *args, **kwargs)
                 except telegram.error.ChatMigrated as e:
-                    if 'chat_id' in kwargs:
-                        chat_id = kwargs['chat_id']
-                        self.channel.chat_binding.chat_migration_by_id(chat_id, e.new_chat_id)
-                        kwargs['chat_id'] = e.new_chat_id
-                        return fn(self, *args, **kwargs)
-                    else:
-                        chat_id_index = cls._POSITIONAL_CHAT_ID_INDICES.get(fn.__name__, 0)
-                        chat_id = args[chat_id_index]
-                        self.channel.chat_binding.chat_migration_by_id(chat_id, e.new_chat_id)
-                        args = (
-                            *args[:chat_id_index],
-                            e.new_chat_id,
-                            *args[chat_id_index + 1:],
-                        )
-                        return fn(self, *args, **kwargs)
+                    self.channel.chat_binding.chat_migration_by_id(
+                        self._queued_chat_id_argument(fn.__name__, args, kwargs), e.new_chat_id)
+                    args, kwargs = self._rewrite_queued_chat_id(fn.__name__, args, kwargs, e.new_chat_id)
+                    return fn(self, *args, **kwargs)
 
             return retry_on_chat_migration_wrap
 
@@ -2741,8 +2730,7 @@ class TelegramBotManager(LocaleMixin):
             "_send_mode": "eventual", "_required_sender_bot_id": "__main__",
         })])
 
-    @Decorators.retry_on_chat_migration
-    def send_message(self, *args, prefix: str = '', suffix: str = '', **kwargs):
+    def send_message(self, *args, prefix: object = '', suffix: object = '', **kwargs):
         """
         Send text message.
 
@@ -2761,7 +2749,6 @@ class TelegramBotManager(LocaleMixin):
             content_key="text", content_index=1, prefix=prefix, suffix=suffix,
         )
 
-    @Decorators.retry_on_chat_migration
     def edit_message_text(self, *args, prefix='', suffix='', **kwargs):
         """
         Edit text message.
@@ -2780,7 +2767,6 @@ class TelegramBotManager(LocaleMixin):
             content_key="text", content_index=0, prefix=prefix, suffix=suffix,
         )
 
-    @Decorators.retry_on_chat_migration
     def send_audio(self, *args, **kwargs):
         """
         Send an audio file.
@@ -2801,7 +2787,6 @@ class TelegramBotManager(LocaleMixin):
             "send_audio", args, kwargs, eventual_capable=True, content_key="caption", content_index=2
         )
 
-    @Decorators.retry_on_chat_migration
     def send_voice(self, *args, **kwargs):
         """
         Send an voice message.
@@ -2822,7 +2807,6 @@ class TelegramBotManager(LocaleMixin):
             "send_voice", args, kwargs, eventual_capable=True, content_key="caption", content_index=2
         )
 
-    @Decorators.retry_on_chat_migration
     def send_video(self, *args, **kwargs):
         """
         Send an voice message.
@@ -2843,7 +2827,6 @@ class TelegramBotManager(LocaleMixin):
             "send_video", args, kwargs, eventual_capable=True, content_key="caption", content_index=2
         )
 
-    @Decorators.retry_on_chat_migration
     def send_document(self, *args, **kwargs):
         """
         Send a document.
@@ -2862,7 +2845,6 @@ class TelegramBotManager(LocaleMixin):
             "send_document", args, kwargs, eventual_capable=True, content_key="caption", content_index=2
         )
 
-    @Decorators.retry_on_chat_migration
     def send_animation(self, *args, **kwargs):
         """
         Send a document.
@@ -2881,7 +2863,6 @@ class TelegramBotManager(LocaleMixin):
             "send_animation", args, kwargs, eventual_capable=True, content_key="caption", content_index=2
         )
 
-    @Decorators.retry_on_chat_migration
     def send_photo(self, *args, **kwargs):
         """
         Send a document.
@@ -2900,7 +2881,6 @@ class TelegramBotManager(LocaleMixin):
             "send_photo", args, kwargs, eventual_capable=True, content_key="caption", content_index=2
         )
 
-    @Decorators.retry_on_chat_migration
     def send_media_group(self, *args, **kwargs):
         return self._route_queued_operation("send_media_group", args, kwargs, eventual_capable=True)
 
@@ -2936,7 +2916,6 @@ class TelegramBotManager(LocaleMixin):
                 )
             return False
 
-    @Decorators.retry_on_chat_migration
     def edit_message_reply_markup(self, *args, **kwargs):
         if (args and args[0] is None) or (not args and kwargs.get("chat_id") is None):
             return self._call_direct_operation("edit_message_reply_markup", args, kwargs)
@@ -2945,23 +2924,18 @@ class TelegramBotManager(LocaleMixin):
             return self._route_queued_operation("edit_message_reply_markup", args, kwargs, eventual_capable=False)
         return self._enqueue_main_chat_mutation("edit_message_reply_markup", args, kwargs)
 
-    @Decorators.retry_on_chat_migration
     def send_location(self, *args, **kwargs):
         return self._enqueue_main_chat_mutation("send_location", args, kwargs)
 
-    @Decorators.retry_on_chat_migration
     def send_venue(self, *args, **kwargs):
         return self._enqueue_main_chat_mutation("send_venue", args, kwargs)
 
-    @Decorators.retry_on_chat_migration
     def send_sticker(self, *args, **kwargs):
         return self._route_queued_operation("send_sticker", args, kwargs, eventual_capable=True)
 
-    @Decorators.retry_on_chat_migration
     def forward_message(self, *args, **kwargs):
         return self._route_queued_operation("forward_message", args, kwargs, eventual_capable=True)
 
-    @Decorators.retry_on_chat_migration
     def copy_message(self, *args, **kwargs):
         return self._route_queued_operation("copy_message", args, kwargs, eventual_capable=True)
 
@@ -2978,13 +2952,11 @@ class TelegramBotManager(LocaleMixin):
                                chat_id=update.effective_chat.id,
                                message_id=update.effective_message.message_id)
 
-    @Decorators.retry_on_chat_migration
     def edit_message_caption(self, *args, **kwargs):
         return self._route_affixed_queued_operation(
             "edit_message_caption", args, kwargs, eventual_capable=False, content_key="caption", content_index=3
         )
 
-    @Decorators.retry_on_chat_migration
     def edit_message_media(self, *args, **kwargs):
         return self._route_queued_operation("edit_message_media", args, kwargs, eventual_capable=False)
 
@@ -3061,7 +3033,6 @@ class TelegramBotManager(LocaleMixin):
             required_sender_bot_id=required_sender,
         )
 
-    @Decorators.retry_on_chat_migration
     def answer_callback_query(self, *args, prefix="", suffix="", text=None,
                               message_id=None, **kwargs):
         kwargs.pop('chat_id', None)
@@ -3143,6 +3114,30 @@ class TelegramBotManager(LocaleMixin):
                 shutdown_done = getattr(self, "_shutdown_complete_event", None)
                 if shutdown_done is not None and not shutdown_done.is_set():
                     shutdown_done.set()
+
+    def stop_updates(self) -> None:
+        """Take no more updates from Telegram, and let the handlers finish those already taken, for 30 s at most."""
+        updater = self.application.updater
+        if updater is None or not updater.running:
+            return
+        queue = self.application.update_queue
+
+        async def finish_updates() -> None:
+            await updater.stop()
+            try:
+                await asyncio.wait_for(queue.join(), timeout=30)
+            except asyncio.TimeoutError:
+                left = []
+                while not queue.empty():
+                    left.append(message_id_to_str(update=cast(Update, queue.get_nowait())))
+                    queue.task_done()
+                self.logger.warning("A command held up the stop; these messages from Telegram were not handled: %s",
+                                    ", ".join(left))
+
+        try:
+            self._runtime.call(finish_updates(), timeout=60)
+        except Exception as exc:
+            self.logger.warning("Updates from Telegram did not stop cleanly: %r", exc)
 
     def graceful_stop(self):
         """Gracefully stop the bot"""

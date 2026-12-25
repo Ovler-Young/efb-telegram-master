@@ -714,12 +714,8 @@ class TelegramChannel(MasterChannel):
             new_id = e.new_chat_id
             assert isinstance(update.message, Message)
             old_id = ChatID(str(update.message.chat_id))
-            count = 0
-            for i in self.db.get_chat_assoc(master_uid=etm_utils.chat_id_to_str(self.channel_id, old_id)):
-                self.logger.debug('Migrating slave chat %s from Telegram chat %s to %s.', i, old_id, new_id)
-                self.db.remove_chat_assoc(slave_uid=i)
-                self.db.add_chat_assoc(master_uid=etm_utils.chat_id_to_str(self.channel_id, ChatID(str(new_id))), slave_uid=i)
-                count += 1
+            count = len(self.db.get_chat_assoc(master_uid=etm_utils.chat_id_to_str(self.channel_id, old_id)))
+            self.chat_binding.chat_migration_by_id(old_id, new_id)
             self.bot_manager.send_message(
                 new_id, self.ngettext("Chat migration detected.\n"
                                       "All {count} remote chat are now linked to this new group.",
@@ -802,8 +798,13 @@ class TelegramChannel(MasterChannel):
     def stop_polling(self):
         if getattr(self, "_stop_polling_called", False):
             return
-        self._stop_polling_called = True
         self.logger.debug("Gracefully stopping %s (%s).", self.channel_name, self.channel_id)
+        # This can take minutes, so messages from the slaves are still taken and sent meanwhile.
+        self.bot_manager.stop_updates()
+        self.master_messages.stop_worker()
+        if getattr(self, "_stop_polling_called", False):
+            return  # Another stop signal came meanwhile and did the rest.
+        self._stop_polling_called = True
         self.rpc_utilities.shutdown()
         self.custom_emoji_creator.stop()
         self.qq_stickers.stop()
@@ -812,7 +813,6 @@ class TelegramChannel(MasterChannel):
         self.chat_binding.title_sync_worker.shutdown(wait=False, cancel_futures=True)
         self.slave_messages.send_all_parts()
         self.bot_manager.graceful_stop()
-        self.master_messages.stop_worker()
         self.db.stop_worker()
         self.logger.debug("%s (%s) gracefully stopped.", self.channel_name, self.channel_id)
 

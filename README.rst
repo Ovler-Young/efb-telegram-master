@@ -1043,19 +1043,10 @@ Development notes (CI and tooling)
 
 - **CI Python versions**: GitHub Actions workflows in this branch run tests on
   Python 3.10+ (and use Python 3.10 for Crowdin tasks).
-- **Pre-commit on Windows**: the local version bump hook is disabled in this
-  branch as it is not compatible with Windows development environments.
 - **Media sending with local Bot API**: when ``local_tdlib_api`` is enabled,
   ETM can copy files into a shared directory derived from ``api_base_file_url``
   (when it is a ``file://`` URL) for better container/shared-filesystem
   compatibility.
-- **Remote image URLs from slave channels**: for Telegram-specific delivery,
-  slave channels may set ``msg.vendor_specific["blueset.telegram.image_url"]``
-  on ``MsgType.Image`` messages to an HTTP(S) image URL. ETM will pass the URL
-  to Telegram for server-side download instead of requiring ``msg.file`` and
-  ``msg.path``. If Telegram cannot download the URL on first send, ETM sends
-  an editable placeholder media message so a later media edit can replace it
-  with a reachable URL.
 - **Messages in several parts**: a slave channel that has to hand over one
   message with text and pictures as several messages may mark each of them with
   ``msg.vendor_specific["blueset.telegram.message_part"]``. ETM then sends them

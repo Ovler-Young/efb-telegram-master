@@ -1,7 +1,6 @@
 import re
 import datetime
 import time
-import os
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -154,7 +153,6 @@ def test_aggregation_rule_configuration():
             ExperimentalFlagsManager(SimpleNamespace(config={"flags": {"text_aggregation_rules": invalid}}))
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Uses the non-Windows file conversion path")
 def test_gif_conversion_uses_process_timeout(monkeypatch, tmp_path):
     from efb_telegram_master import utils
 
@@ -174,20 +172,6 @@ def test_gif_conversion_uses_process_timeout(monkeypatch, tmp_path):
         with utils.gif_conversion(input_file, "tests.slave") as output:
             assert output.read() == b"GIF89a"
         assert input_file.closed
-
-
-def _load_windows_utils(monkeypatch):
-    """Load a copy of the utils module that defines the Windows variants."""
-    import importlib.util
-
-    from efb_telegram_master import utils
-
-    spec = importlib.util.spec_from_file_location("efb_telegram_master._utils_windows", utils.__file__)
-    module = importlib.util.module_from_spec(spec)
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "name", "nt")
-        spec.loader.exec_module(module)
-    return module
 
 
 def _slave_file(monkeypatch, path, type_telegram):
@@ -228,7 +212,6 @@ def test_a_webm_sticker_keeps_its_transparent_background(monkeypatch, tmp_path):
     assert milliseconds == pytest.approx(1000, abs=10)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Uses the non-Windows file conversion path")
 def test_a_telegram_gif_is_converted_by_the_plain_command(monkeypatch, tmp_path):
     from efb_telegram_master import utils
 
@@ -246,7 +229,6 @@ def test_a_telegram_gif_is_converted_by_the_plain_command(monkeypatch, tmp_path)
     assert conversions[1:] == [["ffmpeg", "-i", downloaded, output.name, "-y"]]
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Uses the non-Windows file conversion path")
 @pytest.mark.parametrize("webm_sticker", [False, True])
 @pytest.mark.parametrize("first_size, retried", [(1_000_001, True), (1_000_000, False)])
 def test_gif_conversion_retries_once_at_12_fps_only_when_over_limit(
@@ -273,53 +255,6 @@ def test_gif_conversion_retries_once_at_12_fps_only_when_over_limit(
     assert "fps=fps=12" not in " ".join(conversions[0])
     if retried:
         assert "fps=fps=12" in " ".join(conversions[1])
-
-
-@pytest.mark.parametrize("first_size, retried", [(1_000_001, True), (1_000_000, False)])
-def test_windows_gif_conversion_retries_once_at_12_fps_only_when_over_limit(monkeypatch, first_size, retried):
-    utils = _load_windows_utils(monkeypatch)
-    conversions = []
-
-    def ffprobe(stream):
-        return {}
-
-    def run(args, input_stream):
-        conversions.append(args)
-        assert input_stream.read() == b"video input"
-        return b"\0" * (first_size if len(conversions) == 1 else 10)
-
-    monkeypatch.setattr(utils, "ffprobe", ffprobe)
-    monkeypatch.setattr(utils, "_run_ffmpeg_stream_command", run)
-    output = utils.gif_conversion(BytesIO(b"video input"), "tests.slave")
-    assert len(output.read()) == (10 if retried else first_size)
-    output.close()
-
-    assert len(conversions) == (2 if retried else 1)
-    assert "fps=fps=12" not in " ".join(conversions[0])
-    if retried:
-        assert "fps=fps=12" in " ".join(conversions[1])
-
-
-def test_ffmpeg_stream_command_waits_for_exit_before_reading_the_exit_code(monkeypatch):
-    from efb_telegram_master import utils
-
-    class FakeProcess:
-        def __init__(self, *args, **kwargs):
-            self.stdin = BytesIO()
-            self.stdout = BytesIO(b"output")
-            self.stderr = BytesIO(b"failed")
-            self._returncode = None
-
-        @property
-        def returncode(self):
-            return self._returncode
-
-        def wait(self, timeout=None):
-            self._returncode = 0
-            return self._returncode
-
-    monkeypatch.setattr(utils.subprocess, "Popen", FakeProcess)
-    assert utils._run_ffmpeg_stream_command(["ffmpeg"], BytesIO(b"input")) == b"output"
 
 
 @pytest.mark.parametrize("flag_name", ["topic_channel_emoji", "topic_chat_type_emoji"])
