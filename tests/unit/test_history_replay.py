@@ -309,13 +309,15 @@ def finish_attempt(executor, scheduler):
     scheduler.harvest_completed()
 
 
-@pytest.mark.parametrize('auxiliary', [False, True])
-def test_video_copy_missing_fetches_with_owner_but_sends_normally(history, auxiliary, make_queue):
+@pytest.mark.parametrize('refusal,auxiliary', [
+    ('Message to copy not found', False), ('Message to copy not found', True), ('Message_id_invalid', False),
+])
+def test_video_copy_missing_fetches_with_owner_but_sends_normally(history, refusal, auxiliary, make_queue):
     target = populate(history, [None])
     if auxiliary:
         with connection_scope(history.db._managed_database):
             MsgLog.update(sender_bot_id='aux-7').execute()
-    sender = Sender(copy_error=BadRequest('Message to copy not found'))
+    sender = Sender(copy_error=BadRequest(refusal))
     manager, executor, scheduler = prepare_runtime(history, sender, make_queue=make_queue)
     owner = Sender() if auxiliary else sender
     owner.file_path = sender.file_path
@@ -421,9 +423,15 @@ def test_video_response_loss_after_its_resend_stays_uncertain_and_is_not_sent_ag
         manager._outbound_queue.close()
 
 
-def test_failed_video_replay_is_retained_and_later_history_can_continue(history, make_queue):
+@pytest.mark.parametrize('refusal,file_id,attempts', [
+    ('Message to copy not found', 'saved-video-file-id', ['copy_message', 'send_video']),
+    ('Message_id_invalid', None, ['copy_message']),
+])
+def test_failed_video_replay_is_retained_and_later_history_can_continue(history, refusal, file_id, attempts, make_queue):
     target = populate(history, [None])
-    sender = Sender(copy_error=BadRequest('Message to copy not found'), media_error=BadRequest('Wrong file identifier'))
+    with connection_scope(history.db._managed_database):
+        MsgLog.update(file_id=file_id).execute()
+    sender = Sender(copy_error=BadRequest(refusal), media_error=BadRequest('Wrong file identifier'))
     manager, executor, scheduler = prepare_runtime(history, sender, make_queue=make_queue)
     op, kwargs = history.binding._prepare_history_migration_call(target, -1002, 42)
     try:
@@ -431,6 +439,7 @@ def test_failed_video_replay_is_retained_and_later_history_can_continue(history,
             operation=op, kwargs=kwargs, history_entry_ids=[target.id])
         scheduler.dispatch_once()
         finish_attempt(executor, scheduler)
+        assert [kind for kind, _ in sender.calls] == attempts
         assert manager._outbound_queue.connection.execute('SELECT delivery_hold FROM outbound_queue').fetchone()[0] == 'history_failed:BadRequest'
         waiter = manager.enqueue_history_operation(source_key='slave chat',
             operation='send_message', kwargs={'chat_id': -1002, 'text': 'later'}, history_entry_ids=[999])
