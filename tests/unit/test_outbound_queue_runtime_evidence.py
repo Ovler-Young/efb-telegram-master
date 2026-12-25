@@ -15,7 +15,7 @@ from unittest.mock import Mock
 import pytest
 from prometheus_client import generate_latest
 from telegram import InputMediaDocument
-from telegram.error import ChatMigrated, NetworkError, RetryAfter, TelegramError
+from telegram.error import BadRequest, ChatMigrated, NetworkError, RetryAfter, TelegramError
 
 import efb_telegram_master.outbound as outbound
 from efb_telegram_master.bot_manager import (
@@ -31,7 +31,6 @@ from efb_telegram_master.outbound import (
     OutboundQueueScheduler,
     QueuePersistenceError,
     QueueRequest,
-    RequiredSenderUnavailableError,
     SchedulerStoppedError,
     SenderSelection,
     SenderSelectionResult,
@@ -263,11 +262,6 @@ class RecordingAdapter:
     ) -> CompletionDecision:
         self.failures.append((row, error))
         return self.failure_decision
-
-    def record_queued_retry_after(
-        self, row, error: RetryAfter, _selection: SenderSelection
-    ) -> None:
-        self.failures.append((row, error))
 
     def record_queued_success(
         self, row, result: object, _selection: SenderSelection
@@ -510,16 +504,25 @@ def test_blocking_retry_after_is_terminal(retained_queue: OutboundQueue) -> None
     assert row_id not in {row.id for row in retained_queue.heads()}
 
 
-def _enqueue_blocking_media_edit(
-    queue: OutboundQueue, source: io.BufferedReader, required_sender_bot_id: str = "auxiliary"
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(outbound.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(outbound.time, "time", lambda: 900.0 + clock.now)
+    return clock
+
+
+def _enqueue_edit(
+    queue: OutboundQueue, sender_bot_id: str = "__main__", mode: str = "blocking", chat_id: int = 67
 ) -> tuple[int, Future]:
-    return queue.enqueue_many(
-        [QueueRequest(
-            "edit_message_media", (InputMediaDocument(source), 67, 4),
-            {"_send_mode": "blocking", "_required_sender_bot_id": required_sender_bot_id},
-        )],
-        lambda _operation: edit_message_media,
-    )
+    with io.BufferedReader(io.BytesIO(b"edited media")) as source:
+        return queue.enqueue_many(
+            [QueueRequest(
+                "edit_message_media", (InputMediaDocument(source), chat_id, 4),
+                {"_send_mode": mode, "_required_sender_bot_id": sender_bot_id},
+            )],
+            lambda _operation: edit_message_media,
+        )
 
 
 def _required_auxiliary(bot: object) -> SimpleNamespace:
@@ -533,501 +536,184 @@ def _required_auxiliary(bot: object) -> SimpleNamespace:
     )
 
 
-def _manager_with_required_auxiliary(auxiliary: SimpleNamespace) -> TelegramBotManager:
+def _scheduler(queue: OutboundQueue, *auxiliaries: SimpleNamespace) -> OutboundQueueScheduler:
     manager = manager_adapter()
-    manager._queued_completion_callbacks = {}
-    manager._queued_db_log_context_lock = threading.Lock()
-    manager.bot_pool = BotPool([auxiliary], manager)
-    return manager
+    manager._outbound_queue = queue
+    manager.bot_pool = BotPool(list(auxiliaries), manager) if auxiliaries else None
+    return OutboundQueueScheduler(queue, manager, ControlledExecutor(), worker_count=4)
 
 
-def test_blocking_media_edit_retries_at_telegram_deadline_with_rewound_payload(
-    retained_queue: OutboundQueue, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    clock = {"monotonic": 100.0, "wall": 1000.0}
-    monkeypatch.setattr(outbound.time, "monotonic", lambda: clock["monotonic"])
-    monkeypatch.setattr(outbound.time, "time", lambda: clock["wall"])
-    source = io.BufferedReader(io.BytesIO(b"edited media"))
-    row_id, waiter = _enqueue_blocking_media_edit(retained_queue, source)
-    source.close()
-    executor = ControlledExecutor()
-    scheduler = OutboundQueueScheduler(retained_queue, RecordingAdapter(), executor, worker_count=1)
+def _submitted(scheduler: OutboundQueueScheduler) -> list[int]:
+    return [args[0].id for _function, args, _future in scheduler.executor.submissions]
 
+
+def _answer(scheduler: OutboundQueueScheduler, result: object) -> None:
+    """Dispatch what may be sent now, and give the last call its result."""
     scheduler.dispatch_once()
-    first_media = executor.submissions[0][1][1][0].media
-    first_content = first_media.input_file_content
-    if isinstance(first_content, bytes):
-        assert first_content == b"edited media"
+    _function, (_row, args, _kwargs, _selection), future = scheduler.executor.submissions[-1]
+    content = args[0].media.input_file_content
+    assert (content if isinstance(content, bytes) else content.read()) == b"edited media"
+    if isinstance(result, BaseException):
+        future.set_exception(result)
     else:
-        assert first_content.tell() == 0
-        assert first_content.read() == b"edited media"
-    executor.submissions[0][2].set_exception(RetryAfter(121))
+        future.set_result(result)
     scheduler.harvest_completed()
 
-    assert not waiter.done()
-    assert row_id in scheduler.blocking_media_retries
+
+def test_refused_blocking_media_edit_is_sent_once_after_the_wait_and_answers_its_caller(
+    retained_queue: OutboundQueue, clock: SimpleNamespace
+) -> None:
+    row_id, waiter = _enqueue_edit(retained_queue)
+    scheduler = _scheduler(retained_queue)
+
+    _answer(scheduler, RetryAfter(121))
+    assert [row.id for row in retained_queue.heads()] == [row_id]
+    clock.now = 220.9
+    scheduler.dispatch_once()
+    assert _submitted(scheduler) == [row_id] and not waiter.done()
     assert scheduler.next_deadline == 221.0
-    clock["monotonic"] = 221.0
-    clock["wall"] = 1121.0
+
+    clock.now = 221.0
+    _answer(scheduler, "edited")
+    assert waiter.result(timeout=0) == "edited"
     scheduler.dispatch_once()
-    retry_media = executor.submissions[1][1][1][0].media
-    assert retry_media is not first_media
-    retry_content = retry_media.input_file_content
-    if isinstance(retry_content, bytes):
-        assert retry_content == b"edited media"
-    else:
-        assert retry_content.tell() == 0
-        assert retry_content.read() == b"edited media"
-    executor.submissions[1][2].set_result("edited")
-    scheduler.harvest_completed()
-    assert waiter.result() == "edited"
+    assert _submitted(scheduler) == [row_id] * 2
+    assert retained_queue.heads() == []
 
 
-def test_blocking_media_edit_retry_uses_migrated_destination_after_retry_after(
-    retained_queue: OutboundQueue, monkeypatch: pytest.MonkeyPatch
+def test_waiting_media_edit_holds_back_later_edits_of_its_message_but_no_other_chat_or_bot(
+    retained_queue: OutboundQueue, clock: SimpleNamespace
 ) -> None:
-    clock = {"monotonic": 100.0, "wall": 1000.0}
-    monkeypatch.setattr(outbound.time, "monotonic", lambda: clock["monotonic"])
-    monkeypatch.setattr(outbound.time, "time", lambda: clock["wall"])
-    old_chat_id = 67
-    new_chat_id = 68
-    manager = manager_adapter()
-    manager._bot = Mock()
-    manager._bot.edit_message_media.side_effect = [
-        ChatMigrated(new_chat_id),
-        RetryAfter(121),
-        "edited",
-    ]
-    manager.channel = SimpleNamespace(
-        chat_binding=SimpleNamespace(chat_migration_by_id=Mock())
-    )
-    manager._outbound_queue = retained_queue
-    row_id, waiter = _enqueue_blocking_media_edit(
-        retained_queue, io.BufferedReader(io.BytesIO(b"media")), "__main__"
-    )
-    later_id, later_waiter = retained_queue.enqueue_many(
-        [QueueRequest(
-            "send_message",
-            (),
-            {"chat_id": new_chat_id, "text": "later", "_send_mode": "blocking"},
-        )],
-        lambda _operation: send_message,
-    )
-    executor = ControlledExecutor()
-    scheduler = OutboundQueueScheduler(retained_queue, manager, executor, worker_count=1)
-
-    scheduler.dispatch_once()
-    first_function, first_args, first_future = executor.submissions[0]
-    with pytest.raises(RetryAfter) as raised:
-        first_function(*first_args)
-    first_future.set_exception(raised.value)
-    scheduler.harvest_completed()
-
-    retry = scheduler.blocking_media_retries[row_id]
-    retry_args, _retry_kwargs = retained_queue.decode_payload(retry.row.payload)
-    assert retry.row.telegram_chat_id == new_chat_id
-    assert retry_args[1] == new_chat_id
-    assert manager._bot_chat_disabled_until == {(None, new_chat_id): 221.0}
-    scheduler.dispatch_once()
-    assert len(executor.submissions) == 1
-
-    clock.update(monotonic=221.0, wall=1121.0)
-    scheduler.dispatch_once()
-    retry_function, retry_submission_args, retry_future = executor.submissions[1]
-    assert retry_submission_args[0].telegram_chat_id == new_chat_id
-    assert retry_submission_args[1][1] == new_chat_id
-    retry_future.set_result(retry_function(*retry_submission_args))
-    scheduler.harvest_completed()
-    assert waiter.result() == "edited"
-    assert [entry.args[1] for entry in manager._bot.edit_message_media.call_args_list] == [
-        old_chat_id,
-        new_chat_id,
-        new_chat_id,
-    ]
-
-    scheduler.dispatch_once()
-    assert executor.submissions[2][1][0].id == later_id
-    executor.submissions[2][2].set_result("later")
-    scheduler.harvest_completed()
-    assert later_waiter.result() == "later"
-
-
-def test_blocking_media_retry_preserves_database_context_until_real_manager_success(
-    retained_queue: OutboundQueue, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    clock = {"monotonic": 100.0, "wall": 1000.0}
-    monkeypatch.setattr(outbound.time, "monotonic", lambda: clock["monotonic"])
-    monkeypatch.setattr(outbound.time, "time", lambda: clock["wall"])
-    manager = manager_adapter()
-    manager._queued_completion_callbacks = {}
-    manager._queued_db_log_context_lock = threading.Lock()
-    completed = Mock()
-    row_id, waiter = retained_queue.enqueue_many(
-        [QueueRequest(
-            "edit_message_media", (InputMediaDocument(b"media"), 67, 4),
-            {"_send_mode": "blocking", "_required_sender_bot_id": "__main__"},
-        )],
-        lambda _operation: edit_message_media,
-    )
-    manager._queued_completion_callbacks[row_id] = completed
-    executor = ControlledExecutor()
-    scheduler = OutboundQueueScheduler(retained_queue, manager, executor, worker_count=1)
-
-    scheduler.dispatch_once()
-    executor.submissions[0][2].set_exception(RetryAfter(121))
-    scheduler.harvest_completed()
-
-    assert manager._queued_completion_callbacks.keys() == {row_id}
-    completed.assert_not_called()
-    assert manager._bot_chat_disabled_until == {(None, 67): 221.0}
-    clock.update(monotonic=221.0, wall=1121.0)
-    scheduler.dispatch_once()
-    result = Mock()
-    executor.submissions[1][2].set_result(result)
-    scheduler.harvest_completed()
-
-    assert waiter.result() is result
-    completed.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("terminal_path", "expected_error"),
-    [
-        ("deadline", RetryAfter),
-        ("submit", RuntimeError),
-        ("stop", SchedulerStoppedError),
-    ],
-)
-def test_blocking_media_retry_terminal_paths_finish_real_manager_database_context(
-    retained_queue: OutboundQueue,
-    monkeypatch: pytest.MonkeyPatch,
-    terminal_path: str,
-    expected_error: type[BaseException],
-) -> None:
-    clock = {"monotonic": 100.0, "wall": 1000.0}
-    monkeypatch.setattr(outbound.time, "monotonic", lambda: clock["monotonic"])
-    monkeypatch.setattr(outbound.time, "time", lambda: clock["wall"])
-    manager = manager_adapter()
-    manager._queued_completion_callbacks = {}
-    manager._queued_db_log_context_lock = threading.Lock()
-    completed = Mock()
-    row_id, waiter = _enqueue_blocking_media_edit(
-        retained_queue, io.BufferedReader(io.BytesIO(b"media")), "__main__"
-    )
-    manager._queued_completion_callbacks[row_id] = completed
-    executor = ControlledExecutor()
-    scheduler = OutboundQueueScheduler(retained_queue, manager, executor, worker_count=1)
-
-    scheduler.dispatch_once()
-    executor.submissions[0][2].set_exception(RetryAfter(121))
-    scheduler.harvest_completed()
-
-    if terminal_path == "deadline":
-        clock.update(monotonic=400.0, wall=1300.0)
-        scheduler.dispatch_once()
-    elif terminal_path == "submit":
-        executor.submit_error = RuntimeError("executor unavailable")
-        clock.update(monotonic=221.0, wall=1121.0)
-        scheduler.dispatch_once()
-    else:
-        scheduler.stop_and_drain(timeout=0.0)
-
-    with pytest.raises(expected_error):
-        waiter.result()
-    scheduler.stop_and_drain(timeout=0.0)
-    assert manager._queued_completion_callbacks == {}
-    completed.assert_called_once_with()
-
-
-def test_blocking_media_retry_caps_required_sender_wait_at_original_deadline(
-    retained_queue: OutboundQueue, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    clock = {"monotonic": 100.0, "wall": 1000.0}
-    monkeypatch.setattr(outbound.time, "monotonic", lambda: clock["monotonic"])
-    monkeypatch.setattr(outbound.time, "time", lambda: clock["wall"])
-    adapter = RecordingAdapter()
-    _row_id, waiter = _enqueue_blocking_media_edit(retained_queue, io.BufferedReader(io.BytesIO(b"media")))
-    executor = ControlledExecutor()
-    scheduler = OutboundQueueScheduler(retained_queue, adapter, executor, worker_count=1)
-
-    scheduler.dispatch_once()
-    executor.submissions[0][2].set_exception(RetryAfter(121))
-    scheduler.harvest_completed()
-    adapter.retry_at = 500.0
-    clock.update(monotonic=221.0, wall=1121.0)
-    scheduler.dispatch_once()
-
-    assert scheduler.next_deadline == 400.0
-    clock.update(monotonic=400.0, wall=1300.0)
-    scheduler.dispatch_once()
-    with pytest.raises(RetryAfter):
-        waiter.result()
-    assert len(executor.submissions) == 1
-
-
-def test_blocking_media_retry_caps_limiter_wait_at_original_deadline(
-    retained_queue: OutboundQueue, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    clock = {"monotonic": 100.0, "wall": 1000.0}
-    monkeypatch.setattr(outbound.time, "monotonic", lambda: clock["monotonic"])
-    monkeypatch.setattr(outbound.time, "time", lambda: clock["wall"])
-    adapter = RecordingAdapter()
-    _row_id, waiter = _enqueue_blocking_media_edit(retained_queue, io.BufferedReader(io.BytesIO(b"media")))
-    executor = ControlledExecutor()
-    scheduler = OutboundQueueScheduler(retained_queue, adapter, executor, worker_count=1)
-
-    scheduler.dispatch_once()
-    executor.submissions[0][2].set_exception(RetryAfter(121))
-    scheduler.harvest_completed()
-    monkeypatch.setattr(adapter, "acquire_sender_limits", lambda _selection, _chat_id: False)
-    clock.update(monotonic=221.0, wall=1299.9)
-    scheduler.dispatch_once()
-
-    assert scheduler.next_deadline == pytest.approx(221.1)
-    clock.update(monotonic=221.1, wall=1300.0)
-    scheduler.dispatch_once()
-    with pytest.raises(RetryAfter):
-        waiter.result()
-    assert len(executor.submissions) == 1
-
-
-def test_blocking_media_retry_waits_the_logged_delay_after_a_failing_sender_lookup(
-    retained_queue: OutboundQueue, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    clock = {"monotonic": 100.0, "wall": 1000.0}
-    monkeypatch.setattr(outbound.time, "monotonic", lambda: clock["monotonic"])
-    monkeypatch.setattr(outbound.time, "time", lambda: clock["wall"])
-    adapter = RecordingAdapter()
-    _enqueue_blocking_media_edit(retained_queue, io.BufferedReader(io.BytesIO(b"media")))
-    executor = ControlledExecutor()
-    scheduler = OutboundQueueScheduler(retained_queue, adapter, executor, worker_count=1)
-    scheduler.dispatch_once()
-    executor.submissions[0][2].set_exception(RetryAfter(10))
-    scheduler.harvest_completed()
-    lookups = []
-
-    def failing_select_sender(_row, now: float) -> SenderSelectionResult:
-        lookups.append(now)
-        raise RuntimeError("sender pool unavailable")
-
-    monkeypatch.setattr(adapter, "select_sender", failing_select_sender)
-    clock.update(monotonic=110.0, wall=1010.0)
-    scheduler.dispatch_once()
-    # An unrelated wake-up before the logged delay does not ask, or log, again.
-    clock.update(monotonic=111.0, wall=1011.0)
-    scheduler.dispatch_once()
-    assert lookups == [110.0]
-    assert scheduler.next_deadline == 110.0 + OutboundQueueScheduler.STALL_RESCAN_SECONDS
-
-    clock.update(monotonic=scheduler.next_deadline, wall=1010.0 + OutboundQueueScheduler.STALL_RESCAN_SECONDS)
-    scheduler.dispatch_once()
-    assert len(lookups) == 2
-
-
-def test_blocking_media_retry_keeps_required_auxiliary_sender(
-    retained_queue: OutboundQueue, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    clock = {"monotonic": 100.0, "wall": 1000.0}
-    monkeypatch.setattr(outbound.time, "monotonic", lambda: clock["monotonic"])
-    monkeypatch.setattr(outbound.time, "time", lambda: clock["wall"])
     auxiliary = _required_auxiliary(object())
-    manager = _manager_with_required_auxiliary(auxiliary)
-    executor = ControlledExecutor()
-    _row_id, waiter = _enqueue_blocking_media_edit(
-        retained_queue, io.BufferedReader(io.BytesIO(b"media")), "10"
-    )
-    scheduler = OutboundQueueScheduler(retained_queue, manager, executor, worker_count=1)
+    scheduler = _scheduler(retained_queue, auxiliary)
+    edit_id, _waiter = _enqueue_edit(retained_queue, "10")
+    _answer(scheduler, RetryAfter(121))
 
+    later_id, _waiter = _enqueue_edit(retained_queue, "10")
+    low_id, _waiter = _enqueue_edit(retained_queue, "10", "low")
+    same_bot, _waiter = _enqueue_edit(retained_queue, "10", chat_id=68)
+    other_bot, _waiter = _enqueue_edit(retained_queue, chat_id=69)
     scheduler.dispatch_once()
-    assert executor.submissions[0][1][3].sender is auxiliary.bot
-    executor.submissions[0][2].set_exception(RetryAfter(121))
+    assert set(_submitted(scheduler)[1:]) == {same_bot, other_bot}
+    for _function, _args, future in scheduler.executor.submissions[1:]:
+        future.set_result("sent")
     scheduler.harvest_completed()
-    clock.update(monotonic=221.0, wall=1121.0)
-    scheduler.dispatch_once()
 
-    assert executor.submissions[1][1][3].sender is auxiliary.bot
-    executor.submissions[1][2].set_result(Mock())
-    scheduler.harvest_completed()
-    assert waiter.done()
+    clock.now = 221.0
+    for _ in range(3):
+        _answer(scheduler, "edited")
+    assert _submitted(scheduler)[3:] == [edit_id, later_id, low_id]
+    assert {args[3].sender for _function, args, _future in scheduler.executor.submissions[3:]} == {auxiliary.bot}
 
 
-@pytest.mark.parametrize(
-    ("change", "expected_error"),
-    [("disabled", RequiredSenderUnavailableError), ("replaced", RetryAfter)],
-)
-def test_blocking_media_retry_fails_when_required_auxiliary_changes(
-    retained_queue: OutboundQueue,
-    monkeypatch: pytest.MonkeyPatch,
-    change: str,
-    expected_error: type[BaseException],
+@pytest.mark.parametrize("refused_during_the_stop", [False, True])
+def test_media_edit_that_waits_at_a_stop_is_sent_once_after_the_restart(
+    tmp_path: Path, make_queue, clock: SimpleNamespace, refused_during_the_stop: bool
 ) -> None:
-    clock = {"monotonic": 100.0, "wall": 1000.0}
-    monkeypatch.setattr(outbound.time, "monotonic", lambda: clock["monotonic"])
-    monkeypatch.setattr(outbound.time, "time", lambda: clock["wall"])
-    auxiliary = _required_auxiliary(object())
-    manager = _manager_with_required_auxiliary(auxiliary)
-    completed = Mock()
-    executor = ControlledExecutor()
-    row_id, waiter = _enqueue_blocking_media_edit(
-        retained_queue, io.BufferedReader(io.BytesIO(b"media")), "10"
-    )
-    manager._queued_completion_callbacks[row_id] = completed
-    scheduler = OutboundQueueScheduler(retained_queue, manager, executor, worker_count=1)
-
+    queue = make_queue(tmp_path)
+    row_id, waiter = _enqueue_edit(queue)
+    scheduler = _scheduler(queue)
     scheduler.dispatch_once()
-    executor.submissions[0][2].set_exception(RetryAfter(121))
-    scheduler.harvest_completed()
-    if change == "disabled":
-        auxiliary.disabled = True
-    else:
-        auxiliary.bot = object()
-    clock.update(monotonic=221.0, wall=1121.0)
-    scheduler.dispatch_once()
-
-    with pytest.raises(expected_error):
-        waiter.result()
-    assert len(executor.submissions) == 1
-    assert manager._bot is not auxiliary.bot
-    assert manager._queued_completion_callbacks == {}
-    completed.assert_called_once_with()
-
-
-def test_blocking_media_edit_retry_exceeding_original_deadline_is_terminal(
-    retained_queue: OutboundQueue, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    clock = {"monotonic": 100.0, "wall": 1000.0}
-    monkeypatch.setattr(outbound.time, "monotonic", lambda: clock["monotonic"])
-    monkeypatch.setattr(outbound.time, "time", lambda: clock["wall"])
-    metrics = Metrics()
-    retained_queue.metrics = metrics
-    row_id, waiter = _enqueue_blocking_media_edit(retained_queue, io.BufferedReader(io.BytesIO(b"media")))
-    executor = ControlledExecutor()
-    scheduler = OutboundQueueScheduler(retained_queue, RecordingAdapter(), executor, worker_count=1)
-
-    scheduler.dispatch_once()
-    executor.submissions[0][2].set_exception(RetryAfter(301))
-    scheduler.harvest_completed()
-
-    with pytest.raises(RetryAfter):
-        waiter.result()
-    assert row_id not in scheduler.blocking_media_retries
-    rendered = generate_latest(metrics.registry).decode()
-    assert 'etm_outbound_completions_total{operation="edit_message_media",outcome="failure",priority="blocking",sender_kind="main"} 1.0' in rendered
-    assert 'etm_outbound_queue_lifetime_seconds_count{operation="edit_message_media",outcome="failure",priority="blocking"} 1.0' in rendered
-    assert 'etm_outbound_executor_attempt_duration_seconds_count{operation="edit_message_media",outcome="failure",priority="blocking"} 1.0' in rendered
-
-
-def test_repeated_blocking_media_edit_retry_cannot_extend_original_deadline(
-    retained_queue: OutboundQueue, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    clock = {"monotonic": 100.0, "wall": 1000.0}
-    monkeypatch.setattr(outbound.time, "monotonic", lambda: clock["monotonic"])
-    monkeypatch.setattr(outbound.time, "time", lambda: clock["wall"])
-    _row_id, waiter = _enqueue_blocking_media_edit(retained_queue, io.BufferedReader(io.BytesIO(b"media")))
-    executor = ControlledExecutor()
-    scheduler = OutboundQueueScheduler(retained_queue, RecordingAdapter(), executor, worker_count=1)
-
-    scheduler.dispatch_once()
-    executor.submissions[0][2].set_exception(RetryAfter(121))
-    scheduler.harvest_completed()
-    clock.update(monotonic=221.0, wall=1121.0)
-    scheduler.dispatch_once()
-    executor.submissions[1][2].set_exception(RetryAfter(180))
-    scheduler.harvest_completed()
-
-    with pytest.raises(RetryAfter):
-        waiter.result()
-    assert not scheduler.blocking_media_retries
-
-
-def test_blocking_media_edit_retry_keeps_same_chat_fifo_barrier(
-    retained_queue: OutboundQueue, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    clock = {"monotonic": 100.0, "wall": 1000.0}
-    monkeypatch.setattr(outbound.time, "monotonic", lambda: clock["monotonic"])
-    monkeypatch.setattr(outbound.time, "time", lambda: clock["wall"])
-    row_id, waiter = _enqueue_blocking_media_edit(retained_queue, io.BufferedReader(io.BytesIO(b"media")))
-    later_id, later_waiter = retained_queue.enqueue_many(
-        [QueueRequest("send_message", (), {"chat_id": 67, "text": "later", "_send_mode": "blocking"})],
-        lambda _operation: send_message,
-    )
-    executor = ControlledExecutor()
-    scheduler = OutboundQueueScheduler(retained_queue, RecordingAdapter(), executor, worker_count=1)
-
-    scheduler.dispatch_once()
-    executor.submissions[0][2].set_exception(RetryAfter(121))
-    scheduler.harvest_completed()
-    scheduler.dispatch_once()
-    assert len(executor.submissions) == 1
-    clock.update(monotonic=221.0, wall=1121.0)
-    scheduler.dispatch_once()
-    assert executor.submissions[1][1][0].id == row_id
-    executor.submissions[1][2].set_result("edited")
-    scheduler.harvest_completed()
-    assert waiter.result() == "edited"
-    scheduler.dispatch_once()
-    assert executor.submissions[2][1][0].id == later_id
-    executor.submissions[2][2].set_result("later")
-    scheduler.harvest_completed()
-    assert later_waiter.result() == "later"
-
-
-def test_stop_and_drain_fails_delayed_blocking_media_edit_without_retrying(
-    retained_queue: OutboundQueue, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    clock = {"monotonic": 100.0, "wall": 1000.0}
-    monkeypatch.setattr(outbound.time, "monotonic", lambda: clock["monotonic"])
-    monkeypatch.setattr(outbound.time, "time", lambda: clock["wall"])
-    _row_id, waiter = _enqueue_blocking_media_edit(retained_queue, io.BufferedReader(io.BytesIO(b"media")))
-    executor = ControlledExecutor()
-    scheduler = OutboundQueueScheduler(retained_queue, RecordingAdapter(), executor, worker_count=1)
-
-    scheduler.dispatch_once()
-    executor.submissions[0][2].set_exception(RetryAfter(121))
-    scheduler.harvest_completed()
+    scheduler.executor.submissions[0][2].set_exception(RetryAfter(121))
+    if not refused_during_the_stop:
+        scheduler.harvest_completed()
     scheduler.stop_and_drain(timeout=0.0)
-    clock.update(monotonic=221.0, wall=1121.0)
-    scheduler.dispatch_once()
-
     with pytest.raises(SchedulerStoppedError):
-        waiter.result()
-    assert len(executor.submissions) == 1
+        waiter.result(timeout=0)
+    assert _submitted(scheduler) == [row_id]
+    queue.close()
 
-
-def test_blocking_media_edit_non_retry_after_failure_is_terminal(retained_queue: OutboundQueue) -> None:
-    _row_id, waiter = _enqueue_blocking_media_edit(retained_queue, io.BufferedReader(io.BytesIO(b"media")))
-    executor = ControlledExecutor()
-    scheduler = OutboundQueueScheduler(retained_queue, RecordingAdapter(), executor, worker_count=1)
-
+    queue = make_queue(tmp_path)
+    scheduler = _scheduler(queue)
+    clock.now += TelegramBotManager.BLOCKING_SEND_TIMEOUT + 1  # Its caller would have given up by now.
+    _answer(scheduler, RetryAfter(121))
+    clock.now += 121
+    _answer(scheduler, "edited")
     scheduler.dispatch_once()
-    executor.submissions[0][2].set_exception(TelegramError("terminal"))
-    scheduler.harvest_completed()
+    assert _submitted(scheduler) == [row_id] * 2
+    assert queue.heads() == []
 
-    with pytest.raises(TelegramError, match="terminal"):
-        waiter.result()
-    assert not scheduler.blocking_media_retries
+
+def test_media_edit_refused_after_a_chat_migration_waits_in_the_new_chat(
+    retained_queue: OutboundQueue, clock: SimpleNamespace
+) -> None:
+    scheduler = _scheduler(retained_queue)
+    manager = scheduler.adapter
+    manager._bot = Mock()
+    manager._bot.edit_message_media.side_effect = [ChatMigrated(68), RetryAfter(121), "edited"]
+    manager.channel = SimpleNamespace(chat_binding=SimpleNamespace(chat_migration_by_id=Mock()))
+    edit_id, waiter = _enqueue_edit(retained_queue)
+
+    def run() -> None:
+        scheduler.dispatch_once()
+        for function, args, future in scheduler.executor.submissions:
+            if not future.done():
+                try:
+                    future.set_result(function(*args))
+                except Exception as error:
+                    future.set_exception(error)
+        scheduler.harvest_completed()
+
+    run()
+    later_id, _waiter = enqueue(retained_queue, 68, _send_mode="blocking")
+    run()
+    run()
+    assert _submitted(scheduler) == [edit_id] * 2
+    assert manager._bot_chat_disabled_until == {(None, 68): 221.0}
+    clock.now = 221.0
+    run()
+    run()
+    assert waiter.result(timeout=0) == "edited"
+    assert _submitted(scheduler) == [edit_id] * 3 + [later_id]
+    assert [call.args[1] for call in manager._bot.edit_message_media.call_args_list] == [67, 68, 68]
+
+
+@pytest.mark.parametrize("waits", [[301], [121, 180]])
+def test_blocking_media_edit_does_not_wait_longer_than_its_caller(
+    retained_queue: OutboundQueue, clock: SimpleNamespace, waits: list[int]
+) -> None:
+    _row_id, waiter = _enqueue_edit(retained_queue)
+    scheduler = _scheduler(retained_queue)
+    for wait in waits:
+        assert not waiter.done()
+        _answer(scheduler, RetryAfter(wait))
+        clock.now += wait
+
+    with pytest.raises(RetryAfter):
+        waiter.result(timeout=0)
+    assert retained_queue.heads() == []
+
+
+@pytest.mark.parametrize("error", [BadRequest("Message to edit not found"), NetworkError("connection lost")])
+def test_blocking_media_edit_that_fails_otherwise_is_not_sent_again(
+    retained_queue: OutboundQueue, error: TelegramError
+) -> None:
+    _row_id, waiter = _enqueue_edit(retained_queue)
+    _answer(_scheduler(retained_queue), error)
+
+    with pytest.raises(type(error)):
+        waiter.result(timeout=0)
+    assert retained_queue.heads() == []
 
 
 def test_blocking_text_edit_retry_after_remains_terminal(retained_queue: OutboundQueue) -> None:
-    row_id, waiter = retained_queue.enqueue_many(
+    _row_id, waiter = retained_queue.enqueue_many(
         [QueueRequest(
             "edit_message_text", (), {
                 "chat_id": 67, "message_id": 4, "text": "updated", "_send_mode": "blocking",
-                "_required_sender_bot_id": "auxiliary",
+                "_required_sender_bot_id": "__main__",
             },
         )],
         lambda _operation: edit_message_text,
     )
-    executor = ControlledExecutor()
-    scheduler = OutboundQueueScheduler(retained_queue, RecordingAdapter(), executor, worker_count=1)
-
+    scheduler = _scheduler(retained_queue)
     scheduler.dispatch_once()
-    executor.submissions[0][2].set_exception(RetryAfter(121))
+    scheduler.executor.submissions[0][2].set_exception(RetryAfter(121))
     scheduler.harvest_completed()
 
     with pytest.raises(RetryAfter):
-        waiter.result()
-    assert row_id not in scheduler.blocking_media_retries
+        waiter.result(timeout=0)
+    assert retained_queue.heads() == []
 
 
 def test_later_blocking_row_overtakes_retained_normal_row_after_cooldown(

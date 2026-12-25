@@ -1993,7 +1993,7 @@ class TelegramBotManager(LocaleMixin):
                     row.operation, telegram_args, telegram_kwargs, error.new_chat_id
                 )
                 self._rewind_queued_files(telegram_args, telegram_kwargs)
-                if getattr(row, "priority", 1) <= 0:
+                if getattr(row, "priority", 1) <= 0 or row.operation == "edit_message_media":
                     raw_args, raw_kwargs = self._outbound_queue.decode_payload_raw(row.payload)
                     raw_args, raw_kwargs = self._rewrite_queued_chat_id(
                         row.operation, raw_args, raw_kwargs, error.new_chat_id
@@ -2384,7 +2384,7 @@ class TelegramBotManager(LocaleMixin):
     def record_queued_failure(
         self, row, error: BaseException, selection: SenderSelection
     ) -> QueuedCompletionDecision:
-        if row.priority <= 0 and isinstance(error, QueuedChatMigrationRetry):
+        if isinstance(error, QueuedChatMigrationRetry):
             return QueuedCompletionDecision(
                 QueuedCompletionKind.RETRY_EVENTUAL,
                 time.monotonic() + error.retry_delay,
@@ -2480,12 +2480,16 @@ class TelegramBotManager(LocaleMixin):
                     affinities = self._membership_failure_affinities = {}
                 affinities.setdefault(key, set()).add(row.slave_id)
 
-        if row.priority <= 0 and isinstance(error, telegram.error.RetryAfter):
+        if isinstance(error, telegram.error.RetryAfter):
             retry_after = self._retry_after_seconds(error)
-            retry_at = time.monotonic() + retry_after
-            self._record_flood_wait(row, selection, telegram_chat_id, retry_at)
-            self._report_retry_after(row, operation, error, retry_after)
-            return QueuedCompletionDecision(QueuedCompletionKind.RETRY_EVENTUAL, retry_at)
+            # A blocking media edit waits too, but not longer than its caller. After a restart it has no caller.
+            if row.priority <= 0 or operation == "edit_message_media" and (
+                    row.id not in self._outbound_queue.waiters or time.time() + retry_after
+                    <= row.created_at + self._outbound_queue.blocking_timeout(row.payload)):
+                retry_at = time.monotonic() + retry_after
+                self._record_flood_wait(row, selection, telegram_chat_id, retry_at)
+                self._report_retry_after(row, operation, error, retry_after)
+                return QueuedCompletionDecision(QueuedCompletionKind.RETRY_EVENTUAL, retry_at)
 
         if (
             row.priority <= 0
@@ -2527,13 +2531,6 @@ class TelegramBotManager(LocaleMixin):
     def finish_discarded_delivery(self, row) -> None:
         """Finish the source delivery of a row that was discarded or held instead of sent."""
         self._run_database_update_callback(self._pop_queued_completion_callback(row.id))
-
-    def record_queued_retry_after(
-        self, row, error: telegram.error.RetryAfter, selection: SenderSelection
-    ) -> None:
-        """Record a sender/chat cooldown without completing the queued database update."""
-        self._record_flood_wait(row, selection, row.telegram_chat_id,
-                                time.monotonic() + self._retry_after_seconds(error))
 
     def remove_confirmed_non_member_affinity_for_sender_chat(
         self, sender_bot_id: str, telegram_chat_id: int

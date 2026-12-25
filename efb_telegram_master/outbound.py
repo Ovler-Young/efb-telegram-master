@@ -346,6 +346,12 @@ class QueuedCall:
     # A low row that waited so long that it may take the last sends a bot has left in a chat.
     overdue: bool = False
 
+    @property
+    def retained(self) -> bool:
+        """Whether the row stays stored during its call, as it may be sent again or its log is written after it."""
+        return (self.priority <= 0 or self.log_context is not None or self.operation in RETAINED_OPERATIONS
+                or self.operation == "edit_message_media")
+
 
 @dataclass(frozen=True)
 class SenderSelection:
@@ -383,21 +389,6 @@ class SubmittedCall:
     closeables: tuple[object, ...] = ()
     completion_retry_at: float = 0
     completion_attempts: int = 0
-
-
-@dataclass(frozen=True)
-class BlockingMediaRetry:
-    """An in-memory retry for one blocking media edit.
-
-    Blocking rows are intentionally removed before submission, so this state
-    must never survive a scheduler restart.
-    """
-
-    row: QueuedCall
-    selection: SenderSelection
-    retry_at: float
-    deadline: float
-    error: RetryAfter
 
 
 @dataclass(frozen=True)
@@ -499,12 +490,6 @@ class _NamedMediaFile(io.BufferedReader):
 
 
 class QueueAdapter(Protocol):
-    @staticmethod
-    def _rewrite_queued_chat_id(
-        operation: str, args: tuple, kwargs: dict, new_chat_id: int
-    ) -> tuple[tuple, dict]:
-        ...
-
     def _queue_operation(self, operation: str) -> Callable[..., object]:
         ...
 
@@ -528,11 +513,6 @@ class QueueAdapter(Protocol):
     def record_queued_failure(
         self, row: QueuedCall, error: BaseException, selection: SenderSelection
     ) -> QueuedCompletionDecision:
-        ...
-
-    def record_queued_retry_after(
-        self, row: QueuedCall, error: RetryAfter, selection: SenderSelection
-    ) -> None:
         ...
 
     def record_queued_success(
@@ -3025,7 +3005,6 @@ class OutboundQueueScheduler:
         # One in-flight call per Telegram topic. Topics of the same group keep
         # their own order but must not block each other. A low row blocks nothing.
         self.in_flight_destinations: set[tuple] = set()
-        self.blocking_media_retries: dict[int, BlockingMediaRetry] = {}
         self.quarantined_rows: dict[int, str] = {}
         self._row_not_before: dict[int, float] = {}
         # When the last low row of each chat was sent, in Unix time.
@@ -3231,160 +3210,6 @@ class OutboundQueueScheduler:
     ) -> None:
         self.queue.close_payload_resources(closeables)
 
-    @staticmethod
-    def _retry_after_seconds(error: RetryAfter) -> float:
-        retry_after = error.retry_after
-        return retry_after.total_seconds() if hasattr(retry_after, "total_seconds") else float(retry_after)
-
-    @staticmethod
-    def _is_blocking_media_retry(row: QueuedCall, error: BaseException) -> bool:
-        return (
-            row.priority == 1
-            and row.operation == "edit_message_media"
-            and isinstance(error, RetryAfter)
-        )
-
-    def _blocking_media_retry_row(self, row: QueuedCall, error: RetryAfter) -> QueuedCall:
-        migrated_chat_id = getattr(error, "_etm_telegram_chat_id", row.telegram_chat_id)
-        if migrated_chat_id == row.telegram_chat_id:
-            return row
-        args, kwargs = self.queue.decode_payload_raw(row.payload)
-        args, kwargs = self.adapter._rewrite_queued_chat_id(
-            row.operation, args, kwargs, migrated_chat_id
-        )
-        return replace(
-            row,
-            telegram_chat_id=migrated_chat_id,
-            payload=self.queue.encode_payload(args, kwargs),
-        )
-
-    def _fail_blocking_retry(self, retry: BlockingMediaRetry, error: BaseException) -> None:
-        # A delayed retry retains the manager's database-update context.  Claim
-        # it before completing the terminal adapter path so concurrent terminal
-        # conditions cannot consume that context or fail the waiter twice.
-        if self.blocking_media_retries.pop(retry.row.id, None) is not retry:
-            return
-        self.adapter.record_queued_failure(retry.row, error, retry.selection)
-        if retry.row.log_context is not None:
-            try:
-                self.queue.delete(retry.row.id)
-            except Exception as delete_error:
-                self._stop_for_persistence_error(delete_error)
-                return
-            self._record_terminal_discard(retry.row)
-        else:
-            self.queue.cleanup_payload_media(retry.row.payload)
-        self.queue.fail_waiter(retry.row.id, error)
-        self.queue.observe_metrics(
-            lambda metrics: metrics.record_failure(retry.row.priority, retry.row.operation, "terminal")
-        )
-        self._record_terminal_completion(retry.row, retry.selection, "failure")
-
-    def _schedule_blocking_retry_before_deadline(
-        self, retry: BlockingMediaRetry, retry_at: Optional[float] = None
-    ) -> bool:
-        """Schedule a retry only while its original wall-clock deadline remains valid."""
-        remaining = retry.deadline - time.time()
-        if remaining <= 0:
-            self._fail_blocking_retry(retry, retry.error)
-            return False
-        deadline_at = time.monotonic() + remaining
-        self._schedule_retry(deadline_at if retry_at is None else min(retry_at, deadline_at))
-        return True
-
-    def _dispatch_blocking_media_retries(self) -> None:
-        now = time.monotonic()
-        for row_id, retry in tuple(self.blocking_media_retries.items()):
-            if retry.retry_at > now:
-                self._schedule_blocking_retry_before_deadline(retry, retry.retry_at)
-                continue
-            if time.time() >= retry.deadline:
-                self._fail_blocking_retry(retry, retry.error)
-                continue
-            if self._destination_key(retry.row) in self.in_flight_destinations:
-                self._schedule_blocking_retry_before_deadline(retry)
-                continue
-            slot = self.slots.reserve()
-            if slot is None:
-                self._record_dispatch("deferred")
-                self.queue.observe_metrics(
-                    lambda metrics: metrics.record_retry(retry.row.priority, retry.row.operation, "worker_capacity")
-                )
-                self._schedule_blocking_retry_before_deadline(retry)
-                continue
-            with slot:
-                decision = self._select_sender(retry.row, now)
-                if decision is None:
-                    # The sender lookup raised: hold the row for the delay the log names.
-                    retry = self.blocking_media_retries[row_id] = replace(
-                        retry, retry_at=now + self.STALL_RESCAN_SECONDS)
-                    self._schedule_blocking_retry_before_deadline(retry, retry.retry_at)
-                    continue
-                if decision.terminal_error_class is not None:
-                    self._record_dispatch("failed")
-                    self._fail_blocking_retry(
-                        retry, RequiredSenderUnavailableError(decision.terminal_error_class)
-                    )
-                    continue
-                if decision.selection is None:
-                    self._record_dispatch("deferred")
-                    if decision.retry_at is not None:
-                        self._schedule_blocking_retry_before_deadline(retry, decision.retry_at)
-                    continue
-                if (
-                    decision.selection.sender is not retry.selection.sender
-                    or decision.selection.sender_bot_id != retry.selection.sender_bot_id
-                ):
-                    self._record_dispatch("failed")
-                    self._fail_blocking_retry(retry, retry.error)
-                    continue
-                limits_acquired = self._acquire_sender_limits(retry.row, retry.selection)
-                if limits_acquired is None:
-                    # Acquiring the sender's limits raised: hold the row for the delay the log names.
-                    retry = self.blocking_media_retries[row_id] = replace(
-                        retry, retry_at=now + self.STALL_RESCAN_SECONDS)
-                    self._schedule_blocking_retry_before_deadline(retry, retry.retry_at)
-                    continue
-                if not limits_acquired:
-                    self._record_dispatch("deferred")
-                    self.queue.observe_metrics(
-                        lambda metrics: metrics.record_retry(retry.row.priority, retry.row.operation, "local_limit")
-                    )
-                    self._schedule_blocking_retry_before_deadline(retry, now + 0.25)
-                    continue
-                closeables: tuple[object, ...] = ()
-                try:
-                    args, kwargs = self.queue.decode_payload(retry.row.payload)
-                    closeables = self.queue.payload_closeables(args, kwargs)
-                    dispatched_at = self._record_dispatch_attempt(retry.row)
-                    future = self.executor.submit(
-                        self.adapter.execute_queued_call, retry.row, args, kwargs, retry.selection
-                    )
-                except BaseException as error:
-                    self.queue.close_payload_resources(closeables)
-                    self._record_dispatch("failed")
-                    self.queue.observe_metrics(
-                        lambda metrics: metrics.record_failure(retry.row.priority, retry.row.operation, "dispatch")
-                    )
-                    self._fail_blocking_retry(retry, error)
-                    continue
-                self.blocking_media_retries.pop(row_id, None)
-                self._record_dispatch("submitted")
-                future.add_done_callback(partial(
-                    self._close_payload_on_future_completion, closeables=closeables
-                ))
-                future.add_done_callback(self._wake_on_future_completion)
-                self.in_flight[row_id] = SubmittedCall(
-                    retry.row, retry.selection, future, dispatched_at, closeables
-                )
-                slot.own(row_id)
-                self.in_flight_destinations.add(self._destination_key(retry.row))
-                self.queue.observe_metrics(
-                    lambda metrics: metrics.increment_in_flight(
-                        retry.row.priority, retry.row.operation, self._sender_kind(retry.selection)
-                    )
-                )
-
     # A sender lookup that raises defers its row instead of stopping the worker.
     SENDER_FAILURE_MESSAGE = (
         "Choosing a sender for queue row %s failed; the row stays queued and is "
@@ -3488,7 +3313,6 @@ class OutboundQueueScheduler:
             self.reconcile_sent_pending()
             if self.stopping:
                 return
-            self._dispatch_blocking_media_retries()
             if not self.slots.free:
                 if self.in_flight:
                     return  # A completion will wake us; do not scan the backlog.
@@ -3499,9 +3323,6 @@ class OutboundQueueScheduler:
                     "resetting them. Queued rows are retained."
                 )
                 self.slots.reset()
-            retry_destinations = {
-                self._destination_key(retry.row) for retry in self.blocking_media_retries.values()
-            }
             for row_id in tuple(self.quarantined_rows):
                 stored_size = self.queue.queued_stored_size(row_id)
                 if stored_size is None:
@@ -3535,7 +3356,6 @@ class OutboundQueueScheduler:
                     or row.priority < 0 and self._low_rows_full()
                     or row.overdue and not self._overdue(row)  # another one of its chat was sent in this pass
                     or self._destination_key(row) in self.in_flight_destinations
-                    or self._destination_key(row) in retry_destinations
                 ):
                     continue
                 if row.id in self.quarantined_rows:
@@ -3551,7 +3371,6 @@ class OutboundQueueScheduler:
                     self._heal_heads = True
                     continue
                 retained_bytes = sum(item.row.stored_bytes for item in self.in_flight.values())
-                retained_bytes += sum(item.row.stored_bytes for item in self.blocking_media_retries.values())
                 if retained_bytes + row.stored_bytes > self.queue.MAX_REPLAY_BYTES:
                     continue  # Existing completion/retry events release this byte budget.
                 now = time.monotonic()
@@ -3672,11 +3491,8 @@ class OutboundQueueScheduler:
                     except Exception as error:
                         self._stop_for_persistence_error(error)
                         return
-                    # Rows carrying a durable log context are retained until the
-                    # MsgLog write is committed, regardless of blocking priority.
-                    retained = row.priority <= 0 or row.log_context is not None or row.operation in RETAINED_OPERATIONS
                     closeables = self.queue.payload_closeables(args, kwargs)
-                    if not retained:
+                    if not row.retained:
                         try:
                             self.queue.delete(row.id, cleanup_media=False)
                         except Exception as delete_error:
@@ -3713,7 +3529,7 @@ class OutboundQueueScheduler:
                         self.queue.observe_metrics(
                             lambda metrics: metrics.record_failure(row.priority, row.operation, "dispatch")
                         )
-                        if retained:
+                        if row.retained:
                             self._schedule_retry(now + self.LOCAL_LIMIT_RETRY_SECONDS)
                         else:
                             self.queue.cleanup_payload_media(row.payload)
@@ -3819,26 +3635,6 @@ class OutboundQueueScheduler:
                     if isinstance(error, QueuePersistenceError):
                         self._stop_for_persistence_error(error)
                         return
-                    if self._is_blocking_media_retry(submitted.row, error):
-                        assert isinstance(error, RetryAfter)
-                        retry_after = self._retry_after_seconds(error)
-                        deadline = submitted.row.created_at + self.queue.blocking_timeout(submitted.row.payload)
-                        if not self.stopping and time.time() + retry_after <= deadline:
-                            retry_row = self._blocking_media_retry_row(submitted.row, error)
-                            self.adapter.record_queued_retry_after(
-                                retry_row, error, submitted.selection
-                            )
-                            retry_at = time.monotonic() + retry_after
-                            self.blocking_media_retries[row_id] = BlockingMediaRetry(
-                                retry_row, submitted.selection, retry_at, deadline, error
-                            )
-                            self._schedule_retry(retry_at)
-                            self.queue.observe_metrics(
-                                lambda metrics: metrics.record_retry(
-                                    submitted.row.priority, submitted.row.operation, "rate_limit"
-                                )
-                            )
-                            continue
                     decision = self.adapter.record_queued_failure(submitted.row, error, submitted.selection)
                     if decision.retry_reason == "acquisition":
                         try:
@@ -3912,7 +3708,7 @@ class OutboundQueueScheduler:
                             type(error.__cause__).__name__ if error.__cause__ else "none",
                             submitted.selection.sender_bot_id or "main",
                         )
-                    if decision.kind == "retry_eventual" and (submitted.row.priority <= 0 or unconfirmed_edit):
+                    if decision.kind == "retry_eventual":
                         if decision.retry_at is None:
                             raise RuntimeError("Retry decision requires a retry deadline.")
                         try:
@@ -3962,8 +3758,7 @@ class OutboundQueueScheduler:
                                 )
                             )
                         continue
-                    if (submitted.row.priority <= 0 or submitted.row.log_context is not None
-                            or submitted.row.operation in RETAINED_OPERATIONS):
+                    if submitted.row.retained:
                         try:
                             if self.queue.hold_failed_aggregation(row_id, error):
                                 self.queue.fail_waiter(row_id, error)
@@ -4007,18 +3802,17 @@ class OutboundQueueScheduler:
                         self.reconcile_sent_pending(row_id)
                         if self.failure is not None:
                             return
-                    if (submitted.row.log_context is None and submitted.row.priority == 1
-                            and submitted.row.operation not in RETAINED_OPERATIONS):
+                    if not submitted.row.retained:
                         self.queue.release_dependents(row_id)
                     self.adapter.record_queued_success(submitted.row, result, submitted.selection)
-                    if (submitted.row.priority <= 0 or submitted.row.operation in RETAINED_OPERATIONS) and submitted.row.log_context is None:
+                    if submitted.row.retained and submitted.row.log_context is None:
                         try:
                             self.queue.delete(row_id, successful=True)
                         except Exception as delete_error:
                             self._stop_for_persistence_error(delete_error)
                             return
                         self._record_submitted_removal(submitted.row)
-                    elif submitted.row.priority == 1 and submitted.row.log_context is None:
+                    elif submitted.row.log_context is None:
                         self.queue.cleanup_payload_media(submitted.row.payload)
                     self.queue.complete_waiter(row_id, result, submitted.selection)
                     self._record_terminal_completion(submitted.row, submitted.selection, "success")
@@ -4030,8 +3824,6 @@ class OutboundQueueScheduler:
             self.stopping = True
             self._row_not_before.clear()
             stopped_error = self.failure or SchedulerStoppedError("Outbound scheduler stopped.")
-            for retry in tuple(self.blocking_media_retries.values()):
-                self._fail_blocking_retry(retry, stopped_error)
             for row_id in tuple(self.queue.waiters):
                 if row_id not in self.in_flight:
                     self.queue.fail_waiter(row_id, stopped_error)

@@ -1228,7 +1228,9 @@ def queue_worker(manager, *answers, rows=1):
         file = {"photo": [PhotoSize("new-file", "new-unique", 100, 100)]} if media.type == "photo" else {
             "animation": Animation("new-file", "new-unique", 10, 10, 1)} if media.type == "animation" else {
             "document": Document("new-file", "new-unique")}
-        return Message(message_id, datetime.datetime.now(datetime.timezone.utc), Chat(chat_id, "supergroup"), **file)
+        transport.messages[message_id] = Message(
+            message_id, datetime.datetime.now(datetime.timezone.utc), Chat(chat_id, "supergroup"), **file)
+        return transport.messages[message_id]
 
     def queued():
         queue = manager._outbound_queue
@@ -1253,6 +1255,25 @@ def queue_worker(manager, *answers, rows=1):
     finally:
         stop.set()
         worker.join()
+
+
+def test_login_picture_refused_for_a_moment_changes_in_place(runtime):
+    """WeChat shows each new login code in the message of the first one."""
+    manager = runtime
+    handler = processor(manager)
+    post(manager, "login", MsgType.Image)
+    message = source("login", "QR code expired, please scan the new one.")
+    message.chat.members.append(message.author)
+    message.type, message.mime, message.edit, message.edit_media = MsgType.Image, "image/png", True, True
+    message.path = Path(__file__).parent.parent / "mocks" / "A.png"
+    message.file = message.path.open("rb")
+    with queue_worker(manager, RetryAfter(1), None):
+        handler.send_message(message)
+    assert [call[0] for call in manager.transport.calls] == ["edit_message_media"] * 2 + ["edit_message_caption"]
+    assert manager.transport.messages[88].caption.endswith(message.text)
+    row = MsgLog.get()
+    assert (row.master_msg_id, row.media_type, row.file_id) == ("-100.88", "Photo", "new-file")
+    assert MsgLog.select().count() == 1 and not manager._outbound_queue.has_queued_calls()
 
 
 @pytest.mark.parametrize("kind, as_file, shown", [
