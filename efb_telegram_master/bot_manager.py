@@ -1835,7 +1835,7 @@ class TelegramBotManager(LocaleMixin):
             if (row.operation == 'copy_message' and isinstance(replay, dict)
                     and error.message.lower() in {
                 'message to copy not found', "message can't be copied", 'message cannot be copied',
-                'chat not found',
+                'message_id_invalid', 'chat not found',
             }):
                 fallback_operation = replay.get('fallback_operation')
                 fallback_arguments = replay.get('fallback_kwargs')
