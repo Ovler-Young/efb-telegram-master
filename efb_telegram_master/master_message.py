@@ -213,7 +213,7 @@ class MasterMessageProcessor(LocaleMixin):
         if update.edited_message or update.edited_channel_post:
             self.logger.debug('[%s] Message is edited: %s', mid, message.edit_date)
             msg_log = self.db.get_msg_log(master_msg_id=utils.message_id_to_str(update=update), include_managed_alt=True)
-            if not msg_log or msg_log.aggregate or msg_log.slave_message_id == self.db.FAIL_FLAG:
+            if not msg_log or msg_log.aggregate or msg_log.slave_message_id.startswith(self.db.FAIL_FLAG):
                 sync_reply_text(self.bot, message,
                                 self._("Error: This message cannot be edited, and thus is not sent. (ME01)"),
                                 quote=True)
@@ -353,6 +353,7 @@ class MasterMessageProcessor(LocaleMixin):
 
         m = ETMMsg()
         log_message = True
+        slave_msg = None
         try:
             m.uid = MessageID(message_id)
             # Store Telegram message type
@@ -538,6 +539,8 @@ class MasterMessageProcessor(LocaleMixin):
             self.logger.exception("Message is not sent. (update: %s, exception: %s)", update, e)
         finally:
             if log_message:
+                if slave_msg is None and not edited:
+                    m.uid = None  # It was not delivered: its record gets the failure mark.
                 self.db.add_or_update_message_log(m, update.effective_message)
                 if m.file:
                     m.file.close()
@@ -649,7 +652,7 @@ class MasterMessageProcessor(LocaleMixin):
             master_msg_id=utils.message_id_to_str(
                 chat_id=TelegramChatID(reply.chat_id),
                 message_id=TelegramMessageID(reply.message_id)), include_managed_alt=True)
-        if not msg_log or msg_log.slave_member_uid == self.db.FAIL_FLAG:
+        if not msg_log or msg_log.slave_message_id.startswith(self.db.FAIL_FLAG):
             return self.bot.reply_error(update, self._(
                 "This message is not found in ETM database. You cannot remove it from its remote chat."
             ))

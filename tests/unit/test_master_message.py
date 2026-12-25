@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 from ehforwarderbot import MsgType, coordinator
 from ehforwarderbot.exceptions import EFBMessageError
-from telegram import Animation, Chat, Message, PhotoSize, Sticker, Update
+from telegram import Animation, Chat, Message, PhotoSize, Sticker, Update, User
 from telegram.ext import Application, TypeHandler
 from telegram.request import BaseRequest
 
@@ -41,6 +41,27 @@ def test_only_moving_stickers_are_marked(handler, monkeypatch, attachment, slave
     handler.process_telegram_message(Update(1, message=message), None, chat_id_to_str("tests.source", "group"))
     sent, = handler.sent
     assert (sent.type, sent.vendor_specific) == (slave_type, vendor_specific)
+
+
+@pytest.mark.parametrize("answer", [EFBMessageError("refused"), None], ids=["refused", "no ID given"])
+def test_message_that_was_not_delivered_is_neither_edited_nor_removed(handler, monkeypatch, answer):  # noqa: F811
+    slave, status = Mock(side_effect=[answer, EFBMessageError("no such message")]), Mock(side_effect=EFBMessageError)
+    monkeypatch.setattr(coordinator, "send_message", slave)
+    monkeypatch.setattr(coordinator, "send_status", status)
+
+    def message(number, text, **kwargs):
+        return Message(number, datetime.datetime.now().astimezone(), Chat(-100, "supergroup"),
+                       from_user=User(1, "Admin", False), text=text, **kwargs)
+
+    handler.msg(Update(1, message=message(500, "hello")), None)
+    handler.msg(Update(2, edited_message=message(500, "hello again")), None)
+    handler.delete_message(Update(3, message=message(501, "/rm", reply_to_message=message(500, "hello"))), None)
+
+    slave.assert_called_once()
+    status.assert_not_called()
+    assert [notice.text for notice in handler.notices[-2:]] == [
+        "Error: This message cannot be edited, and thus is not sent. (ME01)",
+        "This message is not found in ETM database. You cannot remove it from its remote chat."]
 
 
 class Telegram(BaseRequest):

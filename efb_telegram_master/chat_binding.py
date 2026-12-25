@@ -102,7 +102,6 @@ class ChatBindingManager(LocaleMixin):
 
     # Consts
     TELEGRAM_MIN_PROFILE_PICTURE_SIZE = 256
-    MAX_LEN_CHAT_TITLE = 255
     MAX_LEN_CHAT_DESC = 255
     MAX_LEN_SYNCED_TITLE = 128  # Telegram's limit for topic names and group titles
     CUT_NAME_MODULE = "milkice.qq"  # QQ cuts the group names it sends to 30 bytes
@@ -873,7 +872,8 @@ class ChatBindingManager(LocaleMixin):
             if topic_name is None:
                 topic_name = self._get_cached_topic_title(channel_id, chat_uid) or str(chat_uid)
             try:
-                topic = self.bot.create_forum_topic(chat_id=new_chat_id, name=self.truncate_ellipsis(topic_name, 128))
+                topic = self.bot.create_forum_topic(
+                    chat_id=new_chat_id, name=self.truncate_ellipsis(topic_name, self.MAX_LEN_SYNCED_TITLE))
                 new_thread_id = TelegramTopicID(topic.message_thread_id)
             except Exception as e:
                 self.logger.warning("Failed to create relink topic for %s: %s", slave_uid, e)
@@ -1353,10 +1353,11 @@ class ChatBindingManager(LocaleMixin):
             return self.bot.reply_error(update, self._('Channel linked ({channel}) is not found.')
                                         .format(channel=channel_id))
         channel = coordinator.slaves[channel_id]
+        picture = pic_resized = None
         try:
             chat = self.chat_manager.update_chat_obj(channel.get_chat(chat_uid), full_update=True)
 
-            self.bot.set_chat_title(tg_chat.id, self.truncate_ellipsis(chat.chat_title, self.MAX_LEN_CHAT_TITLE))
+            self.bot.set_chat_title(tg_chat.id, self.truncate_ellipsis(chat.chat_title, self.MAX_LEN_SYNCED_TITLE))
 
             desc, picture, pic_resized = self._get_chat_info_and_picture(chat, channel)
 
@@ -1820,9 +1821,10 @@ class ChatBindingManager(LocaleMixin):
         assert update.effective_message
 
         message = update.effective_message
-        chats = self.db.get_chat_assoc(master_uid=utils.chat_id_to_str(self.channel.channel_id, ChatID(str(message.chat.id))))
+        chat_id = TelegramChatID(message.migrate_to_chat_id or message.chat.id)
+        chats = self.db.get_chat_assoc(master_uid=utils.chat_id_to_str(self.channel.channel_id, ChatID(str(chat_id))))
         for i in chats:
-            self.create_topic(slave_uid=i, telegram_chat_id=TelegramChatID(message.chat.id))
+            self.create_topic(slave_uid=i, telegram_chat_id=chat_id)
 
     def create_topic(self, slave_uid: EFBChannelChatIDStr, telegram_chat_id: TelegramChatID) -> Optional[TelegramTopicID]:
         thread_id = self.db.get_topic_thread_id(slave_uid=slave_uid, topic_chat_id=telegram_chat_id)
@@ -1863,12 +1865,13 @@ class ChatBindingManager(LocaleMixin):
         elif message.migrate_to_chat_id is not None:
             from_id = ChatID(str(message.chat.id))
             to_id = ChatID(str(message.migrate_to_chat_id))
-            if str(message.migrate_to_chat_id).startswith('-100') and self.bot.get_chat_info(message.migrate_to_chat_id).is_forum:
-                self.topic_migration(update, context)
         else:
             # Per ptb filter specs, this part of code should not be reached.
             return
-        self.chat_migration_by_id(from_id, to_id)
+        self.chat_migration_by_id(from_id, to_id)  # This drops the topics of the chats, so they are made after it.
+        if (message.migrate_to_chat_id and to_id.startswith('-100')
+                and self.bot.get_chat_info(message.migrate_to_chat_id).is_forum):
+            self.topic_migration(update, context)
 
     def chat_migration_by_id(self, from_id, to_id):
         from_str = utils.chat_id_to_str(self.channel.channel_id, from_id)
