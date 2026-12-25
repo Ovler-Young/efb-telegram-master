@@ -714,12 +714,8 @@ class TelegramChannel(MasterChannel):
             new_id = e.new_chat_id
             assert isinstance(update.message, Message)
             old_id = ChatID(str(update.message.chat_id))
-            count = 0
-            for i in self.db.get_chat_assoc(master_uid=etm_utils.chat_id_to_str(self.channel_id, old_id)):
-                self.logger.debug('Migrating slave chat %s from Telegram chat %s to %s.', i, old_id, new_id)
-                self.db.remove_chat_assoc(slave_uid=i)
-                self.db.add_chat_assoc(master_uid=etm_utils.chat_id_to_str(self.channel_id, ChatID(str(new_id))), slave_uid=i)
-                count += 1
+            count = len(self.db.get_chat_assoc(master_uid=etm_utils.chat_id_to_str(self.channel_id, old_id)))
+            self.chat_binding.chat_migration_by_id(old_id, new_id)
             self.bot_manager.send_message(
                 new_id, self.ngettext("Chat migration detected.\n"
                                       "All {count} remote chat are now linked to this new group.",
