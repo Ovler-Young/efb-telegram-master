@@ -176,8 +176,8 @@ records; queue depth alone does not mean that those records are awaiting a safe
 automatic retry.
 
 Aggregation recovery and source lookups read `log_context` and ordering only;
-`aggregation_rows()` returns no payload bytes, so a large legacy inline media
-row cannot be pulled into memory by a recovery pass.
+`aggregation_rows()` returns no payload bytes, so a recovery pass cannot pull a
+large payload into memory.
 
 A dispatch pass that leaves queued rows with no retry deadline and nothing in
 flight logs `Outbound scheduler left N dispatchable head(s) undispatched ... while
@@ -215,11 +215,11 @@ WHERE delivery_hold IS NOT NULL;
 ```
 
 `python -m efb_telegram_master.queue_report` lists held rows grouped by hold and
-Telegram's error text (`held rows: Telegram's error text`) and prints
+the error text (`held rows: error text`) and prints
 `hold_reason` in a single row's details.
 
 Startup sweeps unreferenced media sidecars only for a queue of at most
-`MAX_ORPHAN_SCAN_ROWS` rows, because the sweep opens one blob reader per
+`MAX_ORPHAN_SCAN_ROWS` rows, because the sweep reads the payload of every
 queued row. A larger queue logs `Skipping the outbound media sweep` and keeps
 every sidecar; the sweep resumes as the queue drains. Delivery never depends
 on it.
@@ -227,8 +227,7 @@ on it.
 Sidecar uploads are wrapped with PTB `InputFile(read_file_handle=False)`, including
 nested input media. Passing a normal file object to PTB would otherwise read the
 whole attachment before the HTTP request, defeating the sidecar memory benefit.
-Recovered legacy media retains its original filename and MIME metadata through
-sidecar storage and multipart upload. Failed preparation removes only newly
+Failed preparation removes only newly
 created sidecars; failed decoding closes handles opened before the failure.
 Undecodable queued payloads remain held as `invalid_payload`, preserving the row
 and existing media while allowing later runnable rows to continue. This hold
@@ -267,7 +266,7 @@ Stored spellings never change between versions.
 | in_flight | `queued` / `in_flight` | Attempt recorded before submission. Only a send in progress is in this state: opening the queue settles any row a restart left here: a send or an edit back to waiting, or a send already tried once into `uncertain:TimedOut/Restart`. | None while the bot runs. |
 | uncertain | `queued` / `uncertain:<Class>[/<Cause>]` | Ambiguous result of a send that was already tried once more, or that its caller waited for: Telegram may have accepted it. `uncertain:TimedOut/Restart` is such a send a restart interrupted. An edit is retried once or dropped instead, unless it appends new messages (see the top of this guide). | `/confirm_send` on the delivered message. |
 | uncertain (operator) | `queued` / `uncertain:operator_observed_delivery` | Held offline by `hold_send` for a send already seen on Telegram. | `/confirm_send`; any configured bot is accepted. |
-| invalid_payload | `queued` / `invalid_payload` | The stored request cannot be decoded. Not evidence of delivery. | Investigate the row. |
+| invalid_payload | `queued` / `invalid_payload` | The stored request cannot be decoded, or has a payload version that is no longer read; `hold_reason` says which. Not evidence of delivery. | Investigate the row. |
 | history_failed | `queued` / `history_failed:<Class>` | History replay was rejected. Startup re-queues `RequiredSenderUnavailableError` rows that never started an attempt. | Investigate, or `/confirm_send` if it was delivered. |
 | supplement_failed | `queued` / `supplement_failed:<Class>` | The full-content attachment of a long message was rejected; the primary message is unaffected. Or a whole message with files in its text was rejected, and nothing was posted. | Investigate the row. |
 | aggregation_failed | `queued` / `aggregation_failed:<Class>` | An aggregated text batch, or a row others are ordered behind, failed for good. A batch that was never sent as one Telegram message cannot be confirmed with `/confirm_send`. A queued edit or removal that cannot be built from its own stored state (for example, its target message never came into being) is held as `aggregation_failed:IllegalAggregationTransitionError`. | Investigate the row. |

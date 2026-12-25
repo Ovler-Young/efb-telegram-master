@@ -19,9 +19,7 @@ of 32, then one target pointer publishes the complete generation. Before that
 publication, readers continue to see the previous generation. Obsolete staging
 rows are deleted in bounded batches; startup reclaims interrupted, unpublished
 generations after the schema transaction. History formatting does not load media
-bytes. Oversized legacy queue media is streamed into sidecars before dispatch,
-with filenames preserved and non-media data bounded by the queue budget. This
-encoded-data budget does not bound total process memory.
+bytes.
 
 All replay sends use the existing outbound sender selection, affinity and rate
 limits. There is no separate historical sender policy. For example, the original

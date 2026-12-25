@@ -3,7 +3,6 @@ from contextlib import closing
 import io
 import logging
 import os
-import pickle
 from pathlib import Path
 import signal
 import sqlite3
@@ -71,10 +70,6 @@ def edit_media_operation(media, chat_id, message_id, **kwargs):
 
 def enqueue(queue, *requests):
     return queue.enqueue_many(requests, operation)
-
-
-def _inserted_id(queue):
-    return queue.connection.execute("SELECT MAX(id) FROM outbound_queue").fetchone()[0]
 
 
 def media_bytes(value):
@@ -177,7 +172,7 @@ def test_payload_version_round_trip_and_invalid_shapes(tmp_path, make_queue):
     queue = make_queue(tmp_path)
     payload = queue.encode_payload((1,), {"chat_id": 2, "value": {"x": 1}})
     assert queue.decode_payload(payload) == ((1,), {"chat_id": 2, "value": {"x": 1}})
-    for invalid in (b"\x02value", b"\x01not-a-pickle", b"\x01\x80\x05K\x01."):
+    for invalid in (b"\x02value", b"\x02\x80\x05K\x01.", b"\x01" + payload[1:]):
         with pytest.raises(InvalidQueuedPayloadError):
             queue.decode_payload(invalid)
     with pytest.raises(QueueEnqueueError):
@@ -1331,8 +1326,6 @@ def test_shutdown_keeps_queued_row_and_fails_abandoned_waiter(tmp_path, make_que
 
 
 def test_failed_batch_cleans_only_new_sidecars_after_partial_preparation(tmp_path, make_queue):
-    from efb_telegram_master.outbound import _LegacyInlineBlob
-
     queue = make_queue(tmp_path)
     existing = queue._store_media_stream(io.BytesIO(b"existing"), "existing.bin")
     assert existing.storage_name is not None
@@ -1342,7 +1335,7 @@ def test_failed_batch_cleans_only_new_sidecars_after_partial_preparation(tmp_pat
 
     requests = [
         QueueRequest(
-            "send_video", (100, b"new"), {"cover": _LegacyInlineBlob(existing.storage_name)},
+            "send_video", (100, b"new"), {"cover": existing},
         ),
         QueueRequest("send_photo", (100, object()), {}),
     ]
@@ -1357,92 +1350,6 @@ def test_failed_batch_cleans_only_new_sidecars_after_partial_preparation(tmp_pat
     assert queue.connection.execute("SELECT COUNT(*) FROM outbound_queue").fetchone()[0] == 0
 
 
-def test_legacy_recovery_preserves_opaque_binary_kwargs(tmp_path, make_queue):
-    queue = make_queue(tmp_path)
-    try:
-        media = io.BytesIO(b"inline media")
-        legacy = b"\x01" + pickle.dumps(
-            ((100, media), {"api_kwargs": b"keep", "nested": {"alias": media}}), protocol=5,
-        )
-        with queue.connection:
-            queue.connection.execute(
-                "INSERT INTO outbound_queue(priority,telegram_chat_id,operation,payload,created_at) "
-                "VALUES(0,100,'send_document',?,0)", (legacy,),
-            )
-        row = queue.recover_legacy_media_payload(_inserted_id(queue))
-        args, kwargs = queue.decode_payload(row.payload)
-        try:
-            assert args[1].read() == b"inline media"
-        finally:
-            args[1].close()
-        assert kwargs["api_kwargs"] == b"keep"
-        try:
-            assert kwargs["nested"]["alias"].read() == b"inline media"
-        finally:
-            kwargs["nested"]["alias"].close()
-    finally:
-        queue.close()
-
-
-# SQLite only: injects the failure with a SQLite trigger.
-def test_failed_legacy_recovery_keeps_preexisting_media_and_external_paths(tmp_path):
-    from efb_telegram_master.outbound import _LegacyInlineBlob, _StoredMediaSnapshot
-
-    queue = OutboundQueue(tmp_path)
-    existing = queue._store_media_stream(io.BytesIO(b"existing"), "existing.bin")
-    assert existing.storage_name is not None
-    external = tmp_path / "external.bin"
-    external.write_bytes(b"external")
-    legacy = b"\x01" + pickle.dumps(
-        ((100, io.BytesIO(b"new")), {
-            "cover": _LegacyInlineBlob(existing.storage_name),
-            "api_kwargs": {"external": _StoredMediaSnapshot(
-                None, None, external.as_uri(), cleanup_external=True,
-            )},
-        }), protocol=5,
-    )
-    try:
-        with queue.connection:
-            cursor = queue.connection.execute(
-                "INSERT INTO outbound_queue(priority,telegram_chat_id,operation,payload,created_at) "
-                "VALUES(0,100,'send_video',?,0)", (legacy,),
-            )
-            queue.connection.execute(
-                "CREATE TRIGGER reject_legacy_recovery BEFORE UPDATE OF payload ON outbound_queue "
-                f"WHEN NEW.id = {int(cursor.lastrowid)} BEGIN SELECT RAISE(ABORT, 'stop'); END"
-            )
-        with pytest.raises(sqlite3.DatabaseError, match="stop"):
-            queue.recover_legacy_media_payload(int(cursor.lastrowid))
-        assert (queue.media_dir / existing.storage_name).read_bytes() == b"existing"
-        assert external.read_bytes() == b"external"
-        assert {path.name for path in queue.media_dir.iterdir()} == {existing.storage_name}
-    finally:
-        queue.close()
-
-
-def test_legacy_recovery_preserves_bytearray_with_opcode_like_contents(tmp_path, make_queue):
-    queue = make_queue(tmp_path)
-    try:
-        opaque = bytearray(b"abc\x95ABCDEFGHz")
-        legacy = b"\x01" + pickle.dumps(
-            ((100, io.BytesIO(b"inline media")), {"opaque": opaque}), protocol=5,
-        )
-        with queue.connection:
-            queue.connection.execute(
-                "INSERT INTO outbound_queue(priority,telegram_chat_id,operation,payload,created_at) "
-                "VALUES(0,100,'send_document',?,0)", (legacy,),
-            )
-        row = queue.recover_legacy_media_payload(_inserted_id(queue))
-        args, kwargs = queue.decode_payload(row.payload)
-        try:
-            assert args[1].read() == b"inline media"
-        finally:
-            args[1].close()
-        assert kwargs["opaque"] == opaque
-    finally:
-        queue.close()
-
-
 def test_prepare_failure_after_snapshot_cleans_its_new_sidecar(tmp_path, make_queue):
     queue = make_queue(tmp_path)
     existing = queue._store_media_stream(io.BytesIO(b"existing"), "existing.bin")
@@ -1455,33 +1362,6 @@ def test_prepare_failure_after_snapshot_cleans_its_new_sidecar(tmp_path, make_qu
             )
         assert (queue.media_dir / existing.storage_name).read_bytes() == b"existing"
         assert {path.name for path in queue.media_dir.iterdir()} == {existing.storage_name}
-    finally:
-        queue.close()
-
-def test_legacy_recovery_streams_memoized_distinct_bytesio_media_and_aliases(tmp_path, make_queue):
-    queue = make_queue(tmp_path)
-    first = io.BytesIO(b"first media")
-    second = io.BytesIO(b"second thumbnail")
-    legacy = b"\x01" + pickle.dumps(
-        ((100, first), {"thumbnail": second, "alias": first, "opaque": b"opaque bytes remain inline"}),
-        protocol=5,
-    )
-    try:
-        with queue.connection:
-            queue.connection.execute(
-                "INSERT INTO outbound_queue(priority,telegram_chat_id,operation,payload,created_at) "
-                "VALUES(0,100,'send_video',?,0)", (legacy,),
-            )
-        row = queue.recover_legacy_media_payload(_inserted_id(queue))
-        args, kwargs = queue.decode_payload(row.payload)
-        try:
-            assert media_bytes(args[1]) == b"first media"
-            assert media_bytes(kwargs["thumbnail"]) == b"second thumbnail"
-            assert media_bytes(kwargs["alias"]) == b"first media"
-            assert kwargs["opaque"] == b"opaque bytes remain inline"
-            assert len(list(queue.media_dir.iterdir())) == 2
-        finally:
-            queue.close_payload_resources(queue.payload_closeables(args, kwargs))
     finally:
         queue.close()
 
@@ -1540,85 +1420,6 @@ def test_partial_decode_closes_open_files_and_preserves_queued_data(tmp_path, mo
         queue.close()
 
 
-# SQLite only: the competing writer takes the SQLite write lock with BEGIN IMMEDIATE.
-def test_legacy_recovery_excludes_competing_writer_until_commit(tmp_path, monkeypatch):
-    queue = OutboundQueue(tmp_path)
-    legacy = b"\x01" + pickle.dumps(((100, io.BytesIO(b"document")), {}), protocol=5)
-    with queue.connection:
-        queue.connection.execute(
-            "INSERT INTO outbound_queue(priority,telegram_chat_id,operation,payload,created_at) "
-            "VALUES(0,100,'send_document',?,0)", (legacy,),
-        )
-    writer = """
-import sqlite3, sys
-connection = sqlite3.connect(sys.argv[1], timeout=0.1)
-try:
-    connection.execute('BEGIN IMMEDIATE')
-except sqlite3.OperationalError as error:
-    assert 'locked' in str(error), error
-    print('blocked')
-else:
-    connection.execute('UPDATE outbound_queue SET telegram_chat_id=999 WHERE id=1')
-    connection.commit()
-    print('committed')
-finally:
-    connection.close()
-"""
-
-    def compete():
-        return subprocess.run(
-            [sys.executable, "-c", writer, str(queue.path)],
-            check=True, capture_output=True, text=True, timeout=10,
-        ).stdout.strip()
-
-    original = queue._replace_legacy_media_references
-    checked = False
-
-    def after_blob_close(value, memo=None):
-        nonlocal checked
-        if not checked:
-            checked = True
-            assert compete() == "blocked"
-        return original(value, memo)
-
-    monkeypatch.setattr(queue, "_replace_legacy_media_references", after_blob_close)
-    try:
-        queue.recover_legacy_media_payload(1)
-        assert checked
-        assert compete() == "committed"
-        assert queue.load_queued(1).telegram_chat_id == 999
-    finally:
-        queue.close()
-
-
-def test_legacy_recovery_preserves_multipart_filename_and_mime(tmp_path, make_queue):
-    import httpx
-
-    queue = make_queue(tmp_path)
-    document = io.BytesIO(b"%PDF-document")
-    document.name = "report.pdf"
-    legacy = b"\x01" + pickle.dumps(((100, document), {}), protocol=5)
-    try:
-        with queue.connection:
-            queue.connection.execute(
-                "INSERT INTO outbound_queue(priority,telegram_chat_id,operation,payload,created_at) "
-                "VALUES(0,100,'send_document',?,0)", (legacy,),
-            )
-        row = queue.recover_legacy_media_payload(1)
-        args, kwargs = queue.decode_payload(row.payload)
-        try:
-            upload = queue.streaming_uploads(args)[1]
-            request = httpx.Request("POST", "https://example.invalid", files={"document": upload.field_tuple})
-            multipart = b"".join(request.stream)
-            assert b'filename="report.pdf"' in multipart
-            assert b"Content-Type: application/pdf\r\n" in multipart
-            assert b"%PDF-document" in multipart
-        finally:
-            queue.close_payload_resources(queue.payload_closeables(args, kwargs))
-    finally:
-        queue.close()
-
-
 def test_unknown_payload_version_preserves_media_until_row_is_repaired(tmp_path, make_queue):
     queue = make_queue(tmp_path)
     row_id, _ = queue.enqueue_many(
@@ -1645,19 +1446,11 @@ def test_unknown_payload_version_preserves_media_until_row_is_repaired(tmp_path,
         queue.close()
 
 
-@pytest.mark.parametrize("publication", ["enqueue", "supplement", "legacy"])
+@pytest.mark.parametrize("publication", ["enqueue", "supplement"])
 def test_queue_owner_excludes_cross_process_cleanup_during_publication(tmp_path, monkeypatch, publication, make_queue):
     queue = make_queue(tmp_path)
     if publication == "supplement":
         parent_id, _ = enqueue(queue, QueueRequest("send_message", (1, "primary"), {}))
-    elif publication == "legacy":
-        payload = b"\x01" + pickle.dumps(((1, io.BytesIO(b"owned media")), {}), protocol=5)
-        with queue.connection:
-            queue.connection.execute(
-                "INSERT INTO outbound_queue(priority,telegram_chat_id,operation,payload,created_at) "
-                "VALUES(0,1,'send_document',?,0)", (payload,),
-            )
-        parent_id = _inserted_id(queue)
     store = queue._store_media_stream
     contender = """
 import sys
@@ -1686,12 +1479,9 @@ else:
     try:
         if publication == "enqueue":
             row_id, _ = queue.enqueue_many([request], lambda _: media_operation)
-        elif publication == "supplement":
+        else:
             queue.record_telegram_completion(parent_id, b"receipt", supplement=request, operation_resolver=lambda _: media_operation)
             row_id = queue.heads()[0].id
-        else:
-            row_id = parent_id
-            queue.recover_legacy_media_payload(row_id)
     finally:
         queue.close()
     # The next owner must acquire the lock and retain the committed media.
@@ -1895,7 +1685,7 @@ def _apply(queue, directory, row_id, event):
         Event.RELEASE_ATTEMPT: lambda: queue.release_delivery_attempt(row_id),
         Event.HOLD_UNCERTAIN: lambda: queue.hold_uncertain_delivery(row_id, _ambiguous_error()),
         Event.OPERATOR_HOLD: lambda: _offline_hold(queue, directory, row_id),
-        Event.HOLD_INVALID_PAYLOAD: lambda: queue.hold_invalid_payload(row_id),
+        Event.HOLD_INVALID_PAYLOAD: lambda: queue.hold_invalid_payload(row_id, InvalidQueuedPayloadError("unreadable")),
         Event.HOLD_FAILED_HISTORY: lambda: queue.hold_failed_history(
             row_id, RequiredSenderUnavailableError("gone")),
         Event.HOLD_FAILED_SUPPLEMENT: lambda: queue.hold_failed_history(
