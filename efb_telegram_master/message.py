@@ -111,8 +111,7 @@ class ETMMsg(Message):
             self.__filename = self.__filename or os.path.basename(file.name)
 
             if self.type_telegram in (TGMsgType.Animation, TGMsgType.VideoSticker):
-                gif_file = utils.gif_conversion(file, self.deliver_to.channel_id,
-                                                webm_sticker=self.type_telegram is TGMsgType.VideoSticker)
+                gif_file = utils.gif_conversion(file, webm_sticker=self.type_telegram is TGMsgType.VideoSticker)
 
                 self.__file = gif_file
                 self.__path = gif_file.name

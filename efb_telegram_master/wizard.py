@@ -477,22 +477,10 @@ flags_settings = {
          _('Notify the user about network error every '
            'n errors received. Set to 0 to disable it.')
          ),
-    "prevent_message_removal":
-        (True, 'bool', None,
-         _('When a slave channel requires to remove a message, EFB will '
-           'ignore the request if this value is true.')
-         ),
     "auto_locale":
         (True, 'bool', None,
          _('Detect the locale from admins’ messages automatically. Locale '
            'defined in environment variables will be used otherwise.')
-         ),
-    "retry_on_error":
-        (False, 'bool', None,
-         _('Retry infinitely when an error occurred while sending request to '
-           'Telegram Bot API. Note that this may lead to repetitive message '
-           'delivery, as the respond of Telegram Bot API is not reliable, and '
-           'may not reflect the actual result.')
          ),
     "send_image_as_file":
         (False, 'bool', None,

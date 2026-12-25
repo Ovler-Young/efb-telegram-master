@@ -58,17 +58,6 @@ class SlidingWindowRateLimiter:
             self._chat_limiters[chat_id] = limiter
         return self._chat_buckets[chat_id], limiter
 
-    def global_delay(self) -> float:
-        """Return the non-consuming delay before this bot's global key is free."""
-        with self._lock:
-            return self._delay(self._global_bucket, GLOBAL_LIMIT, GLOBAL_WINDOW_SECONDS)
-
-    def chat_delay(self, chat_id: int) -> float:
-        """Return the non-consuming delay before this bot-chat key is free."""
-        with self._lock:
-            bucket, _limiter = self._chat_limiter(chat_id)
-            return self._delay(bucket, CHAT_LIMIT, CHAT_WINDOW_SECONDS)
-
     def peek_delay(self, chat_id: int, spare: int = 0) -> float:
         """Return the later of the global and bot-chat availability times, with ``spare`` more left in the chat."""
         with self._lock:
@@ -94,14 +83,6 @@ class SlidingWindowRateLimiter:
         if not self.try_acquire_global():
             return False
         return self.try_acquire_chat(chat_id)
-
-    def get_counts(self, chat_id: int) -> tuple[int, int]:
-        """Return active bot-chat and global acquisition counts for diagnostics."""
-        with self._lock:
-            chat_bucket, _limiter = self._chat_limiter(chat_id)
-            self._leak(self._global_bucket)
-            self._leak(chat_bucket)
-            return chat_bucket.count(), self._global_bucket.count()
 
     def occupancy_snapshot(self) -> dict[str, float]:
         """Return aggregate limiter occupancy without exposing chat identities."""

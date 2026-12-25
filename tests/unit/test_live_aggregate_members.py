@@ -154,7 +154,6 @@ def test_callbacks_bind_requester_and_expire_and_recheck_source_route(handler):
 
 
 def test_rm_selected_source_updates_only_after_source_success(handler, monkeypatch):
-    handler.channel.flag.config['prevent_message_removal'] = False
     deleted = []
     handler.bot.delete_message = lambda *args, **kwargs: deleted.append(args)
     target = container(handler)
@@ -232,7 +231,6 @@ def test_single_message_paths_and_deferred_aggregate_reactions(handler, monkeypa
     statuses = []
     deleted = []
     monkeypatch.setattr(coordinator, 'send_status', statuses.append)
-    handler.channel.flag.config['prevent_message_removal'] = False
     handler.bot.delete_message = lambda *args, **kwargs: deleted.append(args)
     handler.bot.transport.messages[88] = target
     handler.bot.edit_message_text = handler.bot.transport.edit_message_text

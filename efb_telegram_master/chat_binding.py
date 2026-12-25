@@ -1316,9 +1316,6 @@ class ChatBindingManager(LocaleMixin):
             return self.bot.reply_error(update, self._('Send /update_info to a group where this bot is a group admin '
                                                        'to update group title, description and profile picture.'))
 
-        # if update.effective_chat.is_forum:
-        #     return self.update_thread_info(update, context)
-
         forwarded_from_chat = get_forwarded_chat(update.effective_message)
         if forwarded_from_chat and forwarded_from_chat.type == ChatType.CHANNEL:
             tg_chat = forwarded_from_chat
@@ -1818,49 +1815,6 @@ class ChatBindingManager(LocaleMixin):
         if self.bot.bot_pool:
             self.bot.bot_pool.on_bot_left_chat(left_member_id, message.chat.id)
 
-    def update_thread_info(self, update: Update, context: CallbackContext):
-        assert isinstance(update, Update)
-        assert update.effective_message
-        assert update.effective_chat
-
-        thread_id = update.effective_message.message_thread_id
-        if not thread_id:
-            return self.bot.reply_error(update, self._("No topic found."))
-        slave_origin_uid = self.db.get_topic_slave(
-            topic_chat_id=TelegramChatID(update.effective_message.chat_id),
-            message_thread_id=TelegramTopicID(thread_id) if thread_id else None
-        )
-        if not slave_origin_uid:
-            return self.bot.reply_error(update, self._("This topic is not managed by this bot. Update failed"))
-        channel_id, chat_uid, _ = utils.chat_id_str_to_id(slave_origin_uid)
-        if channel_id not in coordinator.slaves:
-            self.logger.exception(f"Channel linked ({channel_id}) is not found.")
-            return self.bot.reply_error(update, self._('Channel linked ({channel}) is not found.')
-                                        .format(channel=channel_id))
-        channel = coordinator.slaves[channel_id]
-        etm_chat: ETMChatType = self.chat_manager.get_chat(channel_id, chat_uid, build_dummy=True)
-        try:
-            self._set_topic_name(etm_chat, TelegramChatID(update.effective_chat.id), TelegramTopicID(thread_id),
-                                 self._topic_title(etm_chat), icon_custom_emoji_id="")
-            sync_reply_text(self.bot, update.effective_message, self._('Chat details updated.'))
-        except EFBChatNotFound:
-            self.logger.exception("Chat linked (%s) is not found in the slave channel "
-                                  "(%s).", channel_id, chat_uid)
-            return self.bot.reply_error(update, self._("Chat linked ({chat_uid}) is not found in the slave channel "
-                                                       "({channel_name}, {channel_id}).")
-                                        .format(channel_name=channel.channel_name, channel_id=channel_id,
-                                                chat_uid=chat_uid))
-        except TelegramError as e:
-            self.logger.exception("Error occurred while update chat details.")
-            return self.bot.reply_error(update, self._('Error occurred while update chat details.\n'
-                                                       '{0}'.format(e.message)))
-        except EFBOperationNotSupported:
-            return self.bot.reply_error(update, self._('No profile picture provided from this chat.'))
-        except Exception as e:
-            self.logger.exception("Unknown error caught when querying chat.")
-            return self.bot.reply_error(update, self._('Error occurred while update chat details. \n'
-                                                       '{0}'.format(e)))
-
     def topic_migration(self, update: Update, context: CallbackContext):
         assert isinstance(update, Update)
         assert update.effective_message
@@ -1944,19 +1898,6 @@ class ChatBindingManager(LocaleMixin):
             name=f"HistoryMigration-{slave_chat_id}"
         )
         migration_thread.start()
-
-    def _migrate_chat_history_background(self, slave_chat_id: EFBChannelChatIDStr,
-                                         tg_chat_id: int, thread_id: Optional[TelegramTopicID] = None,
-                                         storage_key: Optional[Tuple[TelegramChatID, TelegramMessageID]] = None):
-        """Background method that performs the actual migration work.
-
-        Args:
-            slave_chat_id: The slave chat identifier
-            tg_chat_id: The Telegram chat ID to migrate messages to
-            thread_id: Optional thread ID for forum groups
-            storage_key: Original link-session message for the empty-history notice
-        """
-        self._queue_and_process_history_migration(slave_chat_id, tg_chat_id, thread_id, storage_key)
 
     def resume_pending_history_migrations(self):
         try:

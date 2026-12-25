@@ -160,23 +160,9 @@ class AuxiliaryBot:
         """Consume global then bot-chat capacity without waiting or rollback."""
         return self._rate_limiter.try_acquire(chat_id)
 
-    def get_chat_send_count(self, chat_id: int) -> int:
-        """Return this bot's current per-chat sliding-window send count."""
-        chat_count, _global_count = self._rate_limiter.get_counts(chat_id)
-        return chat_count
-
     def rate_limit_occupancy_snapshot(self) -> Dict[str, float]:
         """Return aggregate rate-limit occupancy without exposing chat identities."""
         return self._rate_limiter.occupancy_snapshot()
-
-    def get_known_member_chat_ids(self) -> set[int]:
-        """Return chat IDs where this bot is currently cached as a member."""
-        with self._membership_lock:
-            return {
-                chat_id
-                for chat_id, (is_member, _timestamp) in self._membership_cache.items()
-                if is_member
-            }
 
     def get_membership_cache_snapshot(self) -> Dict[str, int]:
         """Return membership cache counts without exposing chat IDs."""

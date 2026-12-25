@@ -413,7 +413,6 @@ class TelegramBotManager(LocaleMixin):
     DEFAULT_HTTPX_POOL_MULTIPLIER = 2.0
     HTTPX_POOL_MULTIPLIER_ENV = "ETM_HTTPX_POOL_MULTIPLIER"
     BLOCKING_SEND_TIMEOUT = 300.0
-    BLOCKING_SEND_TARGET_SLAVE_ID = "__blocking__"
     TELEGRAM_RATE_LIMIT_FALLBACK_SECONDS = 60.0
     MEMBERSHIP_RECHECK_SECONDS = 0.25
     SHUTDOWN_DRAIN_TIMEOUT = 5.0
@@ -442,19 +441,12 @@ class TelegramBotManager(LocaleMixin):
     _send_worker_stop: threading.Event
     _stopping: threading.Event
     _cleanup_tls: threading.local
-    _aux_recent_use: dict[int, float]
 
     class Decorators:
-        logger = logging.getLogger(__name__)
         _POSITIONAL_CHAT_ID_INDICES = {
             'edit_message_text': 1,
             'edit_message_media': 1,
         }
-
-        @classmethod
-        def exception_filter(cls, exception: Exception):
-            cls.logger.exception("Exception: %s while sending request to Telegram server.", exception)
-            return isinstance(exception, telegram.error.TimedOut)
 
         @classmethod
         def retry_on_chat_migration(cls, fn: Callable):
@@ -561,7 +553,6 @@ class TelegramBotManager(LocaleMixin):
         self._graceful_stop_lock = threading.Lock()
         self._graceful_stop_complete = False
         self._manual_polling_stop_event: Optional[asyncio.Event] = None
-        self._aux_recent_use: dict[int, float] = {}  # chat_id -> timestamp of last aux bot use
         self.logger.debug("Rate limiter initialized...")
 
         # Initialize auxiliary bot pool
@@ -584,7 +575,6 @@ class TelegramBotManager(LocaleMixin):
         self._retry_after_report_at: dict[tuple[str, str, str], float] = {}
         self._queued_completion_callbacks: dict[int, Optional[Callable[[], None]]] = {}
         self._queued_db_log_context_lock = threading.Lock()
-        self._last_metrics_snapshot = 0.0
         from .etm_metrics import Metrics
         metrics_top_n, metrics_endpoint = self._parse_metrics_config(config.get('metrics'), self.logger)
         self._metrics = Metrics(namespace="etm")

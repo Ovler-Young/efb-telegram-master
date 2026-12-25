@@ -189,7 +189,6 @@ REQUIRED_SENDER_OPERATIONS = frozenset({
 })
 # A send that quotes a message names the bot that posted it; another bot can still send it without the quote.
 REPLY_SENDER_OPERATIONS = frozenset({"send_photo", "send_animation", "send_document", "send_sticker"})
-SCHEDULER_KEYS = frozenset({"_send_mode", "_slave_id", "_required_sender_bot_id"})
 _DIRECT_MEDIA_ARGUMENTS = {
     "send_animation": _DirectMediaArgument(1, "animation", Animation),
     "send_audio": _DirectMediaArgument(1, "audio", Audio),

@@ -345,7 +345,7 @@ def test_migrate_chat_history_enqueues_ordered_batches_and_clears_pending_entrie
     with patch.object(manager.db, "get_recent_messages", return_value=msg_logs), \
          patch.object(manager.db, "get_msg_log", return_value=source), \
          patch.object(manager.bot, "enqueue_history_operation", side_effect=waiters) as enqueue:
-        manager._migrate_chat_history_background("tests.mocks.slave.chat", 12345)
+        manager._queue_and_process_history_migration("tests.mocks.slave.chat", 12345)
 
     assert enqueue.call_count == 4
     assert [call.kwargs["operation"] for call in enqueue.call_args_list] == [
