@@ -14,11 +14,15 @@ A QQ ID is ``<group>_<message ID>``, a Telegram message is ``<chat ID>.<message 
 becomes the line with a link to that copy; QQ is not asked.
 
 The middleware does nothing until a file ``<QQ ID>.go`` is in its data folder. Then it lets the QQ plugin build the
-forward once more, keeps every part for itself, and gives ETM's queue one edit of the old message. It sends nothing.
-Any doubt leaves the message as it is. ``<QQ ID>.undo`` puts the old text back. What happened is in the file ``log``
-there; the rows before and after are ``<QQ ID>.before`` and ``.after``.
-``<QQ ID>.incomplete`` is a message with too few pictures, ``<QQ ID>.unsettled`` one whose edit Telegram refused or did
-not answer. While one is there, no other forward is begun.
+forward once more, keeps every part for itself, and gives ETM's queue one edit of the old message, or several if it has
+many pictures: each brings a few more, and the message reads right after each. It sends nothing. Any doubt leaves the
+message as it is. ``<QQ ID>.undo`` puts the old text back. What happened is in the file ``log`` there; the rows before
+and after are ``<QQ ID>.before`` and ``.after``.
+
+Up to three Telegram chats are worked on at a time, and in each one message after the other, in the order of the list.
+An edit that Telegram puts off holds up only the forwards of its own chat. ``<QQ ID>.incomplete`` is a message with too
+few pictures, ``<QQ ID>.unsettled`` one whose edit Telegram refused or did not answer, or that has only the beginning
+of its forward. While one is there, no other forward of its QQ group is begun.
 """
 import asyncio
 import copy
@@ -47,6 +51,7 @@ from efb_telegram_master.aggregation_states import ContextKind, _member_identiti
 from efb_telegram_master.db import MsgLog, MsgLogMember, database
 from efb_telegram_master.delivery_states import RowState, classify
 from efb_telegram_master.live_aggregate import _INPUT_MEDIA
+from efb_telegram_master.msg_type import TGMsgType
 from efb_telegram_master.outbound import (
     RICH_MEDIA_KEY,
     RICH_MEDIA_SLOT,
@@ -63,12 +68,20 @@ from efb_telegram_master.queued_log import (
 NOTE = "[合并转发消息无法获取]"
 FAILED = (NOTE, "[Image ", "[Video ")
 FETCH_SECONDS = 600
+# So many new pictures go in with one edit. Telegram may put an edit with many off again and again, and each new try
+# uploads them all.
+PORTION = 4
+AT_ONCE = 3  # So many messages are in work at the same time, without those that wait for Telegram or for live messages.
 # ETM does not keep an edit without files after two lost answers.
 DROPPED = "UNKNOWN whether the edit is in the message; ETM dropped it. Set .go again, or .undo"
 
 
 class Left(Exception):
     """The message stays as it is; the text says why."""
+
+
+class Busy(Left):
+    """Another change of the message is still to come from ETM's queue."""
 
 
 class NotYet(Exception):
@@ -94,6 +107,17 @@ def has_forward(aggregate, uid):
     """Whether the forward is among the members, in place of the note."""
     return bool(aggregate) and any(
         member["source_id"] == uid and member_message(member).text != NOTE for member in aggregate["children"])
+
+
+def own_parts(aggregate, uid):
+    """The parts of the forward that are in the message."""
+    return [member for member in aggregate["children"] if is_own(member_identity(member), uid)] if has_forward(
+        aggregate, uid) else []
+
+
+def count_of_all(parts):
+    """How many parts the forward has, from the first of those that are in the message."""
+    return (message_part(member_message(parts[0])) or {"total": 1})["total"]
 
 
 def changes_only(context, aggregate, uid):
@@ -134,6 +158,7 @@ class ForwardEdit(Middleware):
         self.lock = threading.Lock()
         self.fetching = None  # QQ ID of the forward that is being fetched, and the member it replaces.
         self.parts, self.faults = [], []
+        self.told = False
         self.manager = coordinator.master.bot_manager
         self.live = self.manager.live_aggregation
         self.queue = self.live.queue
@@ -171,7 +196,7 @@ class ForwardEdit(Middleware):
                                      source_time=slaves._source_time(message))
         return {**member, "display_prefix": old["display_prefix"], "author_name": old["author_name"]}
 
-    # The work, one message at a time
+    # The work, one message at a time in each Telegram chat
 
     @staticmethod
     def _qq_is_there():
@@ -179,45 +204,74 @@ class ForwardEdit(Middleware):
         return qq.is_logged_in and qq.is_connected
 
     def _watch(self):
-        told = False
+        works, resting = {}, set()  # By Telegram chat: QQ ID, name of the marker and work; where the bot has to wait.
         while not self.live.scheduler.stopping:
-            time.sleep(2)
+            time.sleep(1)
             self.qq_was_there = self.qq_was_there or self._qq_is_there()
-            for uid in self.targets:
+            for uid, (container, _) in self.targets.items():
+                chat = container.split(".")[0]
                 for name, action in (("go", self._edit), ("undo", self._undo)):
-                    marker = self.folder / f"{uid}.{name}"
-                    if not marker.exists() or name == "go" and self._stopped(uid):
-                        continue
-                    settled = False
-                    try:
-                        outcome = self._swap(uid, name) if uid in self.links else action(uid)
-                        settled = not outcome.startswith("UNKNOWN")
-                    except NotYet:
-                        if not told:
-                            self._log(uid, name, "waits: QQ is not connected yet")
-                        told = True
-                        continue
-                    except Left as reason:
-                        outcome = f"left as it is: {reason}"
-                    except Exception:
-                        outcome = "stopped by an error\n" + traceback.format_exc()
-                    if self.live.scheduler.stopping:
-                        return  # The marker stays, so that the next start goes on.
-                    self._log(uid, name, outcome)
-                    if settled:
-                        for state in ("incomplete", "unsettled"):
-                            (self.folder / f"{uid}.{state}").unlink(missing_ok=True)
-                    if outcome.startswith("INCOMPLETE"):
-                        marker.rename(self.folder / f"{uid}.incomplete")
-                    elif outcome.startswith(("UNKNOWN", "left as it is: Telegram refused the edit")):
-                        marker.rename(self.folder / f"{uid}.unsettled")
-                    else:
-                        marker.unlink()
+                    if (chat not in works and len(works.keys() - resting) < AT_ONCE
+                            and (self.folder / f"{uid}.{name}").exists() and not (name == "go" and self._stopped(uid))):
+                        works[chat] = uid, name, self._swap(uid, name) if uid in self.links else action(uid)
+            for chat in sorted(works, key=resting.__contains__):
+                if chat in resting and len(works.keys() - resting) >= AT_ONCE:
+                    continue  # A wait of the bot can end for many chats at the same time.
+                rests = self._go_on(*works[chat])
+                resting.discard(chat)
+                if rests is None:
+                    del works[chat]
+                elif rests:
+                    resting.add(chat)
+
+    def _go_on(self, uid, name, work):
+        """Go on with the work until it has to wait. Gives whether it is for the bot's rest, or None at the end."""
+        marker, settled = self.folder / f"{uid}.{name}", False
+        try:
+            return next(work)
+        except StopIteration as end:
+            outcome = end.value
+            settled = not outcome.startswith(("UNKNOWN", "PARTLY"))
+        except NotYet:
+            if not self.told:
+                self._log(uid, name, "waits: QQ is not connected yet")
+            self.told = True
+            return None
+        except Left as reason:
+            outcome = f"left as it is: {reason}"
+        except Exception:
+            outcome = "stopped by an error\n" + traceback.format_exc()
+        if self.live.scheduler.stopping:
+            return False  # The marker stays, so that the next start goes on.
+        self._log(uid, name, outcome)
+        if settled:
+            for state in ("incomplete", "unsettled"):
+                (self.folder / f"{uid}.{state}").unlink(missing_ok=True)
+        if outcome.startswith("INCOMPLETE"):
+            marker.rename(self.folder / f"{uid}.incomplete")
+        elif outcome.startswith(("UNKNOWN", "PARTLY", "left as it is: Telegram refused the edit")):
+            marker.rename(self.folder / f"{uid}.unsettled")
+        else:
+            marker.unlink()
+        return None
 
     def _stopped(self, uid):
-        """Whether a message has too few pictures, or the last edit of another one is not settled."""
+        """Whether a message of the group has too few pictures, or the last edit of another one is not settled."""
         return any(file.suffix == ".incomplete" or file.suffix == ".unsettled" and file.stem != uid
-                   for file in self.folder.iterdir())
+                   for file in self.folder.glob(uid.split("_")[0] + "_*"))
+
+    def _rests(self, log, gif=False):
+        """Whether the bot must not send in the chat now, as Telegram told it to wait: there, or with GIFs in any."""
+        return self.manager._select_available_sender(SenderSelection(None, log.sender_bot_id), int(
+            log.master_msg_id.split(".")[0]), time.monotonic(), gif, 0).selection is None
+
+    def _turn(self, log, parts=()):
+        """Wait until the bot may send these in the chat and the live messages that wait there are gone."""
+        gif = TGMsgType.Animation in [part["media"][0] for part in parts if "media" in part][:PORTION]
+        while self._rests(log, gif) or any(
+                row.telegram_chat_id == int(log.master_msg_id.split(".")[0])
+                for row in self.queue.heads(include_payload=False, ready_only=True)):
+            yield True
 
     def _log(self, uid, name, outcome):
         self._write("log", f"{time.strftime('%F %T%z')} {uid} {name}: {outcome}\n".encode(), os.O_APPEND)
@@ -231,28 +285,60 @@ class ForwardEdit(Middleware):
         row = {**log.__data__, "pickle": bytes(log.pickle)}  # PostgreSQL gives a memoryview.
         self._write(name, pickle.dumps({"row": row, "members": [dict(member.__data__) for member in members]}))
 
+    def _there(self, uid):
+        log = self.db.get_msg_log(master_msg_id=self.targets[uid][0])
+        return log, own_parts(log and log.aggregate, uid)
+
     def _edit(self, uid):
-        container, pictures = self.targets[uid]
-        log = self.db.get_msg_log(master_msg_id=container)
-        if log and has_forward(log.aggregate, uid):
-            return self._report(uid)  # Done before EFB was stopped.
-        row_id = self._own_row(uid, log)
-        if row_id is None or self.queue.held(row_id):  # Held: the same edit once more, as asked.
-            parts = self._fetch(uid, self._placeholder(uid)[1])
-            try:
-                if sum("media" in part for part in parts) != pictures:
-                    raise Left(f"not all of the {pictures} pictures came")
-                with self.live.scheduler._lock:
-                    row_id = self._enqueue(uid, parts)
-            except BaseException:
-                self._drop(parts)
+        """Bring the forward in, a few pictures with each edit. ETM's record says how far it is, after a restart too."""
+        parts = []
+        try:
+            while True:
+                log, there = self._there(uid)
+                if there and len(there) >= count_of_all(there):
+                    return self._report(uid)
+                row_id = self._own_row(uid, log)
+                if row_id is None or self.queue.held(row_id):  # Held: the same edit once more, as asked.
+                    log, placed, _ = self._placeholder(uid)
+                    if not there:
+                        self._check_nothing_waits(uid, log)
+                    yield from self._turn(log, parts[len(there):])
+                    if not parts:
+                        parts = self._fetch(uid, placed[0])
+                        if sum("media" in part for part in parts) != self.targets[uid][1]:
+                            raise Left(f"not all of the {self.targets[uid][1]} pictures came")
+                        continue  # That took a while.
+                    try:
+                        with self.live.scheduler._lock:
+                            row_id = self._enqueue(uid, parts)
+                    except Busy:  # Between two edits it goes first.
+                        if not there:
+                            raise
+                        yield True
+                        continue
+                unanswered = yield from self._unanswered(uid, row_id)
+                if unanswered:
+                    return unanswered
+                if len(self._there(uid)[1]) == len(there):
+                    return DROPPED
+        except NotYet:
+            raise
+        except Exception as error:
+            _, there = self._there(uid)
+            if not there:
                 raise
-        return self._unanswered(uid, row_id) or self._report(uid)
+            reason = error if isinstance(error, Left) else traceback.format_exc()
+            return f"PARTLY edited, {len(there)} of {count_of_all(there)} parts. Set .go again, or .undo: {reason}"
+        finally:
+            self._drop(parts)
 
     def _unanswered(self, uid, row_id):
         """Wait for the end of the edit. Gives None if ETM is done with it, else that Telegram's answers were lost."""
+        log = self.db.get_msg_log(master_msg_id=self.targets[uid][0])
         while self.queue.contains(row_id) and not self.queue.held(row_id):
-            time.sleep(1)
+            # Whatever ETM keeps the edit back for: also to try it again, for example after a refused picture.
+            yield (self.live.scheduler._row_not_before.get(row_id, 0) > time.monotonic()
+                   or self._rests(log, row_id in self.queue.gif_rows))
         with self.queue._lock:
             row = self.queue.connection.execute(
                 "SELECT delivery_state, delivery_hold, hold_reason FROM outbound_queue WHERE id=?", (row_id,),
@@ -275,17 +361,22 @@ class ForwardEdit(Middleware):
 
         The edit is made also if the record has this text already: after lost answers Telegram may show the other one.
         """
+        log = self._placeholder(uid)[0]
+        row_id = self._own_row(uid, log)
+        if row_id is None or self.queue.held(row_id):
+            self._check_nothing_waits(uid, log)
+            yield from self._turn(log)
         with self.live.scheduler._lock:
-            log, member, _ = self._placeholder(uid)
+            log, (member,), _ = self._placeholder(uid)
             row_id = self._own_row(uid, log)
             if row_id is None or self.queue.held(row_id):
                 message = member_message(member)
                 message.text = self.links[uid] if name == "go" else NOTE
                 row_id = self._enqueue(uid, [{**member, "snapshot": encode(message, None)}])
-        unanswered = self._unanswered(uid, row_id)
+        unanswered = yield from self._unanswered(uid, row_id)
         if unanswered:
             return unanswered
-        log, new, _ = self._placeholder(uid)
+        log, (new,), _ = self._placeholder(uid)
         if new["source_revision"] == member["source_revision"]:
             return DROPPED
         self._save(f"{uid}.after", log)
@@ -293,18 +384,21 @@ class ForwardEdit(Middleware):
         return f"{done}, {self._compared(uid, log)}"
 
     def _placeholder(self, uid):
-        """The stored message, the member with the note in it, or with the link, and its position."""
+        """The stored message, the member with the note or link in it, or the first parts of the forward, and where."""
         container, _ = self.targets[uid]
         log = self.db.get_msg_log(master_msg_id=container)
         if log is None or not log.aggregate:
             raise Left("not a message with a list of members")
         for position, member in enumerate(log.aggregate["children"]):
             if member["source_id"] == uid:
-                message = member_message(member)
-                if (member["status"] != MemberStatus.ACTIVE or message.text not in (NOTE, self.links.get(uid, NOTE))
-                        or message_part(message) or member["reply"]):
+                message, part, placed = member_message(member), None, [member]
+                if uid not in self.links and message.text != NOTE:
+                    part, placed = message_part(message), own_parts(log.aggregate, uid)
+                if (not part and (message.text not in (NOTE, self.links.get(uid, NOTE)) or message_part(message))
+                        or any(member["status"] != MemberStatus.ACTIVE for member in placed) or member["reply"]
+                        or log.aggregate["children"][position:position + len(placed)] != placed):
                     raise Left("the note is not there any more")
-                return log, member, position
+                return log, placed, position
         raise Left("the forward is not in this message")
 
     def _fetch(self, uid, old):
@@ -348,14 +442,14 @@ class ForwardEdit(Middleware):
             self.live.drop_file(part, {})
 
     def _own_row(self, uid, log):
-        """The edit that ETM still has in its queue, waiting or held; its forward is not in the message yet."""
-        if uid not in self.links and log and has_forward(log.aggregate, uid):
-            return None
+        """The edit that ETM still has in its queue, waiting or held; what it brings is not in the message yet."""
+        there = len(own_parts(log and log.aggregate, uid))
         for row in self.queue.aggregation_rows():
             context = decode_aggregation(row.log_context)
             if context.get("container_id") == self.targets[uid][0] and (
                     changes_only(context, log.aggregate, uid) if uid in self.links
-                    else context["kind"] == ContextKind.AGGREGATE and has_forward(context["aggregate"], uid)):
+                    else context["kind"] == ContextKind.AGGREGATE
+                    and len(own_parts(context["aggregate"], uid)) > there):
                 return row.id
         return None
 
@@ -373,7 +467,7 @@ class ForwardEdit(Middleware):
             if (log.master_msg_id in [context.get(name) for name in ("container_id", "replaces", "old_container_id")]
                     or row.telegram_chat_id == chat_id and base.get("message_id") == message_id
                     or members & _member_identities(context)):
-                raise Left("another change of the message waits in the queue")
+                raise (Left if self.queue.held(row.id) else Busy)("another change of the message waits in the queue")
         if any(stream.base and key[1] == chat_id and stream.base["message_id"] == message_id
                for key, stream in self.live.streams.items()):
             raise Left("new messages still join this one")
@@ -407,21 +501,30 @@ class ForwardEdit(Middleware):
         }, encode_aggregation(context) if context else None)
 
     def _enqueue(self, uid, parts):
-        """Put the one edit into ETM's queue. The caller holds the lock of the queue's scheduler."""
-        log, note, position = self._placeholder(uid)
+        """Put the next edit into ETM's queue. The caller holds the lock of the queue's scheduler."""
+        log, placed, position = self._placeholder(uid)
+        note, there = placed[0], 0 if uid in self.links else len(own_parts(log.aggregate, uid))
         held = self._check_nothing_waits(uid, log)
         if any((part["origin_uid"], part["author_uid"]) != (note["origin_uid"], note["author_uid"]) for part in parts):
             raise Left("the forward is from another chat or sender")
         old = log.aggregate
-        parts[0]["source_revision"] = note["source_revision"] + 1
-        own = [apply_member_event(note, MemberEvent.NEW_REVISION, parts[0]).member, *parts[1:]]
-        before, after = old["children"][:position], old["children"][position + 1:]
-        children = copy.deepcopy([*before, *own, *after])
-        if not self.live.fits(children, updating=True, confirmed=old):
+        if there:
+            if count_of_all(placed) != len(parts):
+                raise Left("QQ gives the forward in other parts than before")
+            own = [*placed, *parts[there:]]
+        else:
+            parts[0]["source_revision"] = note["source_revision"] + 1
+            own = [apply_member_event(note, MemberEvent.NEW_REVISION, parts[0]).member, *parts[1:]]
+        before, after = old["children"][:position], old["children"][position + len(placed):]
+        if not self.live.fits([*before, *own, *after], updating=True, confirmed=old):
             raise Left("it does not fit into one message")
+        pictures = [index for index in range(there, len(parts)) if "media" in parts[index]]
+        if len(pictures) > PORTION:  # Up to a picture: a name without the picture after it would read wrong.
+            own = own[:pictures[PORTION - 1] + 1]
+        children = copy.deepcopy([*before, *own, *after])
         new = make_aggregate(children, old["revision"] + 1, admin_id=self.live.admin_id,
                              display_timezone=self.live.display_timezone, confirmed=old)
-        for whole, inner in ((old["children"], [note]), (children, own)):
+        for whole, inner in ((old["children"], placed), (children, own)):
             rendered = self._render(whole, old, log.sender_bot_id)
             blocks = [self._render(part, old, log.sender_bot_id).html for part in (before, inner, after) if part]
             if rendered.html != "\n\n".join(blocks):
@@ -448,6 +551,8 @@ class ForwardEdit(Middleware):
             # record the message without them.
             with self.queue._lock, self.queue.connection as connection:
                 connection.execute("UPDATE outbound_queue SET unconfirmed_at=created_at WHERE id=?", (row_id,))
+        for part in parts[there:len(own)]:
+            part.pop("media", None)  # The file is the queue's now.
         self.live.container_tails[log.master_msg_id] = row_id
         self.live.scheduler.wake_event.set()
         return row_id
@@ -467,11 +572,8 @@ class ForwardEdit(Middleware):
     def _report(self, uid):
         container, pictures = self.targets[uid]
         log = self.db.get_msg_log(master_msg_id=container)
-        new = log.aggregate
-        if not has_forward(new, uid):
-            return DROPPED
         self._save(f"{uid}.after", log)
-        own = [member for member in new["children"] if is_own(member_identity(member), uid)]
+        own = own_parts(log.aggregate, uid)
         shown = sum(bool(member_message(member).file_id) for member in own)
         done = "edited" if shown == pictures else "INCOMPLETE"
         return f"{done}: {len(own)} parts, {shown} of {pictures} pictures, {self._compared(uid, log)}"
@@ -495,14 +597,22 @@ class ForwardEdit(Middleware):
         with open(self.folder / f"{uid}.before", "rb") as file:
             saved = pickle.load(file)["row"]
         old = pickle.loads(saved["pickle"])["aggregate"]
+        log = self.db.get_msg_log(master_msg_id=container)
+        self._check_nothing_waits(uid, log)
+        yield from self._turn(log)
         with self.live.scheduler._lock:
             log = self.db.get_msg_log(master_msg_id=container)
             held = self._check_nothing_waits(uid, log)
-            recorded = has_forward(log.aggregate, uid)
+            recorded = own_parts(log.aggregate, uid)
             if not recorded:
                 old = log.aggregate  # With what ETM changed in it since.
-            elif log.aggregate["revision"] != old["revision"] + 1 or others(old, uid) != others(log.aggregate, uid):
-                raise Left("the message was changed after the edit")
+            else:
+                note, = (member for member in old["children"] if member["source_id"] == uid)
+                revisions = [note["source_revision"] + 1, *[1] * (len(recorded) - 1)]
+                if others(old, uid) != others(log.aggregate, uid) or [
+                        (MemberStatus.ACTIVE, revision) for revision in revisions] != [
+                        (member["status"], member["source_revision"]) for member in recorded]:
+                    raise Left("the message was changed after the edit")
             rendered = self._render(old["children"], old, log.sender_bot_id)
             if rendered.media and not old.get("caption"):
                 # ETM would leave out a picture that Telegram refuses, so they are not sent again with the old text.
@@ -510,14 +620,17 @@ class ForwardEdit(Middleware):
             _, answer = self.queue.enqueue_many([self._request(log, rendered)],
                                                 lambda name: lambda *, chat_id, **kwargs: None)
             self.live.scheduler.wake_event.set()
+        end = time.monotonic() + FETCH_SECONDS
+        while not answer.done() and time.monotonic() < end:
+            yield self._rests(log)
         try:
-            answer.result(FETCH_SECONDS)
+            answer.result(0)
         except BadRequest as error:
             if "message is not modified" not in str(error).lower():
                 raise Left(f"Telegram refused the old text: {error}") from error
+        if held:
+            self._remove_held(held, container)
         if not recorded:
-            if held:
-                self._remove_held(held, container)
             return "the old text is back; the row never had the forward"
         known = {member_identity(member) for member in old["children"]}
         added = [member["source_id"] for member in log.aggregate["children"] if member_identity(member) not in known]
