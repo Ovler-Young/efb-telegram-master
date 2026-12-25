@@ -74,10 +74,8 @@ or source-log lookup after its formatted history entry has been prepared.
 
 Older queued replays may still have an original bot in `required_sender_bot_id`.
 It is used only as legacy media-acquisition metadata, not a send constraint.
-At queue startup, only `history_failed:RequiredSenderUnavailableError` records
-that have never begun a delivery attempt are released from the obsolete hold.
-Attempted, uncertain and other failed records remain untouched. Original MsgLog
-records are neither deleted nor rewritten.
+A held replay stays held after a restart. Original MsgLog records are neither
+deleted nor rewritten.
 
 The outbound enqueue and generation-qualified ownership keys commit in the same
 queue transaction. Only then are staging entries deleted, followed by their
@@ -106,7 +104,7 @@ uncertain responses.
 
 `test_history_sender.py` covers all supported saved-media types, owner-aware
 acquisition with independent main/auxiliary sending, unavailable acquisition
-bots, local/streamed files and legacy queue restart behavior. It deliberately
+bots, local/streamed files and held replays after a restart. It deliberately
 does not assert that replay must be sent by the original bot.
 
 `test_history_runtime_recovery.py` covers finite snapshots with concurrent live

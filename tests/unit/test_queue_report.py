@@ -8,7 +8,7 @@ import pytest
 from efb_telegram_master.db_runtime import postgresql_connection
 from efb_telegram_master.outbound import QueueRequest
 from efb_telegram_master.queue_report import (
-    QUEUE_FILENAME, TG_FILENAME, queued_topic, report, resolve_data_dir,
+    QUEUE_FILENAME, TG_FILENAME, report, resolve_data_dir,
 )
 
 
@@ -119,27 +119,6 @@ def test_data_dir_defaults_to_the_directory_holding_the_queue(tmp_path, monkeypa
     assert resolve_data_dir(None) == tmp_path
 
 
-def test_report_measures_rows_that_still_carry_a_topic_in_their_request(tmp_path, make_queue, queue_backend):
-    def send_photo(photo, chat_id, message_thread_id=None):
-        return photo, chat_id, message_thread_id
-
-    queue = make_queue(tmp_path)
-    for _ in range(2):
-        queue.enqueue_many([QueueRequest("send_photo", (b"image",), {
-            "chat_id": -1001, "message_thread_id": 42,
-        })], lambda _operation: send_photo)
-    queue.enqueue_many([QueueRequest("send_message", (), {"chat_id": -1001, "text": "main"})],
-                       lambda _operation: send_message)
-    with queue.connection:
-        queue.connection.execute("UPDATE outbound_queue SET thread_id = NULL")
-    queue.close()
-
-    printed = _report(tmp_path, queue_backend)
-    assert "rows with no topic: 3" in printed
-    assert "recoverable from the request: 2" in printed   # the two photo sends name topic 42
-    assert "genuinely the main chat: 1" in printed
-
-
 def test_the_report_runs_as_a_plain_script_without_the_package(tmp_path, make_queue, queue_backend):
     """A host with EFB installed elsewhere can still run this one file."""
     import os
@@ -164,19 +143,6 @@ def test_the_report_runs_as_a_plain_script_without_the_package(tmp_path, make_qu
     assert result.returncode == 0, result.stderr
     assert "per destination: depth, holds, age" in result.stdout
     assert "-1001 | 0 | 1" in result.stdout
-
-
-def test_queued_topic_reads_the_payload_and_the_aggregation_context():
-    from efb_telegram_master.outbound import OutboundQueue
-    from efb_telegram_master.queued_log import encode_aggregation
-
-    payload = OutboundQueue.encode_payload((), {"chat_id": -1001, "message_thread_id": 42})
-    assert queued_topic(payload, None) == 42
-    api_payload = OutboundQueue.encode_payload((), {"chat_id": -1001, "api_kwargs": {"message_thread_id": "7"}})
-    assert queued_topic(api_payload, None) == 7
-    context = encode_aggregation({"key": ("slave", -1001, "13"), "kind": "logical"})
-    assert queued_topic(b"", context) == 13
-    assert queued_topic(b"", None) is None
 
 
 def test_lane_listing_shows_why_a_row_is_not_sendable(tmp_path, make_queue, queue_backend):

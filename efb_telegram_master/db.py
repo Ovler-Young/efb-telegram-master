@@ -358,7 +358,7 @@ class HistoryMigrationEntry(BaseModel):
 
     @property
     def ownership_key(self) -> str:
-        return f"{self.generation or 'legacy'}:{self.id}"
+        return f"{self.generation}:{self.id}"
 
     class Meta:
         indexes = (
@@ -430,17 +430,6 @@ class SlaveChatInfo(BaseModel):
 class DatabaseManager:
     logger = logging.getLogger(__name__)
     FAIL_FLAG = '__fail__'
-    _LEGACY_OUTBOUND_TABLES = ("outbound_workflow", "outbound_task")
-    _LEGACY_OUTBOUND_STATES = (
-        "waiting_dependency",
-        "queued",
-        "leased",
-        "in_flight",
-        "sent_pending_log",
-        "completed",
-        "skipped",
-        "dead",
-    )
     # Chat and topic links, read on every message and written only by the methods below.
     # Loading and dropping take one lock, so a load that read the old rows cannot outlive the drop.
     _assoc_lock = threading.Lock()
@@ -501,7 +490,6 @@ class DatabaseManager:
                 }
                 self._assoc_links()
                 self._reclaim_inactive_history_at_startup()
-                self._observe_legacy_outbound_rows()
         except BaseException:
             actual_db.close_all()
             self._data_lock.close()
@@ -611,38 +599,6 @@ class DatabaseManager:
             ("slavechatinfo_identity_lookup", "slavechatinfo", "slave_channel_id, slave_chat_uid, slave_chat_group_id"),
         ):
             db.execute_sql(f"CREATE INDEX IF NOT EXISTS {name} ON {table} ({columns})")
-
-    def _observe_legacy_outbound_rows(self) -> None:
-        """Report retained workflow rows without loading or changing them."""
-        table_names = set(database.get_tables(schema=current_schema(database.obj)))
-        workflow_table, task_table = self._LEGACY_OUTBOUND_TABLES
-        workflow_count = 0
-        task_count = 0
-        state_counts = {state: 0 for state in self._LEGACY_OUTBOUND_STATES}
-
-        if workflow_table in table_names:
-            workflow_count = int(
-                database.execute_sql(f'SELECT COUNT(*) FROM "{workflow_table}"').fetchone()[0]
-            )
-        if task_table in table_names:
-            task_rows = database.execute_sql(
-                f'SELECT state, COUNT(*) FROM "{task_table}" GROUP BY state'
-            ).fetchall()
-            for state, count in task_rows:
-                if state in state_counts:
-                    state_counts[state] = int(count)
-            task_count = sum(int(count) for _state, count in task_rows)
-
-        if workflow_count or task_count:
-            state_summary = ", ".join(
-                f"{state}={state_counts[state]}" for state in self._LEGACY_OUTBOUND_STATES
-            )
-            self.logger.warning(
-                "Retained legacy outbound rows: workflows=%d tasks=%d %s",
-                workflow_count,
-                task_count,
-                state_summary,
-            )
 
     def read_custom_emoji_rows(self) -> dict[str, list[tuple[str, str, object, str | None, str | None]]]:
         """Read every ``(key, custom_emoji_id, updated_at, sticker_set_name, avatar_hash)`` row of the emoji tables.
@@ -1703,9 +1659,7 @@ class DatabaseManager:
                                      HistoryMigrationTarget.message_thread_id],
                     update={HistoryMigrationTarget.generation: generation},
                 ).execute()
-        obsolete = target_filter & (
-            HistoryMigrationEntry.generation.is_null(True) | (HistoryMigrationEntry.generation != generation)
-        )
+        obsolete = target_filter & (HistoryMigrationEntry.generation != generation)
         after_id = 0
         while True:
             ids = [row.id for row in HistoryMigrationEntry.select(HistoryMigrationEntry.id)
@@ -1736,7 +1690,6 @@ class DatabaseManager:
             ).where(HistoryMigrationEntry.id > after_id).order_by(HistoryMigrationEntry.id).limit(256).dicts())
             if not rows:
                 return
-            # A legacy entry (no generation) without a target compares equal: it is published.
             obsolete = [row["id"] for row in rows if row["generation"] != row["published_generation"]]
             if obsolete:
                 HistoryMigrationEntry.delete().where(HistoryMigrationEntry.id.in_(obsolete)).execute()
@@ -1767,16 +1720,7 @@ class DatabaseManager:
         published_id = HistoryMigrationTarget.select(
             fn.MIN(EnclosedNodeList([head]))
         ).where(*(published_filter or (True,))).scalar()
-        legacy_filter = HistoryMigrationEntry.generation.is_null(True) & ~fn.EXISTS(self._history_entry_target())
-        if target_chat_id is not None:
-            legacy_filter &= HistoryMigrationEntry.target_chat_id == str(target_chat_id)
-        if thread_value is not None:
-            legacy_filter &= HistoryMigrationEntry.message_thread_id == thread_value
-        legacy_id = HistoryMigrationEntry.select(HistoryMigrationEntry.id).where(
-            legacy_filter
-        ).order_by(HistoryMigrationEntry.position, HistoryMigrationEntry.id).limit(1).scalar()
-        ids = [identifier for identifier in (published_id, legacy_id) if identifier is not None]
-        return HistoryMigrationEntry.get_by_id(min(ids)) if ids else None
+        return HistoryMigrationEntry.get_by_id(published_id) if published_id is not None else None
 
     @observe_database_method("get_pending_history_migration_targets")
     def get_pending_history_migration_targets(self) -> List[Tuple[int, Optional[int]]]:
@@ -1785,17 +1729,11 @@ class DatabaseManager:
         Replay is serialized per topic, not per chat, so this is the set that
         deserves its own replay lane.
         """
-        published = HistoryMigrationTarget.select(
-            HistoryMigrationTarget.target_chat_id, HistoryMigrationTarget.message_thread_id,
-        )
-        legacy = HistoryMigrationEntry.select(
-            HistoryMigrationEntry.target_chat_id, HistoryMigrationEntry.message_thread_id,
-        ).where(
-            HistoryMigrationEntry.generation.is_null(True) & ~fn.EXISTS(self._history_entry_target())
-        )
         pairs = {
             (int(row.target_chat_id), int(row.message_thread_id) if row.message_thread_id else None)
-            for row in list(published) + list(legacy)
+            for row in HistoryMigrationTarget.select(
+                HistoryMigrationTarget.target_chat_id, HistoryMigrationTarget.message_thread_id,
+            )
         }
         return [
             pair for pair in sorted(pairs, key=lambda pair: (pair[0], -1 if pair[1] is None else pair[1]))
@@ -1820,14 +1758,10 @@ class DatabaseManager:
             (HistoryMigrationTarget.slave_chat_id == str(slave_chat_id)) &
             (HistoryMigrationTarget.target_chat_id == str(target_chat_id)) &
             (HistoryMigrationTarget.message_thread_id == (str(message_thread_id) if message_thread_id is not None else ""))
-        ).scalar()
-        generation_filter = (
-            (HistoryMigrationEntry.generation == generation) if generation is not None
-            else HistoryMigrationEntry.generation.is_null(True)
         )
         query = (
             HistoryMigrationEntry.select()
-            .where(target_filter & generation_filter)
+            .where(target_filter & (HistoryMigrationEntry.generation == generation))
             .order_by(HistoryMigrationEntry.position.asc(), HistoryMigrationEntry.id.asc())
         )
         if after is not None:

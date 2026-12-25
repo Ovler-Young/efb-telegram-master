@@ -267,18 +267,16 @@ Stored spellings never change between versions.
 | uncertain | `queued` / `uncertain:<Class>[/<Cause>]` | Ambiguous result of a send that was already tried once more, or that its caller waited for: Telegram may have accepted it. `uncertain:TimedOut/Restart` is such a send a restart interrupted. An edit is retried once or dropped instead, unless it appends new messages (see the top of this guide). | `/confirm_send` on the delivered message. |
 | uncertain (operator) | `queued` / `uncertain:operator_observed_delivery` | Held offline by `hold_send` for a send already seen on Telegram. | `/confirm_send`; any configured bot is accepted. |
 | invalid_payload | `queued` / `invalid_payload` | The stored request cannot be decoded, or has a payload version that is no longer read; `hold_reason` says which. Not evidence of delivery. | Investigate the row. |
-| history_failed | `queued` / `history_failed:<Class>` | History replay was rejected. Startup re-queues `RequiredSenderUnavailableError` rows that never started an attempt. | Investigate, or `/confirm_send` if it was delivered. |
+| history_failed | `queued` / `history_failed:<Class>` | History replay was rejected. | Investigate, or `/confirm_send` if it was delivered. |
 | supplement_failed | `queued` / `supplement_failed:<Class>` | The full-content attachment of a long message was rejected; the primary message is unaffected. Or a whole message with files in its text was rejected, and nothing was posted. | Investigate the row. |
 | aggregation_failed | `queued` / `aggregation_failed:<Class>` | An aggregated text batch, or a row others are ordered behind, failed for good. A batch that was never sent as one Telegram message cannot be confirmed with `/confirm_send`. A queued edit or removal that cannot be built from its own stored state (for example, its target message never came into being) is held as `aggregation_failed:IllegalAggregationTransitionError`. | Investigate the row. |
 | unrecognized hold | `queued` / any other text | A hold written by another version. Kept and never sent. | Use the version that wrote it, or `/confirm_send`. |
 | sent_pending | `sent_pending` / NULL | Telegram receipt saved; the MsgLog write is retried with backoff. | None. |
 | absent | no row | Not yet enqueued, or removed. | None. |
 
-While the bot runs, only `/confirm_send` ends a hold (and startup, for the
-`history_failed` rows named above: when the queue opens, the schema migration
-clears only `history_failed:RequiredSenderUnavailableError` on a history row
-that never started an attempt). The bot never removes a held row or its media by
-itself. A held row that can never be sent is cleared offline. It is removed;
+While the bot runs, only `/confirm_send` ends a hold. The bot never removes a
+held row or its media by itself. A held row that can never be sent is cleared
+offline. It is removed;
 or, for a row found not delivered, its caption is sent as text when its media
 file is gone, or the row is sent again when it was held after a timeout and its
 files are still there:

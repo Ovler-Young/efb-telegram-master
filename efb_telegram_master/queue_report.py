@@ -16,8 +16,8 @@ Two ways to run it:
 
 Nothing is written: the queue and ``tgdata.db`` (or the PostgreSQL session) are
 opened read-only, so this is safe while EFB is running. ``payload`` and
-``log_context`` are pickled, so row contents are not readable in SQL; only the topic a queued row targets is decoded
-here, and only to report rows that lost their lane. With ``--dsn`` the
+``log_context`` are pickled, so row contents are not readable in SQL; only
+``--row`` decodes the log context and receipt of its row. With ``--dsn`` the
 ``--data-dir`` is only used to size ``outbound-media``. Use
 ``python -m efb_telegram_master.hold_send`` to inspect a single row.
 """
@@ -36,7 +36,6 @@ TG_FILENAME = "tgdata.db"
 MODULE_ID = "blueset.telegram"
 NOW_SECONDS = "CAST(strftime('%s','now') AS INTEGER)"
 AGGREGATION_MARKER = b"\x03"
-MEDIA_SIDECAR_MARKER = b"\x02"
 
 # ``waiting_sql``, ``barrier_sql``, ``backing_off_sql`` and ``ready_sql`` are
 # copied from efb_telegram_master.delivery_states, because this file must run on
@@ -262,9 +261,6 @@ def queries(dialect: Dialect = SQLITE):
     )
 
 
-MAX_DECODE_BYTES = 1024 * 1024
-
-
 class _Unknown:
     """Stand-in for pickled classes this report does not need to understand."""
 
@@ -297,30 +293,6 @@ def _decode(blob: bytes):
         return None
 
 
-def queued_topic(payload, log_context) -> int | None:
-    """The topic a queued row targets, read from wherever the row stored it."""
-    topic = None
-    if payload and bytes(payload[:1]) == MEDIA_SIDECAR_MARKER:
-        value = _decode(bytes(payload[1:]))
-        if isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], dict):
-            kwargs = value[1]
-            topic = kwargs.get("message_thread_id")
-            if topic is None:
-                api_kwargs = kwargs.get("api_kwargs")
-                if isinstance(api_kwargs, dict):
-                    topic = api_kwargs.get("message_thread_id")
-    if topic is None and log_context and bytes(log_context[:1]) == AGGREGATION_MARKER:
-        context = _decode(bytes(log_context[1:]))
-        if isinstance(context, dict):
-            key = context.get("key")
-            if isinstance(key, (tuple, list)) and len(key) > 2:
-                topic = key[2]
-    try:
-        return int(str(topic)) if topic is not None else None
-    except (TypeError, ValueError):
-        return None
-
-
 class _Postgresql:
     """The one ``sqlite3.Connection`` call this report makes, on a read-only session."""
 
@@ -338,41 +310,6 @@ class _Postgresql:
 
     def close(self) -> None:
         self._connection.close()
-
-
-def legacy_topic_rows(db, out) -> None:
-    """Rows whose lane says "main chat" but whose request still names a topic.
-
-    Rows written before the topic column existed kept the topic in the request, so
-    they share the chat's main lane with the traffic that really targets it.
-    Opening the queue repairs them; this only reports how many are waiting for it.
-    """
-    rows = db.execute(
-        "SELECT id, telegram_chat_id, operation, payload, log_context FROM outbound_queue "
-        "WHERE delivery_state = 'queued' AND thread_id IS NULL "
-        "AND length(payload) <= ? ORDER BY id",
-        (MAX_DECODE_BYTES,),
-    ).fetchall()
-    recoverable: dict[int, int] = {}
-    unknown = 0
-    samples: list[tuple[int, int, str, int]] = []
-    for row_id, chat_id, operation, payload, log_context in rows:
-        thread_id = queued_topic(payload, log_context)
-        if thread_id is None:
-            unknown += 1
-            continue
-        recoverable[int(chat_id)] = recoverable.get(int(chat_id), 0) + 1
-        if len(samples) < 20:
-            samples.append((int(row_id), int(chat_id), str(operation), thread_id))
-    print(f"   rows with no topic: {len(rows)}", file=out)
-    print(f"   recoverable from the request: {len(rows) - unknown}  "
-          f"genuinely the main chat: {unknown}", file=out)
-    print("   per chat: " + ", ".join(
-        f"{chat_id}={count}"
-        for chat_id, count in sorted(recoverable.items(), key=lambda item: -item[1])[:20]), file=out)
-    print("   sample rows: " + ", ".join(
-        f"#{row_id} {operation} -> topic {thread_id}"
-        for row_id, _chat, operation, thread_id in samples), file=out)
 
 
 def lane(db, dialect: Dialect, chat_id: int, topic: int, limit: int, out) -> None:
@@ -575,11 +512,6 @@ def report(queue_path: Path | None, tg_path: Path | None = None, out=None,
                 lane(db, dialect, lane_target[0], lane_target[1], limit, out)
             except dialect.errors as error:
                 print(f"   skipped: {error}", file=out)
-        print("\n== rows stuck in the main lane whose request names a topic", file=out)
-        try:
-            legacy_topic_rows(db, out)
-        except dialect.errors as error:
-            print(f"   skipped: {error}", file=out)
     return 0
 
 
