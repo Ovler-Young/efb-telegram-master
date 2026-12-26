@@ -155,23 +155,20 @@ For long text or captions, the primary response receipt and a separate durable
 full-content attachment request commit together. MsgLog reconciles the primary
 message independently of the attachment. A failed attachment does not cause the
 primary message to be resent. Permanent supplemental rejection retains the work
-with a `supplement_failed:` hold; an ambiguous supplemental send stays uncertain
-and needs confirmation of that supplemental row. Confirming a held primary
-message also preserves any required supplemental work.
+with a `supplement_failed:` hold. A supplemental send whose answer is lost is sent
+once more like any other send; if that answer is lost too, the row is held as
+uncertain and needs confirmation of its own. Confirming a held primary message
+also preserves any required supplemental work.
 
 History media acquisition has a different retry boundary: after an explicit copy
 rejection, a transient `get_file` or download failure can retry before any
 fallback upload is attempted. Acquisition backoff persists across restart,
 caps its exponential component at 60 seconds and respects a longer RetryAfter.
 Permanent acquisition rejection or an unavailable issuer retains failed work.
-A lost copy or upload response still needs confirmation; it never authorizes an
-acquisition retry that would duplicate an uncertain send.
+A copy or upload whose answer is lost is sent once more, and held as uncertain if
+that answer is lost too.
 
-The file-ID issuer is used only for acquisition. Normal sends, supplemental sends
-and history text batching use ordinary sender selection, without pinning to the
-original bot. Edit/delete routing continues to use the actual author.
-
-## Diagnostics and streaming
+## Diagnostics
 
 `etm_outbound_failures_total{stage="uncertain"}` counts newly detected ambiguous
 results of sends. A send tried once more counts as a retry with reason
@@ -180,36 +177,7 @@ and a dropped edit as a `terminal` failure. A healthy worker can coexist with he
 records; queue depth alone does not mean that those records are awaiting a safe
 automatic retry.
 
-Aggregation recovery and source lookups read `log_context` and ordering only;
-`aggregation_rows()` returns no payload bytes, so a recovery pass cannot pull a
-large payload into memory.
-
-A dispatch pass that leaves queued rows with no retry deadline and nothing in
-flight logs `Outbound scheduler left N dispatchable head(s) undispatched ... while
-queued rows remain` and rescans 30 seconds later instead of sleeping until the
-next message or restart. That covers a row waiting behind another row and a row
-whose readiness filter excludes it from every head. Worker permits held without
-a submitted call cannot be released by a completion, so they are reset and
-reported the same way. All of these mean delivery is still being attempted, not
-that rows were dropped. [Outbound worker](#outbound-worker) lists every way a
-pass can end.
-
-A dependent row is deferred only while the row it links to is itself still
-waiting: queued and unheld, in flight, or delivered and awaiting its MsgLog write.
-A predecessor that is gone, permanently held, or linked into a cycle is not an
-ordering barrier — waiting for it either already happened or can never happen —
-so it cannot strand everything queued behind it. Held rows themselves are kept
-and still require an operator. When every waiting row defers to another waiting
-row there is no valid order at all; the scheduler then dispatches the oldest row
-per destination and logs `deferred by predecessor links that never resolve`:
-
-```sql
-SELECT q.id, q.predecessor_id, p.id IS NOT NULL AS predecessor_exists
-FROM outbound_queue q LEFT JOIN outbound_queue p ON p.id = q.predecessor_id
-WHERE q.delivery_state = 'queued' AND q.delivery_hold IS NULL
-  AND NOT EXISTS (SELECT 1 FROM outbound_queue p2 WHERE p2.id = q.predecessor_id)
-LIMIT 20;
-```
+This query lists the held rows:
 
 ```sql
 SELECT id, operation, telegram_chat_id, delivery_state, delivery_hold, hold_reason,
@@ -219,31 +187,55 @@ FROM outbound_queue
 WHERE delivery_hold IS NOT NULL;
 ```
 
-`python -m efb_telegram_master.queue_report` lists held rows grouped by hold and
-the error text (`held rows: error text`) and prints
-`hold_reason` in a single row's details.
+`python -m efb_telegram_master.queue_report --data-dir /channel/data` reports on the
+whole queue. The [text aggregation guide](text-aggregation.md#updates-that-etm-holds-or-retries)
+has its options for PostgreSQL.
 
-Startup sweeps unreferenced media sidecars only for a queue of at most
-`MAX_ORPHAN_SCAN_ROWS` rows, because the sweep reads the payload of every
-queued row. A larger queue logs `Skipping the outbound media sweep` and keeps
-every sidecar; the sweep resumes as the queue drains. Delivery never depends
-on it.
+* `blocked rows` counts the rows of each chat and topic that are held or `sent_pending`.
+* `held rows: error text` groups the held rows that have an error text by hold and
+  text. `--row ROW_ID` prints the `hold_reason` of one row.
+* `dispatchable` counts the rows that are ready to be sent.
+* `head per destination` shows the next row of each chat and topic, without
+  [low-priority](#low-priority) rows. For a deferred row, `retry_in_s` is the time until
+  its next try. The row shown may still wait for an earlier row that keeps failing.
+* `--lane CHAT:TOPIC` lists the rows of one topic, the first 25 unless `--limit N` asks
+  for more. `sendable` means that a row is ready, `behind predecessor` that it waits
+  for an earlier one.
 
-Sidecar uploads are wrapped with PTB `InputFile(read_file_handle=False)`, including
-nested input media. Passing a normal file object to PTB would otherwise read the
-whole attachment before the HTTP request, defeating the sidecar memory benefit.
-Failed preparation removes only newly
-created sidecars; failed decoding closes handles opened before the failure.
+Startup sweeps unreferenced media sidecars only for a queue of at most 2000
+rows, because the sweep reads the payload of every queued row. A larger queue
+logs `Skipping the outbound media sweep` and keeps every sidecar; the sweep
+resumes as the queue drains. Delivery never depends on it.
+
 Undecodable queued payloads remain held as `invalid_payload`, preserving the row
 and existing media while allowing later runnable rows to continue. This hold
 indicates a payload problem, not evidence that Telegram accepted the message.
-Configured request timeouts remain unchanged; expiry never authorizes an
-unconfirmed duplicate upload.
+
+### Log lines of the outbound worker
+
+One worker thread delivers the queue. Each running call to Telegram takes a worker
+slot; the flag `send_worker_count` sets how many there are, 8 by default and 64 at
+most. None of these lines means that a row was dropped:
+
+| Log line | Meaning |
+|---|---|
+| `Outbound recovery stopped; durable rows retained: ...` | The queue hit a database error. The worker stops, and ETM then stops itself. The service manager must start it again (`Restart=always`, with a `RestartSec`). |
+| `Outbound scheduler left N dispatchable head(s) undispatched ... while queued rows remain` | Rows are waiting, but none has a retry time and no call is running. ETM looks again 30 seconds later. The line comes at most once a minute. If N is 0, every waiting row is behind an earlier one. |
+| `Queued rows were deferred by predecessor links that never resolve; ...` | The waiting rows all wait for each other. ETM sends the oldest row of each chat and topic anyway. |
+| `Outbound worker permits were held without a submitted call; resetting them. Queued rows are retained.` | All worker slots were taken although no call was running. ETM frees them and goes on. |
+| `Choosing a sender for queue row N failed; the row stays queued and is retried in 30 seconds.` | A traceback follows. Other rows go on. |
+| `Outbound worker slot release for queue row N has no matching reservation; ignored.` | The row had no worker slot to free. Nothing was changed. The line can also say `slot own`. |
+
+### SQLite version
+
+SQLite 3.7.0 to 3.51.2 has a rare bug that can corrupt a database in WAL mode, which
+ETM uses for its message database and its queue. The bug is fixed in 3.51.3 and later,
+and in 3.44.6 and 3.50.7: see [SQLite's page on WAL](https://sqlite.org/wal.html). Run
+ETM with a fixed version. The version that counts is the one of its Python,
+`python -c "import sqlite3; print(sqlite3.sqlite_version)"`, not that of the `sqlite3`
+command. ETM does not replace the host's SQLite library.
 
 ## Queue row states
-
-The queue's state machines are described in this guide, and text aggregation's
-in the [text aggregation guide](text-aggregation.md).
 
 Every row of the outbound queue (the `outbound_queue` table, in `outbound-queue.sqlite3`
 on SQLite and in the same PostgreSQL schema as the message tables on PostgreSQL) is in
@@ -258,11 +250,8 @@ SQLite queue (`Unsupported columns`), so move a queue with the version that last
 ran the bot. Verify or finish a move with the version that started it: this
 version cannot verify a move made by a version without these columns. The table's rule for `priority`
 also changes once, see [Low priority](#low-priority). On a queued row `reconcile_attempts` counts its failed attempts
-in a row; from 3 on (`FAILED_ATTEMPTS_LIMIT`) it no longer holds back the rows
-ordered after it (see [Ordering links](#ordering-links)). The definition lives
-in `efb_telegram_master/delivery_states.py`: `RowState` (states), `HoldKind` (stored hold spellings), `Event`, `TRANSITIONS`
-(the allowed-transition table), `classify`, `parse_hold` and `format_hold`.
-Stored spellings never change between versions.
+in a row; from 3 on it no longer holds back the rows after it (see
+[Order within a topic](#order-within-a-topic)).
 
 | State | `delivery_state` / `delivery_hold` | Meaning | Operator action |
 |---|---|---|---|
@@ -304,7 +293,7 @@ from the rows and files present when it runs. These rows are removed:
 | `missing_sidecar` | Held; a queue-owned file it names in `outbound-media/` is gone. A listed row with a caption may send its caption instead (below). |
 | `invalid_payload` | Held as `invalid_payload`. |
 | `rejected_batch` | Held as `aggregation_failed:BadRequest`: Telegram rejected the batch. It is removed even when listed, never sent again. |
-| `needs_removed_row` | Held or waiting edit of a container that does not exist yet (a `member_update` without `container_id`, see [Ordering links](#ordering-links)): the removed row would have created it. Repeated for edits that wait on such an edit in turn. |
+| `needs_removed_row` | Held or waiting edit of a container that does not exist yet (a [`member_update`](text-aggregation.md#kinds-of-queue-rows) without `container_id`): the removed row would have created it. Repeated for edits that wait on such an edit in turn. |
 
 A message with files in its text is not removed as `missing_media` or
 `rejected_batch`: it may hold the only copy of its other files. If it is listed after
@@ -371,167 +360,58 @@ were ordered behind a removed row (`released`), and deleted files. To undo `--ap
 (`outbound-queue.sqlite3` and `outbound-media/`, or the PostgreSQL queue tables)
 from a backup taken before it.
 
-A new row is written as waiting by `OutboundQueue.enqueue_many`, the aggregation
-handoff and the supplement insert; it has no earlier state to check, so
-`TRANSITIONS` in `efb_telegram_master/delivery_states.py` lists only events on
-an existing row, with the states each may lead to.
+### Refused changes
 
-An event the row's state does not accept is never applied. The queue raises
-`IllegalDeliveryTransitionError` with a message such as `Queue row 12 is
-invalid_payload; hold_uncertain is not allowed there, so the row was left
-unchanged.` It is handled like any other queue persistence error, and the row
-keeps its bytes. In particular a hold never replaces another hold, and an
-acquisition retry never clears one. Settling an interrupted `in_flight` row when
-the queue opens writes the row straight to the state `hold_uncertain` (a send
-already tried once) or `release_attempt` (any other send or an edit) would leave
-it in, uncertain or waiting; it is
-not an event, and it leaves the row's payload and sender as stored. Three events
-are reported instead of stopping: releasing a row that is not in flight logs
-`Send attempt not released: ...`, counting a failed send on a row that is not
-waiting logs `Failed send not counted: ...`, and deferring the reconciliation of
-a row that is not `sent_pending` logs `... its receipt reconciliation was not
-deferred.`
-`/confirm_send` answers `Only a held, unconfirmed send can be confirmed.` for a
-row it cannot resolve, `This batch was never sent to Telegram as one message, so
-no reply can confirm it. It stays held and no data was changed.` for an unsent
-aggregation batch, and `hold_send` exits with `Hold failed: This row is
-already held as <hold>; no data changed` for a row held for another reason.
+A change that the state of a row does not allow is never made, and the row keeps its
+bytes. In particular the bot never replaces a hold with another one; only `hold_send`
+can, and only an `uncertain:` hold. These messages report a refused change:
 
-## Ordering links
+| Message | Meaning |
+|---|---|
+| `Queue row 12 is invalid_payload; hold_uncertain is not allowed there, so the row was left unchanged.` | ETM treats this as a database error: the worker stops, and ETM with it (see [Log lines of the outbound worker](#log-lines-of-the-outbound-worker)). |
+| `Send attempt not released: ...`, `Failed send not counted: ...`, `... its receipt reconciliation was not deferred.` | Logged only; delivery goes on. |
+| `Only a held, unconfirmed send can be confirmed.` | `/confirm_send` was given a row that is not held. |
+| `This batch was never sent to Telegram as one message, so no reply can confirm it. It stays held and no data was changed.` | `/confirm_send` was given a batch of aggregated text that was never sent. |
+| `Hold failed: This row is already held as <hold>; no data changed` | `hold_send` was given a row that is held for another reason. |
 
-A row may name a predecessor in `predecessor_id`: aggregated text, a long
-message's attachment and history replay use it to keep their order. From the
-dependent's side a link is:
+## Order within a topic
 
-* **free**: no predecessor; the row is ready when it is waiting.
-* **barrier**: the predecessor exists, is not the row itself, and is
-  `sent_pending`, or is waiting, deferred or in flight with fewer than 3 failed
-  attempts in a row. The dependent waits.
-* **failing**: the predecessor is waiting, deferred or in flight after 3 failed
-  attempts in a row. The dependent is ready unless it needs the predecessor's
-  Telegram message (below).
-* **void**: the predecessor is gone, is the row itself, or is held. The
-  dependent is ready: waiting for it either already happened or never ends.
-  A [low-priority](#low-priority) row is never named as a predecessor.
-* **cycle**: every waiting row defers to another waiting row that has not
-  failed 3 attempts in a row. The scheduler then sends the oldest row per
-  destination and logs `deferred by predecessor links that never resolve`. A
-  chain that ends at a failing row is not a cycle: that row is retried.
+The rows of one chat and topic are sent one after another, oldest first; only a call
+whose caller waits for the answer goes ahead of the others. No row waits for a held
+row or for a [low-priority](#low-priority) one.
 
-A failed attempt is a send that failed with a retryable error (a connection
-that never reached Telegram, a chat migration) or a failed media acquisition.
-Telegram flood waits (`RetryAfter`) are not counted, because they hold back a
-bot, not the row, and neither are waits for a bot, a rate limit or a worker slot,
-since nothing was attempted. The count resets when the row is
-delivered. When a row reaches 3 failed attempts the queue logs `Queue row N for
-chat C failed 3 attempts in a row; later rows no longer wait for it. It keeps
-retrying and is delivered late if a retry succeeds.` From then on a failed
-send stores its backoff in `reconcile_after`, as a failed acquisition always does. While that deadline is ahead the row is not its
-destination's head, so later rows of the same chat are sent. Once the deadline
-passes, the row is the oldest again and is retried. If it succeeds it appears in
-the chat after the messages that overtook it; nothing is dropped.
+A row that fails 3 times in a row stops holding back the later ones. The log then
+shows `Queue row N for chat C failed 3 attempts in a row; later rows no longer wait
+for it. It keeps retrying and is delivered late if a retry succeeds.` It is still
+retried after a backoff. If it succeeds, it appears in the chat after the messages
+that overtook it; nothing is dropped. A failed attempt is a send that failed with a
+retryable error (a connection that never reached Telegram, a chat migration) or a
+failed media acquisition. Telegram flood waits (`RetryAfter`) are not counted, and
+neither are waits for a bot, a rate limit or a worker slot, since nothing was attempted.
 
-Opening the queue settles every attempt a restart or a host reboot left in
-flight, whichever build left it, so the rows after it are not kept waiting.
-A send is released and sent once more, as after a lost answer; a send that was
-already tried once, or that its caller waited for, is held as
-`uncertain:TimedOut/Restart` instead, and `/confirm_send` resolves it as for a
-send whose answer was lost. This
-is the one hold whose second part is not an exception class: it names the
-cause, and its first part keeps the held send handled like a timed-out one by
-`/confirm_send` and the clearing tool. An edit is released as stored and sent
-again, also an edit that appends messages to an aggregated container: it goes
-out unchanged by the bot that owns the container, and if Telegram had already
-applied it, "message is not modified" counts as delivered. A second lost answer
-on it holds it or drops it as described at the top of this guide. Each row logs
-`Queue row N for chat C (operation) was interrupted by a restart while
-sending; ...`, saying whether it was held or sent again.
+Some later rows need the Telegram message of the failing row, so they go on waiting
+for it: an edit or removal in a combined message (an aggregated container), new texts
+for a combined message that the failing row sends, and another output of a source
+message that it carries. Rows ordered behind such a row wait too. The other rows of
+the chat are sent.
 
-Some dependents of a failing row need its Telegram message, not only its turn:
-an edit of a container (`member_update`, including a removal or routing hint),
-an append into the predecessor's container (`logical` with `inherit`), and
-another output of a member the predecessor carries (`source`, `redirect`).
-`needs_delivered_predecessor` in `aggregation_states.py` names them, and the
-aggregation readiness check (`LiveTextAggregation.deadline`) reports them as
-waiting with no deadline. The scheduler then leaves such a row out of head
-election, re-elects its destination and wakes, so the rows after it in that
-destination are sent while it waits. Each pass checks the rows set aside this
-way (`OutboundQueue.still_waiting_for_failing`); once a row's predecessor is
-delivered, confirmed, held or gone, or the row itself stopped waiting, the row
-takes part in head election again and its destination is re-elected. The set
-lives in memory only; after a restart the first pass finds such rows again.
-`queue_report.py` (on a PostgreSQL queue it takes `--dsn`) cannot read aggregation
-contexts, so its `head per destination` still shows a set-aside row as its destination's head. A row
-ordered behind such a waiting row also waits, because the waiting row itself
-has no failed attempts.
+## After a restart
 
-Links are set at enqueue. A successful removal or an aggregation handoff clears
-the links that point at the row. Cancelling a batch or a pending source
-re-points them at the removed row's own predecessor, splitting a batch at its
-last part, and a long message's attachment at that attachment. A failed row
-that is discarded leaves them void.
+When the queue opens, ETM settles every send and edit that a restart or a host reboot
+interrupted, so the rows after it are not kept waiting:
 
-The rule is defined once in `efb_telegram_master/delivery_states.py`:
-`waiting_sql`, `barrier_sql`, `failing_sql`, `backing_off_sql` and `ready_sql`
-build the SQL. `OutboundQueue.heads`, `head_for`, `has_waiting_rows` and
-`has_unresolvable_dependency` use it. `queue_report.py` carries a copy so it can
-run without the package (a unit test keeps the copies of `waiting_sql`,
-`barrier_sql`, `backing_off_sql` and `ready_sql` identical; `behind_barrier_sql`
-exists only there, for the report): its `dispatchable` column counts ready rows,
-`head per destination` elects among ready rows like the scheduler, passing over
-low rows and a failing row whose retry deadline is ahead, and `--lane` shows `behind
-predecessor` for a row behind a barrier and `sendable` for a ready one. A
-deferred head is ready but waits for `retry_in_s`.
+* A send is sent once more, as after a lost answer. One that was already tried once,
+  or that its caller waited for, is held as `uncertain:TimedOut/Restart` instead, and
+  `/confirm_send` resolves it.
+* An edit is sent again, also one that appends messages to a combined message. If
+  Telegram had already applied it, its answer "message is not modified" counts as
+  delivered. After a second lost answer the edit is held or dropped as described at
+  the top of this guide.
 
-## Outbound worker
+Each such row logs `Queue row N for chat C (operation) was interrupted by a restart
+while sending; ...`. The line says whether it was held or sent again.
 
-One worker thread delivers the queue. Each pass harvests finished calls,
-reconciles receipts and then offers each destination's head, and then each
-[low-priority](#low-priority) row, a worker slot. A pass ends in one of the ways below, and the
-way it ends decides how long the worker sleeps before the next pass. Enqueues and
-completions always wake it early. `OutboundQueueScheduler.dispatch_once` sets
-`next_deadline` and leaves calls in flight accordingly; when several apply, the
-first one in this table wins.
-
-| Pass ends as | When | Worker then waits | Log |
-|---|---|---|---|
-| stopped | The scheduler is stopping or hit a queue persistence error. | Does not wait: the worker exits and durable rows stay queued. After a persistence error ETM then stops itself, and the service manager must start it again (`Restart=always`, with a `RestartSec`). | `Outbound recovery stopped; durable rows retained: ...` after a persistence error |
-| stalled | Rows are still waiting, none has a retry deadline, nothing is in flight. | 30 seconds (`STALL_RESCAN_SECONDS`), then rescans. | `Outbound scheduler left N dispatchable head(s) undispatched ... while queued rows remain`, at most once a minute |
-| cycle | No head was ready and every waiting row defers to another waiting row that is not failing; the oldest row per destination was sent anyway. | For that call to complete, or for a retry deadline. The next pass re-elects every head. | `deferred by predecessor links that never resolve` |
-| permit_leak | Every worker slot was taken while nothing was in flight, so no completion could free one; the slots were reset. | For the calls this pass started, or for a retry deadline. | `Outbound worker permits were held without a submitted call; resetting them. Queued rows are retained.` |
-| busy | A call is in flight. | For a completion, or for a retry deadline. | None. |
-| deferred | Nothing is in flight; a row or receipt has a retry deadline. | Until the earliest deadline. | None. |
-| idle | Nothing is waiting and nothing is in flight. | For the next enqueue, or 30 seconds (`STALL_RESCAN_SECONDS`) at most, then a pass that finds a database session that died while idle. | None. |
-
-`N` in the stall line counts the heads the pass looked at. It is 0 when every
-waiting row sits behind an ordering link, so `left 0 dispatchable head(s)`
-means rows are waiting for a predecessor (see [Ordering links](#ordering-links)),
-not that the queue is empty. A stall, a cycle and a slot reset all mean
-delivery is still being attempted; no row was dropped.
-
-### Worker slots
-
-`send_worker_count` sets how many calls may run at once. `WorkerSlots` in
-`outbound.py` holds them; each slot is:
-
-* **free**: available to the next head;
-* **reserved**: `WorkerSlots.reserve` handed it to the row a pass is preparing
-  (sender choice, rate limits, payload read, submission);
-* **owned**: `ReservedSlot.own(row_id)` gave it to that row once its call was
-  submitted. `WorkerSlots.release(row_id)` frees it when the call leaves
-  `in_flight` (completion, shutdown).
-
-A reservation is held in a `with` block, so a row that is deferred, held,
-discarded or fails to submit frees its slot on every path, including when
-choosing a sender or taking its rate limit raises. Such a row stays queued and
-is retried 30 seconds later; the worker carries on with the next head and logs
-`Choosing a sender for queue row N failed; the row stays queued and is retried
-in 30 seconds.` with the traceback. Releasing a slot no row owns, or owning one
-without a reservation, is never applied: it logs `Outbound worker slot release
-for queue row N has no matching reservation; ignored.` The permit_leak reset
-above is kept as a backstop for slots that nothing can free.
-
-### Low priority
+## Low priority
 
 `priority` is 1 for a call whose caller waits for the answer, 0 for the other
 messages and -1 for a message that nothing has to wait for: a picture that QQ marks
@@ -577,25 +457,3 @@ restart interrupted at once. So go back to an earlier version only when no low r
 ```sql
 SELECT COUNT(*) FROM outbound_queue WHERE priority < 0 AND delivery_hold IS NULL;
 ```
-
-### Head cache
-
-The scheduler keeps the last elected head of every destination instead of
-reading every waiting row on each pass. Low rows are no heads; each pass reads the ready
-ones from the index. The cache is:
-
-* **fresh**: a full scan (`OutboundQueue.heads`) just elected every head;
-* **incremental**: only the destinations a queue change marked dirty
-  (`mark_destination_dirty`, `take_dirty_destinations`) are re-elected with
-  `head_for`;
-* **heal required**: the next pass does a full scan. That happens at start,
-  when the cache is empty, after a cycle was broken, after a row was
-  quarantined for its replay size, and at least every 30 seconds
-  (`HEADS_FULL_RESCAN_SECONDS`).
-
-A failing row whose retry deadline is ahead is not elected, so no head carries
-that deadline. Each pass schedules a wake-up for it and, once it is due, marks
-its destination dirty unless it is already that destination's head.
-
-The periodic full scan bounds how long a queue change that was not marked dirty
-can go unseen. The cache lives in memory only; a restart starts fresh.

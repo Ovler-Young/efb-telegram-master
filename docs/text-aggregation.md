@@ -1,21 +1,19 @@
 # Text aggregation
 
-## Source members
+Text aggregation puts texts that follow each other into one Telegram message, a
+*combined message* (also called a *container*). Each source message in it is a
+*member*: ETM keeps its full text, author, reply excerpt and time, so it can
+still be edited or removed on its own.
 
-Text aggregation keeps every source message as a *source member*: the full
-saved source (text, author, reply excerpt, time) plus a status and a revision.
-Members are stored in the main database, in `msglog.pickle`, either inside a
-live container (`aggregate.children`) or as the single `source_member` of an
-independent output. The same member also appears inside queued aggregation
-contexts until its receipt is confirmed.
+## Edits and removals
 
-### What the status means
+| The source message | What the combined message shows |
+|---|---|
+| is live | Author, time and text. |
+| was removed | The text struck through, or `[message removed]` if it had no text. One that an older version of ETM marked as removed keeps that marker, `[message removed]` or `[removed]`. |
+| became a message of its own, because it no longer fits or because it got media or commands | `[message moved]`, or `[moved]` when the combined message is long. |
 
-| Status | Meaning | What the chat shows |
-|---|---|---|
-| `active` | The source is live in this output. | Author, time and text. |
-| `removed` | The source was removed remotely; its content is kept. | The text struck through, or `[message removed]` / `[removed]` for older containers and empty text. |
-| `redirected` | The member left its container for its own independent output (it no longer fits, or it carries media or commands). | `[message moved]`, or `[moved]` when the container is long. The member's `replacement_master_msg_id` names the new output. |
+An edit that comes after a removal shows the message again, with the edited text.
 
 When a slave channel sets `msg.vendor_specific["blueset.telegram.source_time"]`
 to the Unix time a message was first sent, the chat shows that date and time
@@ -23,56 +21,11 @@ to the Unix time a message was first sent, the chat shows that date and time
 and on a button of its own under a sticker, while `msglog.time` stays the
 delivery time.
 
-`source_revision` starts at 1 and grows with every new version of the source.
-A newer revision always wins over an older one; an older snapshot confirmed
-late never reverses a removal or a redirect.
-
-An edit after a removal makes the member `active` again with the next
-revision. This is intended: the source is live again, and the output shows the
-edited text.
-
-### Events and allowed changes
-
-The definition lives in `efb_telegram_master/aggregate.py`: `MemberStatus`,
-`MemberEvent`, and `apply_member_event()`.
-These call it: receipts and redirects in the `finalize_*` methods of `db.py`,
-the preview of a container update in `LiveTextAggregation.materialize`,
-removals in `remove_source_member`, and source edits in `slave_message.py`.
-Queued rows carry the versions it returns; merging pending changes into a
-queued row keeps the higher `source_revision` and changes no status itself.
-The first receipt of a container has no saved members yet and stores them as
-the batch carried them. `redirect` leaves `replacement_master_msg_id` to
-`finalize_member_redirect`, which sets it once the replacement output is
-saved.
-
-A newer revision wins: a `new_revision` must advance the revision, and
-removing a removed member changes nothing. A `redirect` needs a version at
-least as new as the saved one, and an already confirmed redirect changes
-nothing. A container receipt replaces the saved member when its revision is
-newer, or equal while the saved member is `active`; confirmed replacement
-routing (`redirected`) survives every container receipt. An independent
-output's receipt replaces the saved member only with a strictly newer
-revision. A receipt older than what is saved is reported as `stale_receipt`
-and nothing is written.
-
-A `new_revision` that does not advance the revision, or a redirect of an
-older version over a newer one, raises `MemberTransitionError` (a
-`ValueError`). The message names the member, for example
-`Source member ('module.chat', 'msg-1') revision 2 does not follow 2.` or
-`A stale receipt cannot redirect a newer source version.` Such an error
-means a receipt or an edit reached a member in a state it cannot be in; the
-delivery is retried like any other failed receipt. Report it with the log
-lines around it.
-
-Persisted spellings (`active`, `removed`, `redirected`, the key names of the
-saved member, `format_version: 1`, and the display markers above) are fixed:
-rows written by earlier versions load and progress unchanged.
-
 ## Per-chat preference
 
 Each source chat has a text aggregation preference with three values, stored in
-`slavechatinfo.text_aggregation_enabled` (a nullable boolean) and cached in
-memory at startup (`_text_aggregation_overrides` in `db.py`):
+`slavechatinfo.text_aggregation_enabled` (a nullable boolean) and read at
+startup:
 
 | Stored value | Meaning |
 |---|---|
@@ -84,7 +37,7 @@ Whether a new text message is aggregated is decided in this order:
 
 1. The global `text_aggregation` flag. If it is off, nothing is aggregated, whatever the chat preference says.
 2. The chat's stored value, when it is `True` or `False`.
-3. Otherwise `text_aggregation_rules` when configured; else `text_aggregation_origins` and `text_aggregation_chat_types` (a missing filter allows everything). The decision is made in `Flags.allows_text_aggregation` in `utils.py`.
+3. Otherwise `text_aggregation_rules` when configured; else `text_aggregation_origins` and `text_aggregation_chat_types` (a missing filter allows everything).
 
 Messages with commands are never aggregated. This decision is about texts:
 [messages in parts](#messages-in-parts) and [pictures in a
@@ -112,108 +65,71 @@ Any other argument gets the usage text. When a group links several source
 chats, the command asks which chat to change. If the global switch is off, the
 reply says so, because it overrides the preference.
 
-## Queue row kinds
+## Updates that ETM holds or retries
 
-The state machines of text aggregation are described in this guide, and the
-queue's in the [delivery recovery guide](delivery-recovery.md).
+An edit or removal that cannot be built is held in the outbound queue as
+`aggregation_failed:IllegalAggregationTransitionError`, and the other rows go
+on. This happens, for example, if its target message never came into being, or
+if the edit no longer fits its combined message. The log has no line for it.
 
-Every unpublished step of text aggregation is a row in the outbound queue. Its
-`log_context` holds the marker byte `\x03` and a pickled dict whose `kind`
-says what the row is doing; two flags, `frozen` and `handoff`, refine it.
-These spellings are persisted and fixed. The row's delivery columns (queued,
-in flight, held, `sent_pending`) are a separate machine, described in
-`docs/delivery-recovery.md`.
-
-The definition lives in `efb_telegram_master/aggregation_states.py`:
-`ContextKind` (the stored spellings), `ContextState` and `context_state()`.
-
-| State | Stored as | Meaning |
-|---|---|---|
-| `logical` | `kind='logical'` | An unsent batch of new members. It can still grow. |
-| `member_update` | `kind='member_update'` | Pending source edits or removals for a confirmed container. `container_id` is empty until the container's first receipt; a routing update (`routing_hint`) marks a member as moved. |
-| `aggregate` | `kind='aggregate'` | The frozen container send or edit, with its sender fixed. A new batch keeps its logical form in `retry_context`. |
-| `source` | `kind='source'` or `'redirect'`, not `frozen` | One member's own output, not yet attempted. |
-| `frozen_source` | `kind='source'`, `frozen` | The frozen standalone send, edit or removal edit of one member. |
-| `frozen_redirect` | `kind='redirect'`, `frozen` | The frozen output of a member that left its container. |
-| `handed_off` | `kind` `aggregate`, `source` or `redirect`, `handoff` | The receipt is written to MsgLog and passed to the rows behind it; the row is removed next. |
-| `boundary` | `kind='boundary'` | An ordinary request (media, commands, a full-content attachment) ordered between batches. It is logged through its own `legacy_context`. |
-| `cancellation` | `kind='cancellation'` in `source_cancellations` | A withdrawn unpublished member, kept so a later edit is not published. Nothing removes it: one small record per withdrawn source stays for the life of the queue file. |
-
-A row takes a Telegram receipt only when it is an aggregate, a frozen output,
-already handed off or a boundary; `check_receipt()` in `outbound.py` refuses any
-other.
-
-A row is created as `logical`, `member_update`, `source`, `frozen_source` (a
-removal edit of a confirmed standalone message) or `boundary`. Updating the
-rows behind a confirmed one (setting their container, owner or base) changes
-data, not their state.
-
-Older rows keep loading: contexts without `appendable`, `container_id` or
-`routing_hint` read the defaults, and a frozen removal stored as
-`delete_message` is rebuilt as an edit. `generation` and `recent` have no
-default: every stored batch carries them, and a batch row without them stops
-the outbound worker at its first attempt.
-
-### When a row is in a state its event does not accept
-
-A refusal raises `IllegalAggregationTransitionError` and writes nothing. Its
-message names the row, its kind and the event, for example
-`Aggregation queue row 12 of kind 'member_update' does not accept materialize; the row was left unchanged. Existing aggregate updates require the original owner.`
-
-At the first attempt (`materialize`) such a row is held as
-`aggregation_failed:IllegalAggregationTransitionError` and the other rows go on:
-for example an edit or removal whose target message never came into being, or an
-edit that no longer fits its combined message.
-
-Find a held row with
 `python3 -m efb_telegram_master.queue_report --data-dir <channel data directory>`
-and report the message with the log lines around it. When the queue is in
-PostgreSQL, add `--dsn "host=... dbname=... user=..."` (the password comes
-from `PGPASSWORD` or `~/.pgpass`, never the command line). An install whose
-`database.options` sets `search_path` puts the same schema in the DSN
+counts the held rows of each chat and topic under `blocked rows`. Add
+`--lane CHAT:TOPIC` to list the rows of one topic with their ids, the first 25
+unless `--limit N` asks for more, and `--row ROW_ID` for the details of one row.
+Report a held row with the log lines around it. When the queue is in PostgreSQL,
+add `--dsn "host=... dbname=... user=..."` (the password comes from `PGPASSWORD`
+or `~/.pgpass`, never the command line). An install whose `database.options` sets
+`search_path` puts the same schema in the DSN
 (`options=-csearch_path=<schema>`). With `--dsn`, `--data-dir` is used only to
 size `outbound-media/`, and the script needs only `psycopg2`. Without `--dsn`
 it refuses a data directory whose queue moved to PostgreSQL, because the
 retained SQLite copy shows stale rows.
 
-* **At receipt reconciliation**, the scheduler logs once per row
-  `Receipt of queue row 12 (aggregation kind 'logical') cannot be reconciled; it stays queued and is retried: ...`
-  and keeps retrying on the usual backoff. Other rows continue.
+The [delivery recovery guide](delivery-recovery.md#queue-row-states) lists the
+other states of a queue row and what to do about them.
 
-## Live streams
+Two log lines mean that Telegram has a message, but ETM could not write it to
+its message log:
 
-A live stream is the in-memory append state of one source in one destination
-(the key is origin, chat and topic). It is never stored; at startup it is
-rebuilt from the queued rows. It decides whether a new member joins the
-current container or starts a new one.
+* `Receipt of queue row 12 (aggregation kind 'logical') cannot be reconciled; it stays queued and is retried: ...`,
+  logged once per row.
+* `MsgLog reconciliation failed for durable queue row 12: ...`, for example with
+  `A stale receipt cannot redirect a newer source version.`
 
-The definition of `CloseReason` lives in
-`efb_telegram_master/aggregation_states.py`; `LiveTextAggregation` in
-`live_aggregate.py` closes and reopens streams. A `close` ends the current
-container and remembers it until the next close or reopen. A `reopen` restores
-the remembered container, and acts only when the discarded row is still the
-stream's last row; otherwise a later row has already continued the run and
-nothing changes. An append leaves the remembered container alone, so a
-`reopen` after members were appended and withdrawn still restores it. A
-container receipt changes no stream state: it makes the confirmed container the
-one to edit next, and only when it belongs to the stream's current generation.
+ETM retries the write with growing waits and does not send the message again.
+Other rows continue. Report such a line with the log lines around it.
 
-Every close names its reason (`CloseReason`):
+### Kinds of queue rows
+
+`queue_report --row` and some log lines name the kind of a row:
+
+| Kind | What the row does |
+|---|---|
+| `logical` | Sends new messages, alone or as an addition to a combined message. More can still join them. |
+| `member_update` | Edits or removes messages in a combined message, or marks one as moved. |
+| `aggregate` | Sends or edits a combined message; ETM has started to send it. |
+| `source` | Sends, edits or removes a message that is not in a combined message. |
+| `redirect` | Sends a message that left its combined message. |
+| `boundary` | Sends media, a message with commands or a full-content attachment between texts. |
+
+## Reasons for a new combined message
+
+ETM ends a combined message, so that the next text starts a new one, for one of
+these reasons:
 
 | Reason | Cause |
 |---|---|
-| `telegram-destination` | A new Telegram message arrived in the destination. |
+| `telegram-destination` | A new Telegram message arrived in the chat or topic. |
 | `route-changed` | The source now delivers to another chat or topic. |
-| `idle` | No new member for `text_aggregation_idle_seconds`. |
-| `capacity` | The pending batch is full. |
+| `idle` | No new message for `text_aggregation_idle_seconds`. |
+| `capacity` | The messages that still wait in the queue fill a combined message: one more would exceed `text_aggregation_max_members` or `text_aggregation_max_payload_bytes`, or Telegram's limit on its length or files. |
 | `independent-delivery` | A media, command or oversized message is sent on its own. |
-| `split-tail-<kind>` | Splitting a pending batch left a `boundary`, `source` or `redirect` row last. |
+| `split-tail-<kind>` | A batch that was not sent yet was split, and its last row is now a `boundary`, `source` or `redirect` row. |
 
-At most once a minute the closes are logged as a WARNING with a tally, for example
+At most once a minute the log has a WARNING with a tally of them, for example
 `Live aggregation container closes in the last interval: {'idle': 3, 'capacity': 1} (latest capacity)`.
-Use it to tell which rule split a run of messages into several containers.
-`capacity` closes follow `text_aggregation_max_members` and
-`text_aggregation_max_payload_bytes`.
+A full combined message that is already in the chat, or on its way, is followed by
+a new one too, but the tally does not count that.
 
 ## Messages in parts
 
@@ -224,7 +140,7 @@ them with `msg.vendor_specific["blueset.telegram.message_part"]`, such as
 source message, the others add `_1`, `_2` and so on. ETM collects the parts and
 sends them as one Telegram message with every picture, GIF and video in its
 place. This does not depend on the text aggregation preference of the chat. Each
-part is a source member under one shared header.
+part is a member under one shared header.
 
 - A message with a single file goes out as a normal photo, GIF or video with the
   text as its caption. If the text is longer than a caption, it is a message of
@@ -247,9 +163,6 @@ part is a source member under one shared header.
 - A reply in Telegram goes to the first part, without a menu, if everything in
   the message is from one sender.
 
-A queued member names its stored file in `media`. Once Telegram has the file,
-the member's `snapshot` holds the Telegram file ID instead.
-
 ## Pictures in a row
 
 A slave channel may set `msg.vendor_specific["blueset.telegram.sent_time"]` to
@@ -271,8 +184,7 @@ as before.
   or if Telegram leaves its picture out of the new message; the picture is then
   in both, and later changes are shown in the new one.
 - Replies to the photo, and recalls and edits of its source, go to the new
-  message. The log row of the photo is deleted; its entry in `msglogmember`
-  leads to the new message.
+  message.
 - The deletion is queued in the same step that hands over the new message, so a
   restart does not skip it. If Telegram refuses the deletion, the photo stays
   and ETM does not try again.
@@ -286,9 +198,6 @@ as before.
   chat, and ends it otherwise.
 - Pictures that wait in the queue are ordered by `sent_time`. One that comes
   late is added at the end of a message that is already in the chat.
-
-While the new message is queued, its context names the photo in `replaces`;
-`keep_replaced` is set if the photo has to stay after all.
 
 ## Author custom emoji
 
