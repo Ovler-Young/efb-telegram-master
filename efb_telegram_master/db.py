@@ -425,6 +425,8 @@ class SlaveChatInfo(BaseModel):
     """Forum group ID, thread ID and the name last given to the chat's topic."""
     applied_topic_photo = TextField(null=True)
     """Forum group ID, thread ID and digest of the chat picture last posted in the chat's topic."""
+    applied_topic_pin = TextField(null=True)
+    """Forum group ID, thread ID and message ID of the post last pinned in the chat's topic."""
 
 
 class DatabaseManager:
@@ -1442,7 +1444,7 @@ class DatabaseManager:
 
     @observe_database_method("set_applied")
     def set_applied(self, chat: 'ETMChatType', **applied: str) -> None:
-        """Remember the group photo, topic name or topic photo set for a top-level chat, by its ``applied_*`` column."""
+        """Remember what was last set or pinned for a top-level chat, by its ``applied_*`` column."""
         with self._chat_settings_lock:
             if self.get_slave_chat_info(chat.module_id, chat.uid) is None:
                 self.set_slave_chat_info(chat)

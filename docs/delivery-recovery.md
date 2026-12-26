@@ -536,7 +536,8 @@ above is kept as a backstop for slots that nothing can free.
 `priority` is 1 for a call whose caller waits for the answer, 0 for the other
 messages and -1 for a message that nothing has to wait for: a picture that QQ marks
 as a sticker, still or GIF, and a file or video of 100 MB or more
-(`SlaveMessageProcessor.LOW_FILE_BYTES`). Such a row
+(`SlaveMessageProcessor.LOW_FILE_BYTES`). The deletion of the "pinned a message" line
+after a topic's picture is pinned has it too. Such a row
 
 * is sent beside its topic's other rows and beside other low rows. A sticker that is
   still being made, a GIF that Telegram refuses for now and a long upload hold up

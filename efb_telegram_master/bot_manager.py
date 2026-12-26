@@ -2804,6 +2804,10 @@ class TelegramBotManager(LocaleMixin):
     def pin_chat_message(self, *args, **kwargs):
         return self._enqueue_blocking_api_operation("pin_chat_message", args, kwargs)
 
+    def unpin_chat_message(self, chat_id: int, message_id: int):
+        # Without a message ID, Telegram would unpin the newest pin of the chat, which may be the user's.
+        return self._call_direct_operation("unpin_chat_message", (chat_id, message_id), {})
+
     def set_chat_description(self, *args, **kwargs):
         return self._enqueue_blocking_api_operation("set_chat_description", args, kwargs)
 
