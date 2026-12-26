@@ -401,8 +401,11 @@ the chat are sent.
 A stop first hands the messages from Telegram on to the slaves. Then it waits for the
 sends that are running at that moment, for 5 minutes at most. Messages from the slaves
 are still taken and sent meanwhile, but no other video, file, audio, GIF or media group
-starts; it stays queued for the next start. Only then does ETM take no more messages,
-and the sends that still run get 5 more seconds.
+starts; it stays queued for the next start. A file in a combined message, in a message
+built from [parts](text-aggregation.md#messages-in-parts) or in an edit is not kept back:
+it can still start. After the wait, ETM takes no more messages, and what still runs gets
+5 more seconds. What is cut then is settled at the next start (see
+[After a restart](#after-a-restart)).
 
 ## After a restart
 
@@ -416,7 +419,9 @@ interrupted, so the rows after it are not kept waiting:
   as `uncertain:TimedOut/Restart`, with the `hold_reason` `upload complete`. ETM does not
   know its message in the chat, so replies to it and its recall do not work. If it is in
   the chat, reply to it with `/confirm_send ROW_ID`. If it is not, list the row for
-  `clear_unsendable --not-delivered`.
+  `clear_unsendable --not-delivered`. That does not release a combined message, a message
+  built from parts, or a message that left a combined one: its row stays held and is
+  counted as `resend_batch_member`.
 * Any other send (a text, a file sent by its ID, or one cut before its upload started) is
   sent once more, as after a lost answer. One that was already tried once, or that its
   caller waited for, is held as `uncertain:TimedOut/Restart` instead, and
