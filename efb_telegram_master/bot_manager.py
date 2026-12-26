@@ -3061,6 +3061,12 @@ class TelegramBotManager(LocaleMixin):
             required_sender_bot_id=required_sender,
         )
 
+    def delete_main_message_later(self, chat_id: int, message_id: int) -> None:
+        """Delete a message of the main bot without waiting for it or holding up other messages."""
+        self._enqueue_requests([QueueRequest("delete_message", (chat_id, message_id), {
+            "_send_mode": "low", "_required_sender_bot_id": "__main__",
+        })])
+
     @Decorators.retry_on_chat_migration
     def answer_callback_query(self, *args, prefix="", suffix="", text=None,
                               message_id=None, **kwargs):
@@ -3103,6 +3109,10 @@ class TelegramBotManager(LocaleMixin):
 
     def pin_chat_message(self, *args, **kwargs):
         return self._enqueue_main_chat_mutation("pin_chat_message", args, kwargs)
+
+    def unpin_chat_message(self, chat_id: int, message_id: int):
+        # Without a message ID, Telegram would unpin the newest pin of the chat, which may be the user's.
+        return self._call_direct_operation("unpin_chat_message", (chat_id, message_id), {})
 
     def set_chat_description(self, *args, **kwargs):
         return self._enqueue_main_chat_mutation("set_chat_description", args, kwargs)

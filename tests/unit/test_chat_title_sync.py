@@ -7,6 +7,7 @@ import pytest
 from ehforwarderbot.chat import GroupChat
 from PIL import Image
 from telegram import Update
+from telegram.error import BadRequest
 
 from efb_telegram_master import utils
 from efb_telegram_master.utils import TelegramChatID, TelegramTopicID
@@ -202,8 +203,9 @@ def topic_bot(channel, slave, remote):
             patch.object(slave, "get_chat", return_value=remote(FULL)), \
             patch.object(bot, "edit_forum_topic") as edit, \
             patch.object(bot, "send_photo", return_value=SimpleNamespace(message_id=7)) as send, \
-            patch.object(bot, "pin_chat_message") as pin:
-        yield chat, SimpleNamespace(edit=edit, send=send, pin=pin)
+            patch.object(bot, "pin_chat_message") as pin, \
+            patch.object(bot, "unpin_chat_message") as unpin:
+        yield chat, SimpleNamespace(edit=edit, send=send, pin=pin, unpin=unpin)
 
 
 def test_topic_gets_a_pinned_picture_only_when_the_picture_changes(channel, slave, topic_bot):
@@ -238,6 +240,63 @@ def test_topic_rename_posts_a_pinned_picture_as_update_info_does(channel, slave,
     bot.send.assert_called_once()
     assert bot.send.call_args.kwargs["message_thread_id"] == THREAD
     bot.pin.assert_called_once_with(chat_id=FORUM, message_id=7, disable_notification=True)
+
+
+def post_picture(channel, slave, bot, message_id):
+    bot.send.return_value = SimpleNamespace(message_id=message_id)
+    with patch.object(slave, "get_chat_picture", side_effect=lambda _: io.BytesIO(png("red"))):
+        return channel.chat_binding._update_forum_group_info(FORUM, THREAD)[0]
+
+
+def test_new_picture_unpins_the_previous_one_once_it_is_pinned(channel, slave, topic_bot):
+    _, bot = topic_bot
+
+    assert post_picture(channel, slave, bot, 7)
+    bot.unpin.assert_not_called()  # nothing is known about older pins
+    bot.pin.side_effect = BadRequest("Not enough rights to manage pinned messages in the chat")
+    assert not post_picture(channel, slave, bot, 8)
+    bot.unpin.assert_not_called()
+    bot.pin.side_effect = None
+    assert post_picture(channel, slave, bot, 9)
+
+    bot.unpin.assert_called_once_with(FORUM, 7)
+
+
+def test_pin_in_another_topic_is_left_alone(channel, slave, topic_bot):
+    chat, bot = topic_bot
+    channel.db.set_applied_topic_pin(chat, f"{FORUM} {THREAD + 1} 5")
+
+    assert post_picture(channel, slave, bot, 7)
+
+    bot.unpin.assert_not_called()
+
+
+def test_picture_stays_posted_when_the_previous_one_cannot_be_unpinned(channel, slave, topic_bot):
+    _, bot = topic_bot
+    bot.unpin.side_effect = BadRequest("Message to unpin not found")
+
+    assert all(post_picture(channel, slave, bot, message_id) for message_id in (7, 8, 9))
+
+    assert [call.args for call in bot.unpin.call_args_list] == [(FORUM, 7), (FORUM, 8)]
+
+
+async def test_only_the_pin_line_of_the_main_bot_is_deleted(channel, bot_admin):
+    bot = channel.bot_manager
+
+    def pin_line(message_id, user_id):
+        chat = {"id": FORUM, "type": "supergroup", "is_forum": True}
+        return Update.de_json({"update_id": message_id, "message": {
+            "message_id": message_id, "date": 1, "chat": chat, "message_thread_id": THREAD, "is_topic_message": True,
+            "from": {"id": user_id, "first_name": "x", "is_bot": user_id != bot_admin},
+            "pinned_message": {"message_id": 7, "date": 1, "chat": chat}}}, bot.application.bot)
+
+    with patch.object(bot, "_enqueue_requests") as enqueue, patch.object(bot.application, "_initialized", True):
+        for message_id, user_id in ((11, bot_admin), (12, bot.me.id + 1), (13, bot.me.id)):
+            await bot.application.process_update(pin_line(message_id, user_id))
+
+    enqueue.assert_called_once()
+    (request,), = enqueue.call_args.args
+    assert (request.operation, request.args) == ("delete_message", (FORUM, 13))
 
 
 def test_caption_is_cut_as_telegram_counts_it(channel):

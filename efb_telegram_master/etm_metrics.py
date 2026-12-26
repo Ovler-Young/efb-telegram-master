@@ -58,6 +58,7 @@ _DATABASE_METHODS = frozenset({
     "set_applied_group_photo",
     "set_applied_topic_name",
     "set_applied_topic_photo",
+    "set_applied_topic_pin",
     "delete_slave_chat_info",
     "get_recent_slave_chats",
     "get_last_message",
