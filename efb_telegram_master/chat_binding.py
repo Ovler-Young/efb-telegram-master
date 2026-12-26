@@ -193,6 +193,10 @@ class ChatBindingManager(LocaleMixin):
             MessageHandler(Filters.status_update.new_chat_members, self.bot.as_async_callback(self.chat_joined)))
         self.bot.dispatcher.add_handler(
             MessageHandler(Filters.status_update.left_chat_member, self.bot.as_async_callback(self.chat_left)))
+        # In group 0, the first handler takes every update that is not from an admin, so the bot's own too.
+        self.bot.dispatcher.add_handler(
+            MessageHandler(Filters.status_update.pinned_message & Filters.user(user_id=self._get_bot_user().id),
+                           self.bot.as_async_callback(self.delete_pin_line)), group=-3)
         self.resume_pending_history_migrations()
 
     @staticmethod
@@ -1780,6 +1784,7 @@ class ChatBindingManager(LocaleMixin):
                         message_id=sent_message.message_id,
                         disable_notification=True
                     )
+                    self._unpin_previous_post(chat, tg_chat_id, thread_id, sent_message.message_id)
 
             return True
 
@@ -1791,6 +1796,25 @@ class ChatBindingManager(LocaleMixin):
                 picture.close()
             if pic_resized and getattr(pic_resized, 'close', None):
                 pic_resized.close()
+
+    def _unpin_previous_post(self, chat: ETMChatType, tg_chat_id: TelegramChatID, thread_id: TelegramTopicID,
+                             pinned_id: int) -> None:
+        """Remember the post just pinned in a chat's topic, and unpin the one pinned there before it."""
+        topic = f"{tg_chat_id} {thread_id}"
+        info = self.db.get_slave_chat_info(chat.module_id, chat.uid)
+        stored, _, previous_id = (info and info.applied_topic_pin or "").rpartition(" ")
+        self.db.set_applied_topic_pin(chat, f"{topic} {pinned_id}")
+        if stored != topic:
+            return
+        try:
+            self.bot.unpin_chat_message(tg_chat_id, int(previous_id))
+        except TelegramError as e:
+            self.logger.warning("Failed to unpin message %s in topic %s: %s", previous_id, topic, e)
+
+    def delete_pin_line(self, update: Update, context: CallbackContext) -> None:
+        """Delete the "pinned a message" line that Telegram posts when this bot pins a message."""
+        assert update.effective_message
+        self.bot.delete_main_message_later(update.effective_message.chat_id, update.effective_message.message_id)
 
     def chat_joined(self, update: Update, context: CallbackContext):
         """Triggered when new members join a chat. Updates aux bot membership cache."""
