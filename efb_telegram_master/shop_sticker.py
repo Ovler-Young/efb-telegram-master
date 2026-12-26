@@ -44,6 +44,16 @@ VENDOR_KEY = "blueset.telegram.qq_shop_sticker"
 FETCH_TIMEOUT = (5, 10)
 """Seconds to connect to one address of QQ's servers, and to wait for data."""
 FETCH_TRIES = 8
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/160.0.0.0 Mobile Safari/537.36",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "sec-ch-ua": '"Chromium";v="160", "Google Chrome";v="160", "Not)A;Brand";v="99"',
+    "sec-ch-ua-mobile": "?1",
+    "sec-ch-ua-platform": '"Android"',
+}
+"""What Chrome on an Android phone sends with every request over https. The name and the place of "Not)A;Brand" go with
+the version. ``Accept`` is left to ``requests``: for a browser's, QQ may send the pictures in another format."""
 PNG_DIFFERENCE = 20
 """How much the PNG of a still sticker may differ from its GIF (0 to 255); beyond that it shows something else."""
 DELETION_SECONDS = 100.0
@@ -198,7 +208,7 @@ class ShopStickerPacks:
         for _ in range(FETCH_TRIES):
             self._check_stop()
             with suppress(requests.RequestException):
-                answer = requests.get(url, timeout=FETCH_TIMEOUT)
+                answer = requests.get(url, timeout=FETCH_TIMEOUT, headers=BROWSER_HEADERS)
                 if answer.status_code == 404:
                     return None
                 if answer.ok and answer.content:
