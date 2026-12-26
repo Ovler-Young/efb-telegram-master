@@ -60,14 +60,16 @@ without an issuer fall back to the recorded author, with `sender_bot_id = NULL`
 meaning main. Historically misrecorded owners and unrecorded past main-bot
 changes are not retroactively repaired.
 
-A timeout or lost copy/send response is not a negative acknowledgment. It does
-not trigger fallback/re-upload; the existing uncertain-delivery hold still
-prevents automatic duplicates. Transient `get_file` or download failures after
-an explicit copy rejection retry acquisition with persisted capped backoff,
-respecting RetryAfter. They do not represent an uncertain upload because the
-fallback send has not begun. Permanent acquisition rejections or an unavailable
-owner retain failed history work for repair. A lost fallback send response still
-requires delivery confirmation.
+A timeout or lost copy/send response is not a negative acknowledgment, so a lost
+copy response does not trigger the fallback. Like any other send, a copy or
+fallback send whose response is lost is tried once more, beginning with the copy.
+This can leave one duplicate. After a second lost response the entry is held until
+delivery is confirmed. A copy or fallback send that a restart interrupted follows
+the rules under [After a restart](delivery-recovery.md#after-a-restart). Transient
+`get_file` or download failures after an explicit copy rejection retry acquisition
+with persisted capped backoff, respecting RetryAfter. They do not represent an
+uncertain upload because the fallback send has not begun. Permanent acquisition
+rejections or an unavailable owner retain failed history work for repair.
 
 ## Persistent state and compatibility
 

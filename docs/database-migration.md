@@ -125,10 +125,11 @@ and wait before it does (for example `RestartSec=30`, or a delay in `ExecStopPos
 a database that is still starting is retried. With `Restart=always`, a stop cause that
 does not clear repeats the stop and start every few minutes until someone looks at the
 log. Nothing queued is lost. Rows stay in PostgreSQL and the next start handles
-them by the usual start rules: a send that was in flight stays held for
-`/confirm_send`. Messages that arrive from the other side while ETM is down or
-restarting are lost. Avoid automatic restarts or image updates of the database
-container.
+them by the usual start rules: most sends that were in flight are sent again, and
+the others are held for `/confirm_send` (see
+[After a restart](delivery-recovery.md#after-a-restart)). Messages that arrive from
+the other side while ETM is down or restarting are lost. Avoid automatic restarts or
+image updates of the database container.
 
 PostgreSQL text cannot contain NUL characters, which SQLite stores. A message whose
 slave chat ID contains one cannot be queued on PostgreSQL: its enqueue fails with
