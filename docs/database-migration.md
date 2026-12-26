@@ -18,8 +18,11 @@ channel data directory on both backends, so keep it with that directory and back
 with the database.
 
 Startup adds missing nullable historical columns and lookup indexes in one
-schema transaction. Existing message IDs, timestamps, duplicate source-message
-mappings and association rows are not rewritten or deduplicated. Unknown message
+schema transaction. Existing message IDs, timestamps and duplicate source-message
+mappings are not rewritten or deduplicated. Duplicate rows in the two link tables
+are deleted in the same transaction: `chatassoc` keeps the oldest row of each remote
+chat, and `topicassoc` keeps the newest row of each topic. A warning in the log gives
+the number of deleted rows, and unique indexes prevent new duplicates. Unknown message
 timestamps remain NULL; lookups explicitly keep them last in descending order
 and first in ascending order on both backends, preserving SQLite behavior.
 PostgreSQL time indexes use the same ordering.
