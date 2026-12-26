@@ -98,10 +98,11 @@ class ShopBot(FakeStickerBot):
 def shop(runtime, monkeypatch):  # noqa: F811
     """QQ's servers with series of three stickers ``<series>a``, ``<series>b`` and ``<series>c``."""
     db, made = runtime.channel.db, []
-    qq = SimpleNamespace(bot=ShopBot(), db=db, silent=set(), gone=set(), now=1000.0)
+    qq = SimpleNamespace(bot=ShopBot(), db=db, silent=set(), gone=set(), sent={}, now=1000.0)
     qq.bots = {"etm_bot": qq.bot}
 
-    def get(url, timeout):
+    def get(url, timeout, headers):
+        qq.sent[url] = requests.Session().prepare_request(requests.Request("GET", url, headers)).headers
         name = url.split("/")[-1] if url.endswith(".json") else url.split("/")[-2]
         if name in qq.silent:
             raise requests.Timeout("no answer")
@@ -475,6 +476,15 @@ def test_only_a_sticker_that_qq_does_not_have_is_left_out(shop, caplog):
     assert "2 stickers of QQ shop series 12 (Series 12); missing: {'12a': 'QQ has no picture'}" in caplog.text
 
 
+def test_qq_is_asked_with_the_headers_of_a_browser(shop):
+    packs = shop.packs("12")
+    packs.start()
+    wait_until(lambda: not packs._wanted)
+    assert {url.rpartition("/")[2] for url in shop.sent} == {"12_android.json", "raw300.gif", "300x300.png"}
+    for headers in shop.sent.values():
+        assert shop_sticker.BROWSER_HEADERS.items() <= headers.items() and headers["Accept"] == "*/*"
+
+
 def test_packs_are_made_without_a_pause_and_a_newly_seen_series_goes_before_the_listed_ones(shop):
     packs = shop.packs(12, 34, 56)
     packs.request("78")
@@ -487,10 +497,10 @@ def test_packs_are_made_without_a_pause_and_a_newly_seen_series_goes_before_the_
 def test_a_stop_does_not_wait_for_qq_and_no_pack_is_made_after_it(shop, monkeypatch):
     asked, answer, get = threading.Event(), threading.Event(), requests.get
 
-    def slow(url, timeout):
+    def slow(url, timeout, headers):
         asked.set()
         answer.wait(10)
-        return get(url, timeout=timeout)
+        return get(url, timeout, headers)
 
     monkeypatch.setattr(shop_sticker.requests, "get", slow)
     monkeypatch.setattr(qq_sticker, "JOIN_TIMEOUT", 0.1)
