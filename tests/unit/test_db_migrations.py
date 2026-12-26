@@ -127,6 +127,24 @@ def startup_channel(request, tmp_path, monkeypatch):
     database.initialize(original_database)
 
 
+def test_startup_adds_the_topic_pin_column_and_keeps_saved_chats(startup_channel):
+    manager = DatabaseManager(startup_channel)
+    try:
+        with connection_scope(database.obj):
+            SlaveChatInfo.create(slave_channel_id="qq", slave_channel_emoji="Q", slave_chat_uid="1",
+                                 slave_chat_name="chat", slave_chat_type="GroupChat", applied_topic_photo="-100 5 00")
+            database.execute_sql("ALTER TABLE slavechatinfo DROP COLUMN applied_topic_pin")
+    finally:
+        manager.stop_worker()
+
+    manager = DatabaseManager(startup_channel)
+    try:
+        row = manager.get_slave_chat_info("qq", "1")
+        assert (row.applied_topic_photo, row.applied_topic_pin) == ("-100 5 00", None)
+    finally:
+        manager.stop_worker()
+
+
 def test_startup_keeps_one_association_row_per_key_and_adds_unique_indexes(startup_channel):
     def association_state():
         return (

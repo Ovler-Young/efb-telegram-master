@@ -39,6 +39,7 @@ class _StatusUpdateFilters:
     migrate = filters.StatusUpdate.MIGRATE
     new_chat_members = filters.StatusUpdate.NEW_CHAT_MEMBERS
     left_chat_member = filters.StatusUpdate.LEFT_CHAT_MEMBER
+    pinned_message = filters.StatusUpdate.PINNED_MESSAGE
 
 
 class _FiltersCompat:
