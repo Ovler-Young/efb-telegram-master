@@ -96,6 +96,7 @@ def polling(handler):  # noqa: F811
     del manager.send_message, manager.reply_error
     manager._stopping, manager._send_worker_stop = threading.Event(), threading.Event()
     manager._shutdown_complete_event = threading.Event()
+    manager.started = threading.Event()
     manager._send_executor = manager._outbound_scheduler.executor
     manager._outbound_finalization_lock, manager._outbound_resources_finalized = threading.Lock(), False
     manager._runtime = AsyncTelegramRuntime(manager.logger)

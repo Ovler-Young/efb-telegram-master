@@ -1446,6 +1446,7 @@ async def test_post_init_starts_durable_worker_after_runtime_binding():
     manager = bare_manager()
     events: list[str] = []
     manager._runtime = SimpleNamespace(bind_loop=lambda _loop: events.append("bind"))
+    manager.started = SimpleNamespace(set=lambda: events.append("started"))
     manager.bot_pool = None
     manager._send_worker_stop = threading.Event()
     manager._outbound_scheduler = SimpleNamespace(stopping=False)
@@ -1456,13 +1457,14 @@ async def test_post_init_starts_durable_worker_after_runtime_binding():
     with patch("efb_telegram_master.bot_manager.threading.Thread", return_value=worker):
         await manager._post_init(SimpleNamespace())
 
-    assert events == ["bind", "start"]
+    assert events == ["bind", "start", "started"]
 
 
 @pytest.mark.asyncio
 async def test_post_init_does_not_start_worker_after_shutdown_before_start():
     manager = bare_manager()
     manager._runtime = SimpleNamespace(bind_loop=Mock())
+    manager.started = threading.Event()
     manager.bot_pool = None
     manager._send_worker_stop = threading.Event()
     manager._send_worker_stop.set()
