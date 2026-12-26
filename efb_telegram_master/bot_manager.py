@@ -80,7 +80,7 @@ from .outbound import (
     SenderSelection,
     SenderSelectionResult,
 )
-from .ptb_compat import Filters, build_request
+from .ptb_compat import UPLOAD_NOTE, Filters, build_request
 from .qq_sticker import MAKING_SECONDS, PENDING_PREFIX, STICKER_KEY
 from .rate_limiter import SlidingWindowRateLimiter
 from .transfer_timeout import media_size, parse_transfer_min_mbps, transfer_timeout
@@ -406,6 +406,7 @@ class TelegramBotManager(LocaleMixin):
     BLOCKING_SEND_TIMEOUT = 300.0
     TELEGRAM_RATE_LIMIT_FALLBACK_SECONDS = 60.0
     MEMBERSHIP_RECHECK_SECONDS = 0.25
+    FINISH_SENDS_TIMEOUT = 300.0
     SHUTDOWN_DRAIN_TIMEOUT = 5.0
     SHUTDOWN_JOIN_GRACE = 1.0
     TRANSPORT_RETRY_SECONDS = 1.0
@@ -1722,7 +1723,11 @@ class TelegramBotManager(LocaleMixin):
                 sender_kind = "auxiliary" if selection.sender_bot_id is not None else "main"
                 self._outbound_queue.observe_metrics(
                     lambda metrics: metrics.record_aggregation_rpc(row.operation, purpose, sender_kind))
-            return method(*telegram_args, **telegram_kwargs)
+            noted = UPLOAD_NOTE.set(lambda complete: self._outbound_queue.note_upload(row.id, complete))
+            try:
+                return method(*telegram_args, **telegram_kwargs)
+            finally:
+                UPLOAD_NOTE.reset(noted)
 
         def call_method() -> object:
             nonlocal migration_retried, telegram_args, telegram_kwargs
@@ -2871,6 +2876,10 @@ class TelegramBotManager(LocaleMixin):
             self._runtime.call(finish_updates(), timeout=60)
         except Exception as exc:
             self.logger.warning("Updates from Telegram did not stop cleanly: %r", exc)
+
+    def finish_sends(self) -> None:
+        """Let the sends in flight finish, for ``FINISH_SENDS_TIMEOUT`` at most, while messages are still taken."""
+        self._outbound_scheduler.finish_running(self.FINISH_SENDS_TIMEOUT)
 
     def graceful_stop(self):
         """Gracefully stop the bot"""

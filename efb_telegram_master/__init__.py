@@ -804,6 +804,7 @@ class TelegramChannel(MasterChannel):
         # This can take minutes, so messages from the slaves are still taken and sent meanwhile.
         self.bot_manager.stop_updates()
         self.master_messages.stop_worker()
+        self.bot_manager.finish_sends()
         if getattr(self, "_stop_polling_called", False):
             return  # Another stop signal came meanwhile and did the rest.
         self._stop_polling_called = True

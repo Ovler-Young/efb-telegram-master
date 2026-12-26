@@ -1,8 +1,9 @@
 """A missing HTTP response must not send an already accepted message again."""
 import asyncio
 import logging
+import threading
 import time
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 import tracemalloc
@@ -17,8 +18,10 @@ from telegram.request import BaseRequest, HTTPXRequest
 from efb_telegram_master.outbound import (
     DeliveryUncertainError, OutboundQueueScheduler, QueueRequest, QueuePersistenceError, _NamedMediaFile,
 )
-from efb_telegram_master.bot_manager import SyncBotFacade, QueuedDbLogContext
+from efb_telegram_master.bot_manager import AsyncTelegramRuntime, SyncBotFacade, QueuedDbLogContext
+from efb_telegram_master.delivery_states import OPERATOR_HOLD
 from efb_telegram_master.hold_send import hold
+from efb_telegram_master.ptb_compat import build_request
 from tests.unit.test_database_safety import manager_factory as database_manager_fixture
 
 manager_factory = database_manager_fixture
@@ -180,6 +183,109 @@ def test_a_send_a_restart_interrupted_is_sent_once_more(tmp_path, make_queue, mo
     assert sender.call_count == 2
     assert not queue.connection.execute("SELECT id FROM outbound_queue").fetchall()
     queue.close()
+
+
+class BotApiServer(httpx.AsyncBaseTransport):
+    """Takes a request piece by piece, and posts its document once it has all of them."""
+
+    def __init__(self):
+        self.pause = None
+        self.paused, self.resume = threading.Event(), threading.Event()
+        self.posted = 0
+
+    async def handle_async_request(self, request):
+        if request.url.path.endswith("getMe"):
+            return httpx.Response(200, json={"ok": True, "result": {"id": 900, "is_bot": True, "first_name": "test"}})
+        async for _ in request.stream:
+            if self.pause == "upload":
+                await self.wait()
+        self.posted += 1
+        if self.pause == "answer":
+            await self.wait()
+        return httpx.Response(200, json={"ok": True, "result": delivered_message().to_dict()})
+
+    async def wait(self):
+        self.paused.set()
+        await asyncio.to_thread(self.resume.wait, 10)
+
+    def send_queued(self, queue, pause=None):
+        """Send what the queue has with a real bot. With ``pause``, the queue is closed while the server is there."""
+        self.pause = pause
+        self.paused.clear()
+        self.resume.clear()
+        manager = setup_manager(queue)
+        scheduler, runtime = manager._outbound_scheduler, AsyncTelegramRuntime(logging.getLogger(__name__))
+        request = build_request({"httpx_kwargs": {"transport": self}})
+        bot = Bot("900:test-token", request=request, get_updates_request=request)
+        with ThreadPoolExecutor(1) as scheduler.executor:
+            try:
+                runtime._ensure_background_loop()
+                runtime.call(bot.initialize())
+                manager._bot = SyncBotFacade(bot, runtime)
+                scheduler.dispatch_once()
+                futures = [submitted.future for submitted in scheduler.in_flight.values()]
+                if pause:
+                    assert self.paused.wait(10)
+                    scheduler.stop_and_drain(0)
+                    queue.close()
+                    self.resume.set()
+                for future in futures:
+                    future.exception(timeout=10)
+                scheduler.harvest_completed()
+            finally:
+                runtime.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["eventual", "low", "blocking"])
+def test_a_send_whose_upload_a_stop_cuts_is_sent_again_every_time(tmp_path, make_queue, mode):
+    server = BotApiServer()
+    queue = make_queue(tmp_path)
+    queue.enqueue_many([QueueRequest("send_document", (42, b"archive bytes"), {"_send_mode": mode})], lambda _: document)
+    for _ in range(3):
+        server.send_queued(queue, pause="upload")
+        assert server.posted == 0, "the rest of a cut upload must not follow"
+        queue = make_queue(tmp_path)
+        assert queue.connection.execute("SELECT delivery_state, delivery_hold FROM outbound_queue").fetchall() == [
+            ("queued", None)]
+    server.send_queued(queue)
+    server.send_queued(queue)
+    assert server.posted == 1
+    assert not queue.connection.execute("SELECT id FROM outbound_queue").fetchall()
+
+
+def test_a_send_whose_upload_was_complete_at_a_stop_is_held_and_confirmable(tmp_path, make_queue):
+    server = BotApiServer()
+    queue = make_queue(tmp_path)
+    row_id, _ = queue.enqueue_many([QueueRequest("send_document", (42, b"archive bytes"), {})], lambda _: document)
+    server.send_queued(queue, pause="upload")
+    server.send_queued(make_queue(tmp_path), pause="answer")
+    queue = make_queue(tmp_path)
+    server.send_queued(queue)
+    assert server.posted == 1
+    assert queue.connection.execute("SELECT id, delivery_hold, hold_reason FROM outbound_queue").fetchall() == [
+        (row_id, "uncertain:TimedOut/Restart", "upload complete")]
+    assert setup_manager(queue).confirm_queued_delivery(row_id, delivered_message())
+    assert not queue.connection.execute("SELECT id FROM outbound_queue").fetchall()
+
+
+def test_rows_an_older_version_held_stay_held(tmp_path, make_queue):
+    holds = [("uncertain:TimedOut/Restart", None, 1), ("uncertain:TimedOut/ReadTimeout", "Timed out", 1),
+             ("history_failed:BadRequest", "Chat not found", None), (OPERATOR_HOLD, None, None)]
+    queue = make_queue(tmp_path)
+    for hold_and_reason in holds:
+        row_id, _ = queue.enqueue_many([QueueRequest("send_document", (42, b"archive bytes"), {})], lambda _: document)
+        with queue.connection:
+            queue.connection.execute("UPDATE outbound_queue SET delivery_hold=?, hold_reason=?, unconfirmed_at=? "
+                                     "WHERE id=?", (*hold_and_reason, row_id))
+    rows = "SELECT * FROM outbound_queue ORDER BY id"
+    before = queue.connection.execute(rows).fetchall()
+    server = BotApiServer()
+    for _ in range(2):
+        queue.close()
+        queue = make_queue(tmp_path)
+        server.send_queued(queue)
+    assert server.posted == 0
+    assert queue.connection.execute(rows).fetchall() == before and len(before) == len(holds)
 
 
 @pytest.mark.parametrize("cause_type", [httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ConnectError])

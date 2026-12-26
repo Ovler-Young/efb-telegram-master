@@ -10,8 +10,9 @@ a send is stored as `uncertain:<exception-class>/<cause-class>`. Whenever a row
 is held after a Telegram error (uncertain or rejected), the error's text is kept
 next to the hold in `hold_reason`, cut to 200 characters: Telegram's description
 for a rejection, such as `Chat not found`, or the transport's, such as
-`Timed out`. Other exceptions leave it empty. No message contents, request
-objects, tokens or exception tracebacks are stored in either column.
+`Timed out`. Other exceptions leave it empty. For a send that uploads a file it
+says how far the upload is (see [After a restart](#after-a-restart)). No message
+contents, request objects, tokens or exception tracebacks are stored in either column.
 
 Held rows keep their payload, sidecar and original MsgLog context. They are not
 silently marked sent and are not deleted. Other runnable rows, including newer
@@ -240,7 +241,7 @@ command. ETM does not replace the host's SQLite library.
 Every row of the outbound queue (the `outbound_queue` table, in `outbound-queue.sqlite3`
 on SQLite and in the same PostgreSQL schema as the message tables on PostgreSQL) is in
 exactly one state, read from its `delivery_state` and `delivery_hold` columns (and `reconcile_after` for a
-deferred row). `hold_reason` only explains a hold with the error's text, and
+deferred row). `hold_reason` only explains a hold with the error's text or says how far an upload is, and
 `unconfirmed_at` only marks a send or edit whose earlier try Telegram did not confirm;
 neither decides a state. A queue written by an earlier version gains both
 columns when this version opens it (SQLite) or at database startup
@@ -257,8 +258,8 @@ in a row; from 3 on it no longer holds back the rows after it (see
 |---|---|---|---|
 | waiting | `queued` / NULL | Will be sent when its destination's turn comes. | None. |
 | deferred | `queued` / NULL, `reconcile_after` ahead | Media acquisition failed before any send, or a send kept failing with a retryable error (a connection that never reached Telegram, a chat migration) for 3 attempts; retried after a backoff. Earlier failed sends are retried after a backoff the scheduler keeps in memory, and the row stays waiting. | None. |
-| in_flight | `queued` / `in_flight` | Attempt recorded before submission. Only a send in progress is in this state: opening the queue settles any row a restart left here: a send or an edit back to waiting, or a send already tried once into `uncertain:TimedOut/Restart`. | None while the bot runs. |
-| uncertain | `queued` / `uncertain:<Class>[/<Cause>]` | Ambiguous result of a send that was already tried once more, or that its caller waited for: Telegram may have accepted it. `uncertain:TimedOut/Restart` is such a send a restart interrupted. An edit is retried once or dropped instead, unless it appends new messages (see the top of this guide). | `/confirm_send` on the delivered message. |
+| in_flight | `queued` / `in_flight` | Attempt recorded before submission. Only a send in progress is in this state: opening the queue settles any row a restart left here: a send or an edit back to waiting, or a send already tried once, or whose upload was complete, into `uncertain:TimedOut/Restart`. | None while the bot runs. |
+| uncertain | `queued` / `uncertain:<Class>[/<Cause>]` | Ambiguous result of a send that was already tried once more, or that its caller waited for: Telegram may have accepted it. `uncertain:TimedOut/Restart` is such a send a restart interrupted, or one it interrupted after the upload of its file was complete. An edit is retried once or dropped instead, unless it appends new messages (see the top of this guide). | `/confirm_send` on the delivered message. |
 | uncertain (operator) | `queued` / `uncertain:operator_observed_delivery` | Held offline by `hold_send` for a send already seen on Telegram. | `/confirm_send`; any configured bot is accepted. |
 | invalid_payload | `queued` / `invalid_payload` | The stored request cannot be decoded, or has a payload version that is no longer read; `hold_reason` says which. Not evidence of delivery. | Investigate the row. |
 | history_failed | `queued` / `history_failed:<Class>` | History replay was rejected. | Investigate, or `/confirm_send` if it was delivered. |
@@ -395,13 +396,30 @@ for a combined message that the failing row sends, and another output of a sourc
 message that it carries. Rows ordered behind such a row wait too. The other rows of
 the chat are sent.
 
+## During a stop
+
+A stop first hands the messages from Telegram on to the slaves. Then it waits for the
+sends that are running at that moment, for 5 minutes at most. Messages from the slaves
+are still taken and sent meanwhile, but no other video, file, audio, GIF or media group
+starts; it stays queued for the next start. Only then does ETM take no more messages,
+and the sends that still run get 5 more seconds.
+
 ## After a restart
 
 When the queue opens, ETM settles every send and edit that a restart or a host reboot
 interrupted, so the rows after it are not kept waiting:
 
-* A send is sent once more, as after a lost answer. One that was already tried once,
-  or that its caller waited for, is held as `uncertain:TimedOut/Restart` instead, and
+* A send whose upload was cut is sent again, however often that happens: the Bot API
+  server posts nothing before it has the whole upload. Its `hold_reason` was
+  `upload started`.
+* A send whose upload was complete is most likely in the chat. It is held with its files
+  as `uncertain:TimedOut/Restart`, with the `hold_reason` `upload complete`. ETM does not
+  know its message in the chat, so replies to it and its recall do not work. If it is in
+  the chat, reply to it with `/confirm_send ROW_ID`. If it is not, list the row for
+  `clear_unsendable --not-delivered`.
+* Any other send (a text, a file sent by its ID, or one cut before its upload started) is
+  sent once more, as after a lost answer. One that was already tried once, or that its
+  caller waited for, is held as `uncertain:TimedOut/Restart` instead, and
   `/confirm_send` resolves it.
 * An edit is sent again, also one that appends messages to a combined message. If
   Telegram had already applied it, its answer "message is not modified" counts as

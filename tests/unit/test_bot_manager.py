@@ -43,7 +43,7 @@ def _delivered(result, sender_bot_id=None):
 def _deliver_requests_at_once(manager):
     def execute(request):
         return manager.execute_queued_call(
-            SimpleNamespace(operation=request.operation, slave_id=None, log_context=None),
+            SimpleNamespace(id=0, operation=request.operation, slave_id=None, log_context=None),
             request.args, request.kwargs, SenderSelection(sender=manager._bot, sender_bot_id=None))
 
     def _enqueue_requests(requests, *, db_log_context=None):

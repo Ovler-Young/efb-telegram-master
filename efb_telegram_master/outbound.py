@@ -79,6 +79,13 @@ UNCONFIRMED_EDIT_RETRY = "unconfirmed_edit"
 UNCONFIRMED_SEND_RETRY = "unconfirmed_send"
 # Retry reason of a call with a picture that Telegram may take a little later.
 REFUSED_PICTURE_RETRY = "refused_picture"
+# What ``hold_reason`` says of a send in flight that uploads a file. Nothing is posted before the upload is complete.
+UPLOAD_STARTED = "upload started"
+UPLOAD_COMPLETE = "upload complete"
+# Sends whose file may be large. While a stop waits for the running sends, no other one of these starts.
+LARGE_FILE_OPERATIONS = frozenset({
+    "send_document", "send_video", "send_audio", "send_animation", "send_media_group",
+})
 # Longest Telegram error description kept with a held row.
 HOLD_REASON_LIMIT = 200
 
@@ -893,24 +900,29 @@ class OutboundQueue:
     def _settle_interrupted_attempts(connection: _QueueConnection) -> None:
         """Settle every attempt a restart left in flight, whoever left it.
 
-        Nothing is in flight while the queue opens. A send's outcome is unknown, so
-        it is treated like a send whose answer was lost: sent once more, or held if
-        it already was; a held row does not keep the rows after it waiting. An edit
+        Nothing is in flight while the queue opens. A send whose upload was cut posted
+        nothing, so it is sent again, however often that happens. One whose upload was
+        complete is most likely in the chat, so it is held. The outcome of any other send
+        is unknown, so it is treated like a send whose answer was lost: sent once more, or
+        held if it already was; a held row does not keep the rows after it waiting. An edit
         is sent again as stored: if it already applied, Telegram answers "message is
         not modified", which counts as delivered.
         """
         interrupted = connection.execute(
-            "SELECT id, telegram_chat_id, operation, priority, unconfirmed_at FROM outbound_queue "
+            "SELECT id, telegram_chat_id, operation, priority, unconfirmed_at, hold_reason FROM outbound_queue "
             "WHERE delivery_state=? AND delivery_hold=? ORDER BY id", (QUEUED, HoldKind.IN_FLIGHT.value),
         ).fetchall()
-        for row_id, chat_id, operation, priority, unconfirmed_at in interrupted:
-            resend = operation in MESSAGE_CREATING_OPERATIONS and priority <= 0 and unconfirmed_at is None
+        for row_id, chat_id, operation, priority, unconfirmed_at, upload in interrupted:
+            cut = upload == UPLOAD_STARTED
+            resend = operation in MESSAGE_CREATING_OPERATIONS and (
+                cut or priority <= 0 and unconfirmed_at is None and upload != UPLOAD_COMPLETE)
             if operation in EDIT_OPERATIONS or resend:
                 connection.execute(
                     "UPDATE outbound_queue SET delivery_hold=NULL, reconcile_attempts=0, reconcile_after=0, "
-                    "unconfirmed_at=COALESCE(unconfirmed_at, ?) WHERE id=?", (time.time(), row_id),
+                    "unconfirmed_at=COALESCE(unconfirmed_at, ?) WHERE id=?", (None if cut else time.time(), row_id),
                 )
-                outcome = "it is sent once more" if resend else "its edit is sent again"
+                outcome = ("nothing was posted, as its upload was cut; it is sent again" if cut
+                           else "it is sent once more" if resend else "its edit is sent again")
             else:
                 connection.execute(
                     "UPDATE outbound_queue SET delivery_hold=? WHERE id=?",
@@ -1941,7 +1953,7 @@ class OutboundQueue:
             self._transition(row_id, Event.MATERIALIZE)
             cursor = self.connection.execute(
                 "UPDATE outbound_queue SET operation=?, payload=?, log_context=?, required_sender_bot_id=?, "
-                "attempt_sender_bot_id=?, delivery_hold=?, attempt_started_at=? "
+                "attempt_sender_bot_id=?, delivery_hold=?, hold_reason=NULL, attempt_started_at=? "
                 "WHERE id=? AND " + waiting_sql(),
                 (operation, payload, context, selection.sender_bot_id or "__main__", selection.sender_bot_id,
                  HoldKind.IN_FLIGHT.value, time.time(), row_id),
@@ -2426,12 +2438,20 @@ class OutboundQueue:
                 return
             self._transition(row_id, Event.BEGIN_ATTEMPT)
             cursor = self.connection.execute(
-                "UPDATE outbound_queue SET delivery_hold=?, attempt_sender_bot_id=?, "
+                "UPDATE outbound_queue SET delivery_hold=?, hold_reason=NULL, attempt_sender_bot_id=?, "
                 "attempt_started_at=? WHERE id=? AND " + waiting_sql(),
                 (HoldKind.IN_FLIGHT.value, selection.sender_bot_id, time.time(), row_id),
             )
             if cursor.rowcount != 1:
                 raise QueuePersistenceError(f"Queue row {row_id} is not available for a send attempt.")
+
+    def note_upload(self, row_id: int, complete: bool) -> None:
+        """Store how far the upload of a send in flight is, before it goes that far."""
+        with self._lock, self.connection:
+            self.connection.execute(
+                "UPDATE outbound_queue SET hold_reason=? WHERE id=? AND delivery_hold=?",
+                (UPLOAD_COMPLETE if complete else UPLOAD_STARTED, row_id, HoldKind.IN_FLIGHT.value),
+            )
 
     def release_delivery_attempt(self, row_id: int) -> None:
         """Use only when submission failed or Telegram definitely rejected the call.
@@ -2980,6 +3000,8 @@ class OutboundQueueScheduler:
         self._stall_reported_at = 0.0
         self.wake_event = threading.Event()
         self.stopping = False
+        # A stop waits for the running sends, so no large file starts.
+        self.finishing = False
         self.failure: Optional[QueuePersistenceError] = None
         self.in_flight: dict[int, SubmittedCall] = {}
         # One in-flight call per Telegram topic. Topics of the same group keep
@@ -3333,6 +3355,7 @@ class OutboundQueueScheduler:
             for row in self._with_low_rows(heads):
                 if (
                     row.id in self.in_flight
+                    or self.finishing and row.operation in LARGE_FILE_OPERATIONS
                     or row.priority < 0 and self._low_rows_full()
                     or row.overdue and not self._overdue(row)  # another one of its chat was sent in this pass
                     or self._destination_key(row) in self.in_flight_destinations
@@ -3540,7 +3563,7 @@ class OutboundQueueScheduler:
 
     def _finish_pass(self, heads: list[QueuedCall]) -> None:
         """A stalled pass reports itself and schedules a rescan."""
-        if self.stopping:
+        if self.stopping or self.finishing:
             return
         if (
             self.next_deadline is None and not self.in_flight
@@ -3798,6 +3821,18 @@ class OutboundQueueScheduler:
                     self._record_terminal_completion(submitted.row, submitted.selection, "success")
             if any_harvested:
                 self.wake_event.set()
+
+    def finish_running(self, timeout: float) -> None:
+        """Wait for the sends in flight, for ``timeout`` seconds at most. Meanwhile, all but large files still go out."""
+        with self._lock:
+            self.finishing = True
+            running = dict(self.in_flight)
+        deadline = time.monotonic() + timeout
+        while not self.stopping and time.monotonic() < deadline:
+            with self._lock:
+                if not any(self.in_flight.get(row_id) is submitted for row_id, submitted in running.items()):
+                    return
+            time.sleep(0.05)
 
     def stop_and_drain(self, timeout: float = 5.0) -> None:
         with self._lock:
