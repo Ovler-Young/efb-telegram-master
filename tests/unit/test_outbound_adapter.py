@@ -72,7 +72,7 @@ def test_delete_message_enqueues_with_a_required_sender():
 )
 def test_chat_mutations_enqueue_with_the_main_sender(operation, arguments):
     manager = _manager_with_adapter_stubs()
-    private = {"_slave_id": "slave", "_send_mode": "eventual", "_queued_db_log_context": Mock()}
+    private = {"_sender_bot_id": None, "_slave_id": "slave", "_send_mode": "eventual", "_queued_db_log_context": Mock()}
 
     assert getattr(manager, operation)(*arguments, **private) == "delivered"
 
