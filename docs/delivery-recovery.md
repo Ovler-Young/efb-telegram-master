@@ -407,6 +407,12 @@ it can still start. After the wait, ETM takes no more messages, and what still r
 5 more seconds. What is cut then is settled at the next start (see
 [After a restart](#after-a-restart)).
 
+The slaves have 5 minutes to take the messages from Telegram. Each message left after
+that gets a reply in its chat. One that was still waiting was not sent and can be sent
+again. The one that was just being sent may have arrived, so the reply asks to check the
+remote chat first; an edit gets the same reply. A reply that cannot go out during the
+stop goes out after the next start.
+
 ## After a restart
 
 When the queue opens, ETM settles every send and edit that a restart or a host reboot

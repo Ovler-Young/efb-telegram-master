@@ -2,6 +2,7 @@
 
 import copy
 import logging
+from concurrent.futures import wait
 from contextlib import suppress
 from pickle import UnpicklingError
 from queue import Empty, Queue
@@ -28,6 +29,7 @@ from .locale_mixin import LocaleMixin
 from .message import ETMMsg
 from .member_selection import SourceMemberSelector, SourceIdentity
 from .msg_type import TGMsgType, get_msg_type
+from .outbound import QueueRequest
 from .ptb_compat import Filters, sync_reply_text
 from .queued_log import message_part
 from .utils import EFBChannelChatIDStr, TelegramChatID, TelegramMessageID, removal_edit
@@ -153,10 +155,38 @@ class MasterMessageProcessor(LocaleMixin):
                 waiting.append(self.message_queue.get_nowait())
         # A worker that still has a message in hand ends after it.
         self.message_queue.put(None)
-        left = [utils.message_id_to_str(update=content[0]) for content in (self.message_in_hand, *waiting) if content]
+        # Taken from there, so that a second stop signal does not report it again.
+        in_hand, self.message_in_hand = self.message_in_hand, None
+        # A new message in a topic without a remote chat is for nobody. An edit goes where its message went.
+        left = [content for content in (in_hand, *waiting) if content and (
+            content[2] != (None,) or content[0].edited_message or content[0].edited_channel_post)]
         if left:
             self.logger.warning("The stop waits no longer; these messages from Telegram may not have reached "
-                                "their chats: %s", ", ".join(left))
+                                "their chats: %s",
+                                ", ".join(utils.message_id_to_str(update=content[0]) for content in left))
+            self.answer_left_messages(left, in_hand)
+
+    def answer_left_messages(self, left: list[QueuedMessage], in_hand: QueuedMessage | None):
+        """Tell the chats which messages a stop cut off. An answer that cannot go out now does after the next start."""
+        answers = []
+        try:
+            for content in left:
+                update = content[0]
+                assert update.effective_chat and update.effective_message
+                if content is in_hand or update.edited_message or update.edited_channel_post:
+                    text = self._("This message or its edit may not have been sent.\n\nETM stopped before this was "
+                                  "done. Please check the remote chat before you send it again.")
+                else:
+                    text = self._("Message is not sent.\n\n{exception!s}").format(
+                        exception=self._("ETM stopped before it came to this message. Please send it again."))
+                # reply_error would wait for each answer in turn, and a flood wait would lose it.
+                _, answer = self.bot._enqueue_requests([QueueRequest(
+                    "send_message", (update.effective_chat.id, text),
+                    {"reply_to_message_id": update.effective_message.message_id, "_send_mode": "eventual"})])
+                answers.append(answer)
+            wait(answers, timeout=self.bot.SHUTDOWN_DRAIN_TIMEOUT)
+        except Exception:
+            self.logger.exception("The chats were not told of all messages that the stop cut off.")
 
     def enqueue_message(self, update: Update, context: CallbackContext):
         assert isinstance(update, Update)
