@@ -15,7 +15,7 @@ from PIL import Image
 from telegram import Chat, Message, Sticker, StickerSet
 from telegram.error import BadRequest, Forbidden, RetryAfter, TimedOut
 
-from efb_telegram_master import qq_sticker
+from efb_telegram_master import custom_emoji, qq_sticker
 from efb_telegram_master.db import MsgLog
 from efb_telegram_master.qq_sticker import (
     SET_RETRY_SECONDS,
@@ -75,12 +75,6 @@ def test_a_long_animation_that_must_fit_is_cut_and_a_shorter_one_is_kept_whole()
     assert sticker_format == "video" and content[:4] == b"\x1a\x45\xdf\xa3"
 
 
-@pytest.mark.parametrize("background", [0, 255])
-def test_an_animation_too_long_to_speed_up_stays_a_picture(background):
-    with pytest.raises(NotConvertible, match="animation of 5.00 s is too long"):
-        make_sticker(gif(50, 100, background=background))
-
-
 class FakeStickerBot:
     """Telegram's sticker set calls, with every sticker kept in memory."""
 
@@ -104,10 +98,16 @@ class FakeStickerBot:
 
     async def create_new_sticker_set(self, user_id, name, title, stickers, sticker_type):
         self._write("create_new_sticker_set")
+        if name in self.sets:
+            raise BadRequest("sticker set name is already occupied")
         self.sets[name] = [f"{name}-{index}" for index in range(len(stickers))]
 
     async def add_sticker_to_set(self, user_id, name, sticker):
         self._write("add_sticker_to_set")
+        if name not in self.sets:
+            raise BadRequest("STICKERSET_INVALID")
+        if len(self.sets[name]) >= 120:
+            raise BadRequest("STICKERS_TOO_MUCH")
         self.sets[name].append(f"{name}-{len(self.sets[name])}")
 
 
@@ -191,15 +191,6 @@ def test_marked_pictures_are_sent_as_stickers_and_a_repeat_in_the_run_becomes_a_
             .order_by(MsgLog.master_msg_id)] == ["VideoSticker", "Text", "VideoSticker"]
 
 
-def test_a_sticker_joins_a_set_when_it_comes_again_and_is_then_sent_by_its_file_id(stickers, monkeypatch):
-    mark_images(monkeypatch)
-    stickers.manager.channel.flag.config["text_aggregation"] = False
-    for uid, author in (("first", "Alice"), ("second", "Bob"), ("third", "Carol")):
-        send(stickers, (uid, author, "A.png"))
-    assert stickers.sent == ["upload", "upload", "qq_stickers_by_etm_bot-0"]
-    assert stickers.bot.sets == {"qq_stickers_by_etm_bot": ["qq_stickers_by_etm_bot-0"]}
-
-
 def qq_warnings(caplog):
     return [record.getMessage() for record in caplog.records
             if record.name == qq_sticker.__name__ and record.levelno == logging.WARNING]
@@ -215,7 +206,8 @@ def test_a_failed_set_write_is_logged_and_tried_again_after_a_pause(
     mark_images(monkeypatch)
     stickers.manager.channel.flag.config["text_aggregation"] = False
     now = [1000.0]
-    monkeypatch.setattr(qq_sticker, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    for module in (qq_sticker, custom_emoji):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now[0]))
     stickers.bot.errors.extend([error] * failures)
     for uid, later in (("first", 0), ("fails", 0), ("paused", seconds - 1), ("tried again", 2)):
         now[0] += later
@@ -227,14 +219,59 @@ def test_a_failed_set_write_is_logged_and_tried_again_after_a_pause(
     assert len(warnings) == 1 and str(error) in warnings[0]
 
 
-@pytest.mark.parametrize("error", [Forbidden("bot was blocked by the user"), BadRequest("STICKER_FILE_INVALID")])
-def test_a_picture_that_no_set_takes_is_still_sent_as_a_sticker(stickers, monkeypatch, error):
+@pytest.mark.parametrize("error, writes", [
+    (Forbidden("bot was blocked by the user"), 1), (BadRequest("STICKER_FILE_INVALID"), 2)])
+def test_a_picture_that_no_set_takes_is_still_sent_as_a_sticker(stickers, monkeypatch, caplog, error, writes):
     mark_images(monkeypatch)
     stickers.manager.channel.flag.config["text_aggregation"] = False
     stickers.bot.errors.append(error)
     for uid in ("first", "fails", "third"):
         send(stickers, (uid, "Alice", "A.png"))
     assert stickers.sent == ["upload"] * 3
+    assert stickers.bot.calls.count("create_new_sticker_set") == writes
+    assert ("until the next start" in caplog.text) == isinstance(error, Forbidden)
+
+
+@pytest.mark.parametrize("seen, there, file_id", [
+    (120, 120, "qq_stickers_2_by_etm_bot-0"), (5, 120, "qq_stickers_2_by_etm_bot-0"),
+    (5, None, "qq_stickers_by_etm_bot-0"), (None, 5, "qq_stickers_by_etm_bot-5"),
+], ids=["full", "full-since", "gone", "name-taken"])
+def test_a_sticker_goes_into_a_set_with_room_whatever_happened_since_the_look_up(
+        stickers, monkeypatch, seen, there, file_id):
+    mark_images(monkeypatch)
+    stickers.manager.channel.flag.config["text_aggregation"] = False
+    bot, look_up = stickers.bot, stickers.bot.get_sticker_set
+
+    def fill_set(count):
+        bot.sets.clear()
+        if count is not None:
+            bot.sets["qq_stickers_by_etm_bot"] = ["other"] * count
+
+    async def first_look_up(name):
+        bot.get_sticker_set = look_up
+        try:
+            return await look_up(name)
+        finally:
+            fill_set(there)
+
+    fill_set(seen)
+    bot.get_sticker_set = first_look_up
+    for uid in ("first", "second", "third"):
+        send(stickers, (uid, "Alice", "A.png"))
+    assert stickers.sent == ["upload", "upload", file_id]
+
+
+def test_a_stop_ends_the_wait_for_the_next_set_write(stickers, monkeypatch, caplog):
+    mark_images(monkeypatch)
+    stickers.manager.channel.flag.config["text_aggregation"] = False
+    monkeypatch.setattr(custom_emoji, "WRITE_INTERVAL", 30.0)
+    for uid, file in (("a", "A.png"), ("a again", "A.png"), ("b", "B.png")):
+        send(stickers, (uid, "Alice", file))
+    send_images(stickers.manager, stickers.handler, ("b again", "Alice", "B.png"), drain=False)
+    stickers.qq.stop()
+    assert not stickers.qq._thread.is_alive()
+    assert stickers.bot.sets == {"qq_stickers_by_etm_bot": ["qq_stickers_by_etm_bot-0"]}
+    assert qq_warnings(caplog) == []
 
 
 @pytest.mark.parametrize("too_long", [True, False])

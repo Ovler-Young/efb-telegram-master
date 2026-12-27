@@ -87,6 +87,7 @@ class TelegramChannel(MasterChannel):
     timeout_count = 0
     last_poll_confliction_time = 0.0
     CONFLICTION_TIMEOUT = 60  # seconds since last confliction warnings received
+    START_WAIT = 30  # seconds that a slave's message waits at most for the bot manager to start
 
     # Constants
     config: dict
@@ -628,6 +629,8 @@ class TelegramChannel(MasterChannel):
                      "    Only works in singly linked group where the bot is an admin.\n"
                      "/rm\n"
                      "    Remove the quoted message from its remote chat.\n"
+                     "/confirm_send <queue-row-id>\n"
+                     "    Confirm that a held message was delivered, by quoting it. Nothing is sent again.\n"
                      "/help\n"
                      "    Print this command list.")
         sync_reply_text(self.bot_manager, update.message, txt)
@@ -714,12 +717,8 @@ class TelegramChannel(MasterChannel):
             new_id = e.new_chat_id
             assert isinstance(update.message, Message)
             old_id = ChatID(str(update.message.chat_id))
-            count = 0
-            for i in self.db.get_chat_assoc(master_uid=etm_utils.chat_id_to_str(self.channel_id, old_id)):
-                self.logger.debug('Migrating slave chat %s from Telegram chat %s to %s.', i, old_id, new_id)
-                self.db.remove_chat_assoc(slave_uid=i)
-                self.db.add_chat_assoc(master_uid=etm_utils.chat_id_to_str(self.channel_id, ChatID(str(new_id))), slave_uid=i)
-                count += 1
+            count = len(self.db.get_chat_assoc(master_uid=etm_utils.chat_id_to_str(self.channel_id, old_id)))
+            self.chat_binding.chat_migration_by_id(old_id, new_id)
             self.bot_manager.send_message(
                 new_id, self.ngettext("Chat migration detected.\n"
                                       "All {count} remote chat are now linked to this new group.",
@@ -755,12 +754,14 @@ class TelegramChannel(MasterChannel):
         )
 
     def send_message(self, msg: EFBMessage) -> EFBMessage:
+        self.bot_manager.started.wait(self.START_WAIT)
         if self._is_stopping():
             self.logger.debug("Dropping slave message during Telegram Master shutdown: %s", msg)
             return msg
         return self.slave_messages.send_message(msg)
 
     def send_status(self, status: Status):
+        self.bot_manager.started.wait(self.START_WAIT)
         if self._is_stopping():
             self.logger.debug("Dropping slave status during Telegram Master shutdown: %s", status)
             return None
@@ -802,8 +803,14 @@ class TelegramChannel(MasterChannel):
     def stop_polling(self):
         if getattr(self, "_stop_polling_called", False):
             return
-        self._stop_polling_called = True
         self.logger.debug("Gracefully stopping %s (%s).", self.channel_name, self.channel_id)
+        # This can take minutes, so messages from the slaves are still taken and sent meanwhile.
+        self.bot_manager.stop_updates()
+        self.master_messages.stop_worker()
+        self.bot_manager.finish_sends()
+        if getattr(self, "_stop_polling_called", False):
+            return  # Another stop signal came meanwhile and did the rest.
+        self._stop_polling_called = True
         self.rpc_utilities.shutdown()
         self.custom_emoji_creator.stop()
         self.qq_stickers.stop()
@@ -812,7 +819,6 @@ class TelegramChannel(MasterChannel):
         self.chat_binding.title_sync_worker.shutdown(wait=False, cancel_futures=True)
         self.slave_messages.send_all_parts()
         self.bot_manager.graceful_stop()
-        self.master_messages.stop_worker()
         self.db.stop_worker()
         self.logger.debug("%s (%s) gracefully stopped.", self.channel_name, self.channel_id)
 

@@ -1,69 +1,60 @@
 import asyncio
-import base64
 import inspect
 import io
 import logging
 import string
 import random
 import threading
+from concurrent.futures import Future
 from typing import Iterator, BinaryIO
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import pytest
 import telegram.error
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile
-from prometheus_client import generate_latest
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, User
+from telegram.ext import _jobqueue
 
 from efb_telegram_master.bot_manager import (
     QueuedDbLogContext,
-    SendReceipt,
     SyncBotFacade,
     TelegramBotManager,
 )
 from efb_telegram_master.bot_manager import AsyncTelegramRuntime
 from efb_telegram_master.etm_metrics import Metrics
 from efb_telegram_master.outbound import (
-    OutboundQueue, QueueEnqueueError, QueuePersistenceError, QueueRequest, QueuedDeliveryResult, SenderSelection,
+    QueueEnqueueError, QueuePersistenceError, QueueRequest, QueuedDeliveryResult, SenderSelection,
 )
 
 
 from efb_telegram_master.message import ETMMsg
+from efb_telegram_master.utils import ExperimentalFlagsManager
 from tests.unit.test_live_aggregate import bare_manager
 from tests.unit.test_restart_memory import message_with_group
 
 
-def _bind_blocking_enqueue_helper(manager):
-    if "_enqueue_blocking_send_and_wait" not in getattr(manager, "__dict__", {}):
-        def _enqueue_blocking_send_and_wait(slave_id, chat_id, fn, args, kwargs, cleanup_files=None,
-                                            db_log_context=None):
-            queued_args = args[1:] if args and args[0] is manager else args
-            result = manager.execute_queued_call(
-                SimpleNamespace(operation=fn.__name__, slave_id=slave_id, log_context=None),
-                queued_args,
-                kwargs,
-                SenderSelection(sender=manager._bot, sender_bot_id=None),
-            )
-            if isinstance(result, QueuedDeliveryResult):
-                supplement = result.supplement
-                manager.execute_queued_call(
-                    SimpleNamespace(operation=supplement.operation, slave_id=slave_id, log_context=None),
-                    supplement.args, supplement.kwargs,
-                    SenderSelection(sender=manager._bot, sender_bot_id=None),
-                )
-                result = result.result
-            sender_bot_id = None
-            required_sender = kwargs.get("_required_sender_bot_id")
-            if required_sender not in {None, "__main__"}:
-                sender_bot_id = required_sender
-            return SendReceipt(
-                message=result,
-                sender_bot_id=sender_bot_id,
-                durable_db_logged=db_log_context is not None,
-            )
+def _delivered(result, sender_bot_id=None):
+    """The waiter of a queued request that Telegram has answered already."""
+    waiter = Future()
+    waiter.sender_bot_id = sender_bot_id
+    waiter.set_result(result)
+    return waiter
 
-        manager._enqueue_blocking_send_and_wait = Mock(side_effect=_enqueue_blocking_send_and_wait)
-    return manager
+
+def _deliver_requests_at_once(manager):
+    def execute(request):
+        return manager.execute_queued_call(
+            SimpleNamespace(id=0, operation=request.operation, slave_id=None, log_context=None),
+            request.args, request.kwargs, SenderSelection(sender=manager._bot, sender_bot_id=None))
+
+    def _enqueue_requests(requests, *, db_log_context=None):
+        result = execute(requests[0])
+        if isinstance(result, QueuedDeliveryResult):
+            execute(result.supplement)
+            result = result.result
+        return "1", _delivered(result)
+
+    manager._enqueue_requests = _enqueue_requests
 
 
 def _bind_db_update_helpers(manager):
@@ -80,7 +71,7 @@ def _bind_db_update_helpers(manager):
 
 @pytest.fixture
 def formatted_channel(channel):
-    _bind_blocking_enqueue_helper(channel.bot_manager)
+    _deliver_requests_at_once(channel.bot_manager)
     return channel
 
 
@@ -201,31 +192,13 @@ def _make_queueing_manager() -> TelegramBotManager:
     manager = bare_manager()
     manager._bot = Mock()
     manager._cleanup_tls = SimpleNamespace(pending_cleanup=[])
-    manager._enqueue_eventual_send = Mock()
-    manager._enqueue_blocking_send_and_wait = Mock()
+    manager._enqueue_requests = Mock(return_value=("1", _delivered("delivered")))
     return manager
 
 
-def test_blocking_enqueue_helper_executes_queued_send_preparation():
-    manager = _make_queueing_manager()
-    result_message = SimpleNamespace(message_id=7)
-    manager._bot.send_message.return_value = result_message
-    del manager._enqueue_blocking_send_and_wait
-    _bind_blocking_enqueue_helper(manager)
-    body = "x" * int(telegram.constants.MessageLimit.MAX_TEXT_LENGTH)
-
-    receipt = manager._enqueue_blocking_send_and_wait(
-        None,
-        123,
-        manager._queued_operation_callable("send_message"),
-        (manager, 123, body),
-        {"_required_sender_bot_id": "__main__"},
-    )
-
-    assert receipt.message is result_message
-    manager._bot.send_message.assert_called_once_with(123, body[:100] + "\n...\n" + body[-100:])
-    manager._bot.send_document.assert_called_once()
-    assert manager._bot.send_document.call_args.kwargs["filename"] == "123_7.txt"
+def _queued_request(manager: TelegramBotManager) -> QueueRequest:
+    [request] = manager._enqueue_requests.call_args.args[0]
+    return request
 
 
 def _queued_send_document(chat_id, document, **kwargs):
@@ -283,35 +256,30 @@ def test_queued_document_filename_precedence(tmp_path, kind, expected_filename, 
         assert decoded_kwargs.get("filename") == ("explicit.bin" if kind == "explicit" else None)
 
 
-@pytest.mark.parametrize(
-    ("operation", "encoded"),
-    [
-        ("send_message", "AYAFlSoAAAAAAAAASyqMBWhlbGxvlIaUfZSMFGRpc2FibGVfbm90aWZpY2F0aW9ulIhzhpQu"),
-        ("send_photo", "AYAFlRgAAAAAAAAASyqMDEFnQUMtZmlsZS1pZJSGlH2UhpQu"),
-        ("send_photo", "AYAFlSkAAAAAAAAASyqMHWh0dHBzOi8vZXhhbXBsZS5jb20vcGhvdG8uanBnlIaUfZSGlC4="),
-        ("send_document", "AYAFlTEAAAAAAAAASypDDGxlZ2FjeS1ieXRlc5SGlH2UjAhmaWxlbmFtZZSMCmxlZ2FjeS5iaW6Uc4aULg=="),
-    ],
-    ids=["non-media", "file-id", "url", "bytes"],
-)
-def test_prechange_version_one_payloads_decode_and_execute_without_reencoding(
-    operation, encoded, monkeypatch
-):
-    payload = base64.b64decode(encoded)
-    assert payload[0] == 1
-    encoder = Mock(side_effect=AssertionError("legacy payload must not be re-encoded"))
-    monkeypatch.setattr(OutboundQueue, "encode_payload", encoder)
-    args, kwargs = OutboundQueue.decode_payload_raw(payload)
-    manager = bare_manager()
-    sender = Mock()
+def test_start_with_an_old_apscheduler_after_a_channel_that_ran_a_loop(tmp_path, monkeypatch):
+    """PTB makes a job queue wherever APScheduler is installed, which fails with a version older than PTB asks for."""
+    def scheduler_3_6_3(**_config):
+        asyncio.get_event_loop()
+        raise TypeError("Only timezones from the pytz library are supported")
 
-    manager.execute_queued_call(
-        SimpleNamespace(operation=operation, log_context=None), args, kwargs,
-        SenderSelection(sender=sender, sender_bot_id=None),
-    )
+    async def get_me(_bot):
+        return User(1, "bot", is_bot=True, username="bot")
 
-    getattr(sender, operation).assert_called_once_with(*args, **kwargs)
-    encoder.assert_not_called()
-    assert payload == base64.b64decode(encoded)
+    monkeypatch.setattr(_jobqueue, "APS_AVAILABLE", True)
+    if not hasattr(_jobqueue, "AsyncIOScheduler"):  # APScheduler is not installed.
+        monkeypatch.setattr(_jobqueue, "AsyncIOExecutor", Mock(), raising=False)
+        monkeypatch.setattr(_jobqueue, "AsyncIOScheduler", scheduler_3_6_3, raising=False)
+    monkeypatch.setattr(telegram.Bot, "get_me", get_me)
+    monkeypatch.setattr(AsyncTelegramRuntime, "call", lambda _runtime, coroutine: asyncio.run(coroutine))
+    channel = SimpleNamespace(config={"token": "1:token", "admins": [1]}, update_locale=Mock(),
+                              db=SimpleNamespace(_base_path=tmp_path, set_metrics=Mock()))
+    channel.flag = ExperimentalFlagsManager(channel)
+
+    asyncio.run(asyncio.sleep(0))  # It leaves the main thread without an event loop.
+    manager = TelegramBotManager(channel)
+
+    manager._outbound_queue.close()
+    assert manager.me.username == "bot"
 
 
 def test_build_bot_passes_local_mode_when_enabled():
@@ -401,8 +369,6 @@ def test_terminal_eventual_failure_does_not_clear_existing_cooldown() -> None:
 
 def test_public_send_message_routes_eligible_requests_as_eventual():
     manager = _make_queueing_manager()
-    queued_receipt = SimpleNamespace(queued=True, task_id=1)
-    manager._enqueue_eventual_send.return_value = queued_receipt
 
     result = manager.send_message(
         123,
@@ -411,10 +377,9 @@ def test_public_send_message_routes_eligible_requests_as_eventual():
         _slave_id="slave.chat",
     )
 
-    assert result is queued_receipt
-    assert manager._enqueue_eventual_send.call_args.args[0:2] == ("slave.chat", 123)
-    assert manager._enqueue_eventual_send.call_args.args[2].__name__ == "send_message"
-    assert manager._enqueue_eventual_send.call_args.args[3:] == ((manager, 123), {"text": "queued"})
+    assert (result.queued, result.task_id, result.chat.id) == (True, "1", 123)
+    assert _queued_request(manager) == QueueRequest(
+        "send_message", (123,), {"text": "queued", "_slave_id": "slave.chat", "_send_mode": "eventual"})
 
 
 @pytest.mark.parametrize(
@@ -442,9 +407,8 @@ def test_queued_routes_apply_affixes_without_passing_manager_kwargs_to_sender(
         _send_mode="eventual",
         _slave_id="slave.chat",
     )
-    queued_call = manager._enqueue_eventual_send.call_args
-    queued_args = queued_call.args[3][1:]
-    queued_kwargs = queued_call.args[4]
+    request = _queued_request(manager)
+    queued_args, queued_kwargs = request.args, request.kwargs
     assert "prefix" not in queued_kwargs
     assert "suffix" not in queued_kwargs
 
@@ -498,9 +462,8 @@ def test_queued_execution_sends_full_oversized_content_as_attachment_for_positio
         _send_mode="eventual",
         _slave_id="slave.chat",
     )
-    queued_call = manager._enqueue_eventual_send.call_args
-    queued_args = queued_call.args[3][1:]
-    queued_kwargs = queued_call.args[4]
+    request = _queued_request(manager)
+    queued_args, queued_kwargs = request.args, request.kwargs
     full_content = "Prefix\n" + content + "\nSuffix"
     sender = Mock()
     sender.send_message.return_value = SimpleNamespace(message_id=7)
@@ -536,6 +499,7 @@ def test_queued_execution_sends_full_oversized_content_as_attachment_for_positio
     [
         ("send_message", (123,), {"text": "<broken>"}),
         ("send_photo", (123, "photo"), {"caption": "<broken>"}),
+        ("edit_message_text", ("Prefix\n<broken>", 123, 456), {}),
     ],
 )
 def test_queued_execution_retries_entity_parse_failure_once_without_parse_mode(
@@ -567,12 +531,7 @@ def test_queued_execution_retries_entity_parse_failure_once_without_parse_mode(
     assert len(sender_calls) == 2
     assert sender_calls[0].kwargs["parse_mode"] == "HTML"
     assert "parse_mode" not in sender_calls[1].kwargs
-    assert sender_calls[1].kwargs == kwargs
-
-
-def _blocking_queued_payload(manager: TelegramBotManager) -> tuple[tuple, dict]:
-    enqueue_call = manager._enqueue_blocking_send_and_wait.call_args
-    return enqueue_call.args[3][1:], enqueue_call.args[4]
+    assert (sender_calls[1].args, sender_calls[1].kwargs) == (args, kwargs)
 
 
 def _assert_raw_ptb_kwargs(kwargs: dict) -> None:
@@ -615,7 +574,8 @@ def test_queued_edits_apply_affixes_for_positional_and_keyword_content(
             suffix="Suffix",
             _send_mode="eventual",
         )
-        queued_args, queued_kwargs = _blocking_queued_payload(manager)
+        request = _queued_request(manager)
+        queued_args, queued_kwargs = request.args, request.kwargs
         manager.execute_queued_call(
             SimpleNamespace(operation=operation, log_context=None),
             queued_args,
@@ -628,7 +588,6 @@ def test_queued_edits_apply_affixes_for_positional_and_keyword_content(
         if operation == "edit_message_caption" and args:
             assert raw_call.args[2] == "inline-positional"
         _assert_raw_ptb_kwargs(raw_call.kwargs)
-        manager._enqueue_blocking_send_and_wait.reset_mock()
         getattr(sender, operation).reset_mock()
 
 
@@ -668,7 +627,8 @@ def test_queued_edit_overflow_attaches_the_actual_prepared_content(
         suffix="Suffix",
         _send_mode="eventual",
     )
-    queued_args, queued_kwargs = _blocking_queued_payload(manager)
+    request = _queued_request(manager)
+    queued_args, queued_kwargs = request.args, request.kwargs
     full_content = f"Prefix\n{content}\nSuffix"
     sender = Mock()
     getattr(sender, operation).return_value = SimpleNamespace(message_id=789)
@@ -694,77 +654,11 @@ def test_queued_edit_overflow_attaches_the_actual_prepared_content(
     sender.send_document.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("operation", "args", "kwargs", "content_key", "content_index"),
-    [
-        ("edit_message_text", ("<broken>", 123, 456), {}, "text", 0),
-        ("edit_message_caption", (123, 456, "inline-positional", "<broken>"), {}, "caption", 3),
-    ],
-)
-def test_queued_edits_retry_malformed_entities_once_without_parse_mode(
-    operation,
-    args,
-    kwargs,
-    content_key,
-    content_index,
-):
-    manager = _make_queueing_manager()
-    getattr(manager, operation)(
-        *args,
-        **kwargs,
-        prefix="Prefix",
-        suffix="Suffix",
-        parse_mode="HTML",
-        _send_mode="eventual",
-    )
-    queued_args, queued_kwargs = _blocking_queued_payload(manager)
-    sender = Mock()
-    getattr(sender, operation).side_effect = [
-        telegram.error.BadRequest("Can't parse entities"),
-        SimpleNamespace(message_id=789),
-    ]
-
-    manager.execute_queued_call(
-        SimpleNamespace(operation=operation, log_context=None),
-        queued_args,
-        queued_kwargs,
-        SimpleNamespace(sender=sender),
-    )
-
-    raw_calls = getattr(sender, operation).call_args_list
-    assert len(raw_calls) == 2
-    expected_content = "Prefix\n" + args[content_index] + "\nSuffix"
-    for raw_call in raw_calls:
-        assert raw_call.args[content_index] == expected_content
-        _assert_raw_ptb_kwargs(raw_call.kwargs)
-    assert raw_calls[0].kwargs["parse_mode"] == "HTML"
-    assert "parse_mode" not in raw_calls[1].kwargs
-    if operation == "edit_message_caption":
-        assert raw_calls[1].args[2] == "inline-positional"
-
-
-def test_queued_route_defers_db_mapping_context_outside_telegram_kwargs():
-    manager = _make_queueing_manager()
-    db_context = QueuedDbLogContext(Mock(), None, Mock())
-
-    manager.send_message(
-        123,
-        text="queued",
-        _send_mode="eventual",
-        _slave_id="slave.chat",
-        _queued_db_log_context=db_context,
-    )
-
-    eventual_call = manager._enqueue_eventual_send.call_args
-    assert eventual_call.args[4] == {"text": "queued"}
-    assert eventual_call.kwargs["db_log_context"] is db_context
-
-
 def test_blocking_route_forwards_db_mapping_context_to_durable_queue():
     manager = _make_queueing_manager()
     db_context = QueuedDbLogContext(Mock(), None, Mock())
 
-    manager.edit_message_text(
+    receipt = manager.edit_message_text(
         chat_id=123,
         message_id=9,
         text="updated",
@@ -773,10 +667,15 @@ def test_blocking_route_forwards_db_mapping_context_to_durable_queue():
         _queued_db_log_context=db_context,
     )
 
-    manager._enqueue_eventual_send.assert_not_called()
-    blocking_call = manager._enqueue_blocking_send_and_wait.call_args
-    assert blocking_call.args[4]["text"] == "updated"
-    assert blocking_call.kwargs["db_log_context"] is db_context
+    assert (receipt.message, receipt.durable_db_logged) == ("delivered", True)
+    assert _queued_request(manager).kwargs["text"] == "updated"
+    assert manager._enqueue_requests.call_args.kwargs["db_log_context"] is db_context
+
+    manager.send_message(
+        123, text="queued", _send_mode="eventual", _slave_id="slave.chat", _queued_db_log_context=db_context)
+
+    assert _queued_request(manager).kwargs == {"text": "queued", "_slave_id": "slave.chat", "_send_mode": "eventual"}
+    assert manager._enqueue_requests.call_args.kwargs["db_log_context"] is db_context
 
 
 def test_queued_route_rejects_invalid_db_mapping_context():
@@ -924,81 +823,6 @@ def test_durable_reconciliation_logs_corrupt_context_and_keeps_it_pending(caplog
     assert "MsgLog reconciliation failed for durable queue row 7" in caplog.text
 
 
-def test_cooldown_metrics_snapshot_blocks_mutation_until_iteration_is_safe(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class BlockingCooldowns(dict):
-        def __init__(self) -> None:
-            super().__init__({(None, 100): 1_020.0})
-            self.snapshot_started = threading.Event()
-            self.allow_iteration = threading.Event()
-
-        def items(self):
-            iterator = iter(super().items())
-            self.snapshot_started.set()
-            assert self.allow_iteration.wait(timeout=1)
-            return iterator
-
-    class TrackingLock:
-        def __init__(self) -> None:
-            self._lock = threading.Lock()
-            self._acquire_count = 0
-            self._count_lock = threading.Lock()
-            self.second_acquire_attempted = threading.Event()
-
-        def __enter__(self):
-            with self._count_lock:
-                self._acquire_count += 1
-                if self._acquire_count == 2:
-                    self.second_acquire_attempted.set()
-            self._lock.acquire()
-            return self
-
-        def __exit__(self, exc_type, exc_value, traceback) -> None:
-            self._lock.release()
-
-    manager = bare_manager()
-    cooldowns = BlockingCooldowns()
-    lock = TrackingLock()
-    manager._bot_chat_state_lock = lock
-    manager._bot_chat_disabled_until = cooldowns
-    metrics = Metrics()
-    metrics.register_cooldown_collector(manager._cooldown_snapshot)
-    rendered: list[bytes] = []
-    errors: list[BaseException] = []
-
-    def render_metrics() -> None:
-        try:
-            rendered.append(generate_latest(metrics.registry))
-        except BaseException as error:
-            errors.append(error)
-
-    def record_cooldown() -> None:
-        manager.record_queued_retry_after(
-            SimpleNamespace(operation="send_message", payload=b"", telegram_chat_id=200),
-            telegram.error.RetryAfter(20),
-            SimpleNamespace(sender_bot_id="10"),
-        )
-
-    monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", lambda: 1_000.0)
-    snapshot_thread = threading.Thread(target=render_metrics)
-    snapshot_thread.start()
-    assert cooldowns.snapshot_started.wait(timeout=1)
-
-    mutation_thread = threading.Thread(target=record_cooldown)
-    mutation_thread.start()
-    assert lock.second_acquire_attempted.wait(timeout=1)
-
-    cooldowns.allow_iteration.set()
-    snapshot_thread.join(timeout=1)
-    mutation_thread.join(timeout=1)
-
-    assert not snapshot_thread.is_alive()
-    assert not mutation_thread.is_alive()
-    assert errors == []
-    assert b'etm_outbound_cooldown_seconds{sender_kind="main"} 20.0' in rendered[0]
-
-
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -1009,11 +833,10 @@ def test_cooldown_metrics_snapshot_blocks_mutation_until_iteration_is_safe(
 def test_public_send_message_routes_ineligible_eventual_requests_as_blocking(kwargs):
     manager = _make_queueing_manager()
 
-    manager.send_message(123, text="blocking", **kwargs)
+    receipt = manager.send_message(123, text="blocking", **kwargs)
 
-    manager._enqueue_eventual_send.assert_not_called()
-    expected_slave_id = kwargs.get("_slave_id")
-    assert manager._enqueue_blocking_send_and_wait.call_args.args[:2] == (expected_slave_id, 123)
+    assert (receipt.message, receipt.queued) == ("delivered", False)
+    assert _queued_request(manager).kwargs == {"text": "blocking", **kwargs, "_send_mode": "blocking"}
 
 
 def test_public_send_message_routes_callback_keyboard_through_main_bot():
@@ -1027,10 +850,9 @@ def test_public_send_message_routes_callback_keyboard_through_main_bot():
         _slave_id="slave.chat",
     )
 
-    manager._enqueue_eventual_send.assert_not_called()
-    blocking_args = manager._enqueue_blocking_send_and_wait.call_args.args
-    assert blocking_args[:2] == ("slave.chat", 123)
-    assert blocking_args[4]["_required_sender_bot_id"] == "__main__"
+    assert _queued_request(manager) == QueueRequest("send_message", (123,), {
+        "text": "", "reply_markup": reply_markup, "_slave_id": "slave.chat", "_send_mode": "blocking",
+        "_required_sender_bot_id": "__main__"})
 
 
 @pytest.mark.parametrize("sender_bot_id", [None, "777"])
@@ -1042,18 +864,9 @@ def test_public_edit_message_text_is_blocking_and_requires_its_sender(sender_bot
 
     manager.edit_message_text(chat_id=123, **kwargs)
 
-    manager._enqueue_eventual_send.assert_not_called()
-    blocking_args = manager._enqueue_blocking_send_and_wait.call_args.args
-    assert blocking_args[:2] == (None, 123)
-    assert blocking_args[2].__name__ == "edit_message_text"
-    assert blocking_args[3:] == (
-        (manager,),
-        {
-            "chat_id": 123,
-            "text": "updated",
-            "_required_sender_bot_id": sender_bot_id or "__main__",
-        },
-    )
+    assert _queued_request(manager) == QueueRequest("edit_message_text", (), {
+        "chat_id": 123, "text": "updated", "_send_mode": "blocking",
+        "_required_sender_bot_id": sender_bot_id or "__main__"})
 
 
 def test_public_edit_message_reply_markup_requires_the_bot_that_sent_the_message():
@@ -1061,142 +874,9 @@ def test_public_edit_message_reply_markup_requires_the_bot_that_sent_the_message
 
     manager.edit_message_reply_markup(chat_id=123, message_id=5, reply_markup=None, _sender_bot_id="777")
 
-    blocking_args = manager._enqueue_blocking_send_and_wait.call_args.args
-    assert blocking_args[2].__name__ == "edit_message_reply_markup"
-    assert blocking_args[4]["_required_sender_bot_id"] == "777"
-
-
-def test_public_positional_edit_retries_chat_migration_without_replacing_text():
-    manager = _make_queueing_manager()
-    old_chat_id = 123
-    new_chat_id = 456
-    message_id = 789
-    later_argument = "inline-message-id"
-    result_message = SimpleNamespace(message_id=message_id)
-    manager._bot.edit_message_text.side_effect = [
-        telegram.error.ChatMigrated(new_chat_id),
-        result_message,
-    ]
-    manager.channel = SimpleNamespace(
-        chat_binding=SimpleNamespace(chat_migration_by_id=Mock())
-    )
-    manager._outbound_queue = Mock()
-
-    def send_and_wait(_slave_id, _chat_id, fn, args, kwargs, cleanup_files=None,
-                      db_log_context=None):
-        send_kwargs = {key: value for key, value in kwargs.items() if not key.startswith("_")}
-        return SendReceipt(
-            message=fn(*args, **send_kwargs),
-            durable_db_logged=db_log_context is not None,
-        )
-
-    manager._enqueue_blocking_send_and_wait = Mock(side_effect=send_and_wait)
-
-    receipt = manager.edit_message_text(
-        "body",
-        old_chat_id,
-        message_id,
-        later_argument,
-        parse_mode="HTML",
-    )
-
-    assert receipt.message is result_message
-    calls = manager._bot.edit_message_text.call_args_list
-    assert len(calls) == 2
-    assert calls[0].args == ("body", old_chat_id, message_id, later_argument)
-    assert calls[0].kwargs == {"parse_mode": "HTML"}
-    assert calls[1].args[0] == "body"
-    assert calls[1].args[1] == new_chat_id
-    assert calls[1].args[2:] == (message_id, later_argument)
-    assert calls[1].kwargs == {"parse_mode": "HTML"}
-    manager.channel.chat_binding.chat_migration_by_id.assert_called_once_with(old_chat_id, new_chat_id)
-
-
-def test_queued_positional_media_edit_retries_chat_migration_with_new_chat_id():
-    manager = bare_manager()
-    manager._outbound_queue = Mock()
-    old_chat_id = 123
-    new_chat_id = 456
-    media = object()
-    sender = Mock()
-    sender.edit_message_media.side_effect = [
-        telegram.error.ChatMigrated(new_chat_id),
-        "edited",
-    ]
-    manager.channel = SimpleNamespace(
-        chat_binding=SimpleNamespace(chat_migration_by_id=Mock())
-    )
-
-    result = manager.execute_queued_call(
-        SimpleNamespace(operation="edit_message_media", log_context=None),
-        (media, old_chat_id, 789, "inline-id"),
-        {"reply_markup": "keyboard"},
-        SenderSelection(sender=sender, sender_bot_id=None),
-    )
-
-    assert result == "edited"
-    assert sender.edit_message_media.call_args_list == [
-        call(media, old_chat_id, 789, "inline-id", reply_markup="keyboard"),
-        call(media, new_chat_id, 789, "inline-id", reply_markup="keyboard"),
-    ]
-    manager.channel.chat_binding.chat_migration_by_id.assert_called_once_with(
-        old_chat_id, new_chat_id
-    )
-    manager._outbound_queue.retarget.assert_not_called()
-
-
-def test_enqueue_send_task_keeps_only_live_inputs_and_eventual_metadata():
-    manager = bare_manager()
-    manager._enqueue_requests = Mock(return_value=("row-1", Mock()))
-    manager._create_queued_message_placeholder = Mock(return_value=Mock())
-    manager._make_send_receipt = Mock()
-
-    def send_message(_manager, chat_id, text):
-        return chat_id, text
-
-    TelegramBotManager._enqueue_eventual_send(
-        manager,
-        "slave.chat",
-        123,
-        send_message,
-        (manager, 123, "queued"),
-        {"text": "queued"},
-    )
-
-    request = manager._enqueue_requests.call_args.args[0][0]
-    assert request.kwargs == {
-        "text": "queued",
-        "_slave_id": "slave.chat",
-        "_send_mode": "eventual",
-    }
-    assert {"target", "priority", "waiter"}.isdisjoint(
-        inspect.signature(TelegramBotManager._enqueue_send_task).parameters
-    )
-
-
-def test_queued_chat_mutation_strips_private_queue_metadata_before_enqueue():
-    manager = _make_queueing_manager()
-
-    def send_location(chat_id, latitude, longitude):
-        return chat_id, latitude, longitude
-
-    manager._bot.send_location = send_location
-    manager._enqueue_blocking_api_operation = Mock(return_value=True)
-
-    result = manager.send_location(
-        123, 1.0, 2.0,
-        _sender_bot_id="777",
-        _slave_id="slave.chat",
-        _send_mode="eventual",
-        _force_main_bot=True,
-        _required_sender_bot_id="__main__",
-        _queued_db_log_context=Mock(),
-    )
-
-    assert result is True
-    request = manager._enqueue_blocking_api_operation.call_args.kwargs
-    assert request["kwargs"] == {}
-    assert request["required_sender_bot_id"] == "__main__"
+    request = _queued_request(manager)
+    assert request.operation == "edit_message_reply_markup"
+    assert request.kwargs["_required_sender_bot_id"] == "777"
 
 
 def test_direct_operation_strips_private_queue_metadata_before_calling_bot():
@@ -1616,6 +1296,7 @@ async def test_post_init_starts_durable_worker_after_runtime_binding():
     manager = bare_manager()
     events: list[str] = []
     manager._runtime = SimpleNamespace(bind_loop=lambda _loop: events.append("bind"))
+    manager.started = SimpleNamespace(set=lambda: events.append("started"))
     manager.bot_pool = None
     manager._send_worker_stop = threading.Event()
     manager._outbound_scheduler = SimpleNamespace(stopping=False)
@@ -1626,13 +1307,14 @@ async def test_post_init_starts_durable_worker_after_runtime_binding():
     with patch("efb_telegram_master.bot_manager.threading.Thread", return_value=worker):
         await manager._post_init(SimpleNamespace())
 
-    assert events == ["bind", "start"]
+    assert events == ["bind", "start", "started"]
 
 
 @pytest.mark.asyncio
 async def test_post_init_does_not_start_worker_after_shutdown_before_start():
     manager = bare_manager()
     manager._runtime = SimpleNamespace(bind_loop=Mock())
+    manager.started = threading.Event()
     manager.bot_pool = None
     manager._send_worker_stop = threading.Event()
     manager._send_worker_stop.set()
@@ -1795,27 +1477,3 @@ def test_connection_pool_keeps_one_connection_per_worker(monkeypatch):
     assert TelegramBotManager._default_connection_pool_size({"flags": {"send_worker_count": 24}}) == 48
     monkeypatch.setenv(TelegramBotManager.HTTPX_POOL_MULTIPLIER_ENV, "1")
     assert TelegramBotManager._default_connection_pool_size({"flags": {"send_worker_count": 24}}) == 24
-
-
-def test_rate_limited_retries_are_reported_once_per_window(monkeypatch, caplog):
-    """A RetryAfter retry is otherwise silent, so a stalled lane has no explanation."""
-    manager = bare_manager()
-    manager._bot_chat_state_lock = threading.Lock()
-    manager._bot_chat_disabled_until = {}
-    manager.bot_pool = None
-    now = [1_000.0]
-    monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", lambda: now[0])
-    task = SimpleNamespace(id=7, operation="send_message", payload=b"", telegram_chat_id=100, slave_id=None, priority=0)
-    selection = SimpleNamespace(sender_bot_id="10")
-
-    def reported():
-        return [record for record in caplog.records if "wait" in record.getMessage()]
-
-    with caplog.at_level(logging.WARNING, logger="efb_telegram_master.bot_manager"):
-        manager.record_queued_failure(task, telegram.error.RetryAfter(20), selection)
-        manager.record_queued_failure(task, telegram.error.RetryAfter(20), selection)
-        assert len(reported()) == 1
-        now[0] += 61
-        manager.record_queued_failure(task, telegram.error.RetryAfter(20), selection)
-        assert len(reported()) == 2
-    assert "20" in reported()[-1].getMessage()

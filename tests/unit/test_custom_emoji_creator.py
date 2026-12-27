@@ -304,6 +304,29 @@ def test_set_reported_full_moves_to_the_next_set(make_creator, api, profile, cap
                              ("createNewStickerSet", SET_7), ("getStickerSet", SET_7)]
 
 
+def test_flood_wait_holds_back_the_next_write(make_creator, api, caplog):
+    answer = api.answer
+    refused_at = []
+
+    def refuse_first_write(method, params, files):
+        if method in WRITES and not refused_at:
+            refused_at.append(time.monotonic())
+            return 429, {"ok": False, "error_code": 429, "description": "Too Many Requests: retry after 1",
+                         "parameters": {"retry_after": 1}}
+        return answer(method, params, files)
+
+    api.answer = refuse_first_write
+    store, creator = make_creator(legacy_rows(1))
+    creator.start()
+    for uid in ("ann", "ben"):
+        creator.request(uid, avatar)
+    wait_until(settled(store, caplog, ["ann", "ben"]))
+
+    assert (store.lookup("ann"), failures(caplog, "ben")) == (None, 0)
+    [written_at] = [at for at, method, _ in api.calls if method in WRITES]
+    assert written_at - refused_at[0] >= 1
+
+
 def test_failed_look_up_of_the_next_set_does_not_skip_it(make_creator, api, profile, caplog):  # noqa: F811
     directory, _ = profile
     api.sets[SET_6] = [f"s{i}" for i in range(199)]

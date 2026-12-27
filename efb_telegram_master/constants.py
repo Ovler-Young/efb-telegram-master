@@ -21,5 +21,3 @@ class Emoji:
     SYSTEM = "💻"
     UNKNOWN = "❓"
     LINK = "🔗"
-    MUTED = "🔇"
-    MULTI_LINKED = "🖇️"

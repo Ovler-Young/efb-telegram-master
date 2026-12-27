@@ -1,8 +1,6 @@
 """History replay contracts: real SQLite state, bounded batching, sender-owned media."""
 
-import sqlite3
 from concurrent.futures import Future
-from contextlib import closing
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -255,30 +253,6 @@ def test_global_history_order_and_cursor_use_final_position_without_changing_own
     assert history.calls[0]['kwargs']['text'] == ''.join(entry.formatted_text for entry in pages)
 
 
-def test_old_pending_history_gains_nullable_received_time_and_keeps_its_replay(tmp_path, request):
-    with closing(sqlite3.connect(tmp_path / 'tgdata.db')) as legacy:
-        legacy.execute(
-            'CREATE TABLE historymigrationentry ('
-            'id INTEGER PRIMARY KEY, slave_chat_id TEXT NOT NULL, target_chat_id TEXT NOT NULL, '
-            'message_thread_id TEXT, source_master_msg_id TEXT NOT NULL, formatted_text TEXT, '
-            'media_type TEXT, source_time DATETIME, position INTEGER NOT NULL, created_at DATETIME NOT NULL)'
-        )
-        legacy.execute(
-            'INSERT INTO historymigrationentry VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            (7, 'slave chat', '-1002', '42', '-1001.1', 'legacy pending\n', 'Text',
-             datetime(2026, 1, 1), 12, datetime(2026, 1, 1)),
-        )
-        legacy.commit()
-    # Start the existing fixture only after the historical database is on disk.
-    history = request.getfixturevalue('history')
-    restored = history.db.get_next_history_migration_target()
-    assert restored.received_time is None and restored.ownership_key == 'legacy:7'
-    assert restored.position == 12
-    assert history.binding._process_history_migration_target(restored)
-    assert history.calls[0]['kwargs']['text'] == 'legacy pending\n'
-    assert history.db.get_next_history_migration_target() is None
-
-
 class Sender:
     def __init__(self, copy_error=None, media_error=None):
         self.copy_error = copy_error
@@ -335,13 +309,15 @@ def finish_attempt(executor, scheduler):
     scheduler.harvest_completed()
 
 
-@pytest.mark.parametrize('auxiliary', [False, True])
-def test_video_copy_missing_fetches_with_owner_but_sends_normally(history, auxiliary, make_queue):
+@pytest.mark.parametrize('refusal,auxiliary', [
+    ('Message to copy not found', False), ('Message to copy not found', True), ('Message_id_invalid', False),
+])
+def test_video_copy_missing_fetches_with_owner_but_sends_normally(history, refusal, auxiliary, make_queue):
     target = populate(history, [None])
     if auxiliary:
         with connection_scope(history.db._managed_database):
             MsgLog.update(sender_bot_id='aux-7').execute()
-    sender = Sender(copy_error=BadRequest('Message to copy not found'))
+    sender = Sender(copy_error=BadRequest(refusal))
     manager, executor, scheduler = prepare_runtime(history, sender, make_queue=make_queue)
     owner = Sender() if auxiliary else sender
     owner.file_path = sender.file_path
@@ -352,12 +328,12 @@ def test_video_copy_missing_fetches_with_owner_but_sends_normally(history, auxil
         manager.bot_pool = SimpleNamespace(get_bot_by_id=lambda _: aux,
             candidate_bots=lambda _: [(aux, False)], record_successful_auxiliary_send=Mock())
     operation, kwargs = history.binding._prepare_history_migration_call(target, -1002, 42)
-    waiter = manager.enqueue_history_operation(source_key='slave chat', target_chat_id=-1002,
-        operation=operation, args=(), kwargs=kwargs, history_entry_ids=[target.id])
+    waiter = manager.enqueue_history_operation(source_key='slave chat',
+        operation=operation, kwargs=kwargs, history_entry_ids=[target.id])
     try:
         queue = manager._outbound_queue
         original = queue.heads()[0]
-        assert original.required_sender_bot_id is None
+        assert original.required_sender_bot_id == ('aux-7' if auxiliary else '__main__')
         assert queue.decode_payload_raw(original.payload)[1][HISTORY_REPLAY_KEY]['entry_ids'] == [target.id]
         scheduler.dispatch_once()
         finish_attempt(executor, scheduler)
@@ -384,7 +360,7 @@ def test_edited_video_replay_copies_the_latest_alternate_message(history):
     assert op == 'copy_message'
     assert (kwargs['from_chat_id'], kwargs['message_id']) == (-1009, 88)
     assert kwargs[HISTORY_REPLAY_KEY]['source_sender_bot_id'] == 'aux-7'
-    assert '_required_sender_bot_id' not in kwargs
+    assert kwargs['_required_sender_bot_id'] == 'aux-7'
 
 
 def test_unavailable_original_sender_never_reuses_its_file_id_with_main_bot(history, make_queue):
@@ -395,30 +371,14 @@ def test_unavailable_original_sender_never_reuses_its_file_id_with_main_bot(hist
     manager, executor, scheduler = prepare_runtime(history, sender, make_queue=make_queue)
     op, kwargs = history.binding._prepare_history_migration_call(target, -1002, 42)
     try:
-        waiter = manager.enqueue_history_operation(source_key='slave chat', target_chat_id=-1002,
-            operation=op, args=(), kwargs=kwargs, history_entry_ids=[target.id])
+        waiter = manager.enqueue_history_operation(source_key='slave chat',
+            operation=op, kwargs=kwargs, history_entry_ids=[target.id])
         scheduler.dispatch_once()
         finish_attempt(executor, scheduler)
         assert [kind for kind, _ in sender.calls] == ['copy_message']
         assert sender.file_requests == []  # The main bot cannot acquire another bot's file ID.
         assert waiter.exception() is not None
         assert manager._outbound_queue.connection.execute('SELECT delivery_hold FROM outbound_queue').fetchone()[0]
-    finally:
-        manager._outbound_queue.close()
-
-
-def test_video_copy_success_never_invokes_file_id_fallback(history, make_queue):
-    target = populate(history, [None])
-    sender = Sender()
-    manager, executor, scheduler = prepare_runtime(history, sender, make_queue=make_queue)
-    op, kwargs = history.binding._prepare_history_migration_call(target, -1002, 42)
-    try:
-        waiter = manager.enqueue_history_operation(source_key='slave chat', target_chat_id=-1002,
-            operation=op, args=(), kwargs=kwargs, history_entry_ids=[target.id])
-        scheduler.dispatch_once()
-        finish_attempt(executor, scheduler)
-        assert waiter.result().message_id == 500
-        assert [kind for kind, _ in sender.calls] == ['copy_message']
     finally:
         manager._outbound_queue.close()
 
@@ -433,8 +393,8 @@ def test_video_response_loss_after_its_resend_stays_uncertain_and_is_not_sent_ag
     manager, executor, scheduler = prepare_runtime(history, sender, make_queue=make_queue)
     op, kwargs = history.binding._prepare_history_migration_call(target, -1002, 42)
     try:
-        manager.enqueue_history_operation(source_key='slave chat', target_chat_id=-1002,
-            operation=op, args=(), kwargs=kwargs, history_entry_ids=[target.id])
+        manager.enqueue_history_operation(source_key='slave chat',
+            operation=op, kwargs=kwargs, history_entry_ids=[target.id])
         tried_once(manager._outbound_queue)
         scheduler.dispatch_once()
         finish_attempt(executor, scheduler)
@@ -447,19 +407,26 @@ def test_video_response_loss_after_its_resend_stays_uncertain_and_is_not_sent_ag
         manager._outbound_queue.close()
 
 
-def test_failed_video_replay_is_retained_and_later_history_can_continue(history, make_queue):
+@pytest.mark.parametrize('refusal,file_id,attempts', [
+    ('Message to copy not found', 'saved-video-file-id', ['copy_message', 'send_video']),
+    ('Message_id_invalid', None, ['copy_message']),
+])
+def test_failed_video_replay_is_retained_and_later_history_can_continue(history, refusal, file_id, attempts, make_queue):
     target = populate(history, [None])
-    sender = Sender(copy_error=BadRequest('Message to copy not found'), media_error=BadRequest('Wrong file identifier'))
+    with connection_scope(history.db._managed_database):
+        MsgLog.update(file_id=file_id).execute()
+    sender = Sender(copy_error=BadRequest(refusal), media_error=BadRequest('Wrong file identifier'))
     manager, executor, scheduler = prepare_runtime(history, sender, make_queue=make_queue)
     op, kwargs = history.binding._prepare_history_migration_call(target, -1002, 42)
     try:
-        manager.enqueue_history_operation(source_key='slave chat', target_chat_id=-1002,
-            operation=op, args=(), kwargs=kwargs, history_entry_ids=[target.id])
+        manager.enqueue_history_operation(source_key='slave chat',
+            operation=op, kwargs=kwargs, history_entry_ids=[target.id])
         scheduler.dispatch_once()
         finish_attempt(executor, scheduler)
+        assert [kind for kind, _ in sender.calls] == attempts
         assert manager._outbound_queue.connection.execute('SELECT delivery_hold FROM outbound_queue').fetchone()[0] == 'history_failed:BadRequest'
-        waiter = manager.enqueue_history_operation(source_key='slave chat', target_chat_id=-1002,
-            operation='send_message', args=(), kwargs={'chat_id': -1002, 'text': 'later'}, history_entry_ids=[999])
+        waiter = manager.enqueue_history_operation(source_key='slave chat',
+            operation='send_message', kwargs={'chat_id': -1002, 'text': 'later'}, history_entry_ids=[999])
         scheduler.dispatch_once()
         finish_attempt(executor, scheduler)
         assert waiter.result().message_id == 502

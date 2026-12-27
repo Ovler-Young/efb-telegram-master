@@ -78,21 +78,6 @@ class BotPool:
         with self._lock:
             self._preferred_sender_by_slave_id[slave_id] = bot.bot_id
 
-    def remove_affinity_for_bot(self, bot_id: str | int) -> None:
-        """Remove every affinity entry for a disabled auxiliary bot."""
-        try:
-            normalized_bot_id = int(bot_id)
-        except (TypeError, ValueError):
-            return
-        with self._lock:
-            stale_slaves = [
-                slave_id
-                for slave_id, preferred_bot_id in self._preferred_sender_by_slave_id.items()
-                if preferred_bot_id == normalized_bot_id
-            ]
-            for slave_id in stale_slaves:
-                del self._preferred_sender_by_slave_id[slave_id]
-
     def remove_failed_membership_affinity(self, slave_id: Optional[str], bot_id: str | int) -> None:
         """Remove only the failed task's matching affinity entry."""
         if slave_id is None:
@@ -104,14 +89,6 @@ class BotPool:
         with self._lock:
             if self._preferred_sender_by_slave_id.get(slave_id) == normalized_bot_id:
                 del self._preferred_sender_by_slave_id[slave_id]
-
-    def disable_bot(self, bot_id: str | int) -> None:
-        """Disable an auxiliary and remove every affinity that points to it."""
-        bot = self.get_bot_by_id(bot_id)
-        if bot is None:
-            return
-        bot.disabled = True
-        self.remove_affinity_for_bot(bot.bot_id)
 
     def on_bots_joined_chat(self, bot_ids: Sequence[str | int], chat_id: int) -> None:
         for bot_id in bot_ids:

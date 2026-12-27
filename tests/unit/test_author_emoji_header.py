@@ -2,6 +2,7 @@
 import html
 import re
 import threading
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -22,7 +23,6 @@ from efb_telegram_master.custom_emoji import (
 )
 from efb_telegram_master.outbound import (
     QueuedDeliveryResult,
-    QueueRequest,
     SenderSelection,
 )
 from efb_telegram_master.slave_message import SlaveMessageProcessor
@@ -128,11 +128,10 @@ def make_manager(tmp_path, store, make_queue):
     manager._queued_db_log_context_lock = threading.Lock()
     manager._queued_db_log_contexts = {}
     manager._queued_completion_callbacks = {}
-    # Edits and stickers wait for their result; store them as the blocking path would, without waiting.
-    manager._enqueue_blocking_send_and_wait = lambda _slave, _chat, function, args, kwargs, **_: (
-        manager._enqueue_send_task(function, args, {**kwargs, "_send_mode": "blocking"}))
-    manager._enqueue_blocking_api_operation = lambda *, operation, args, kwargs, **_: (
-        manager._enqueue_requests([QueueRequest(operation, args, {**kwargs, "_send_mode": "blocking"})]))
+    # Edits and stickers wait for their result, and nothing delivers the rows here.
+    enqueue_many, delivered = manager._outbound_queue.enqueue_many, Future()
+    delivered.set_result(None)
+    manager._outbound_queue.enqueue_many = lambda *args, **kwargs: (enqueue_many(*args, **kwargs)[0], delivered)
     return manager
 
 
@@ -424,6 +423,7 @@ def test_auxiliary_bot_may_send_custom_emoji_only_when_its_entry_opts_in(monkeyp
     manager = object.__new__(TelegramBotManager)
     manager._runtime = None
     manager._local_mode = False
+    manager._request_kwargs = {}
     channel = SimpleNamespace(
         flag=lambda name: None,
         custom_emoji=SimpleNamespace(config=CustomEmojiConfig.from_channel_config(config)))

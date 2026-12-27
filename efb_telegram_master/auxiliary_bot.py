@@ -5,11 +5,12 @@ import threading
 import time
 from collections.abc import Coroutine
 from inspect import isawaitable
-from typing import Any, Callable, Dict, Optional, Tuple, TYPE_CHECKING, TypeVar, cast, overload, Literal
+from typing import Any, Callable, Dict, Optional, Tuple, TYPE_CHECKING, TypeVar, cast, overload
 
 import telegram
 import telegram.error
-from telegram.request import HTTPXRequest
+
+from .ptb_compat import build_request
 
 if TYPE_CHECKING:
     from .bot_manager import AsyncTelegramRuntime, SyncBotFacade
@@ -54,7 +55,7 @@ class AuxiliaryBot:
                  local_mode: bool = False):
         self._token = token
         self._request_kwargs = dict(request_kwargs or {})
-        self._base_kwargs: Dict[str, str] = {}
+        self._base_kwargs: Dict[str, Any] = {}
         if base_url:
             self._base_kwargs['base_url'] = base_url
         if base_file_url:
@@ -83,54 +84,11 @@ class AuxiliaryBot:
         self._membership_changed_callback: Optional[Callable[['AuxiliaryBot', int, bool], None]] = None
 
     def _create_bot(self) -> telegram.Bot:
-        request = self._build_request() if self._request_kwargs else None
-        get_updates_request = self._build_request() if self._request_kwargs else None
-        base_url = self._base_kwargs.get('base_url')
-        base_file_url = self._base_kwargs.get('base_file_url')
-        if base_url is not None and base_file_url is not None:
-            return telegram.Bot(
-                token=self._token,
-                base_url=base_url,
-                base_file_url=base_file_url,
-                local_mode=self._local_mode,
-                request=request,
-                get_updates_request=get_updates_request,
-            )
-        if base_url is not None:
-            return telegram.Bot(
-                token=self._token,
-                base_url=base_url,
-                local_mode=self._local_mode,
-                request=request,
-                get_updates_request=get_updates_request,
-            )
-        if base_file_url is not None:
-            return telegram.Bot(
-                token=self._token,
-                base_file_url=base_file_url,
-                local_mode=self._local_mode,
-                request=request,
-                get_updates_request=get_updates_request,
-            )
-        return telegram.Bot(
-            token=self._token,
-            local_mode=self._local_mode,
-            request=request,
-            get_updates_request=get_updates_request,
-        )
-
-    def _build_request(self) -> HTTPXRequest:
-        return HTTPXRequest(
-            read_timeout=cast(Optional[float], self._request_kwargs.get('read_timeout')),
-            write_timeout=cast(Optional[float], self._request_kwargs.get('write_timeout')),
-            connect_timeout=cast(Optional[float], self._request_kwargs.get('connect_timeout')),
-            pool_timeout=cast(Optional[float], self._request_kwargs.get('pool_timeout')),
-            media_write_timeout=cast(Optional[float], self._request_kwargs.get('media_write_timeout')),
-            connection_pool_size=cast(int, self._request_kwargs.get('connection_pool_size', 1)),
-            proxy=cast(Optional[str], self._request_kwargs.get('proxy')),
-            httpx_kwargs=cast(Optional[dict[str, object]], self._request_kwargs.get('httpx_kwargs')),
-            http_version=cast(Literal['1.1', '2.0', '2'], self._request_kwargs.get('http_version') or '1.1'),
-        )
+        request, get_updates_request = (
+            (build_request(self._request_kwargs), build_request(self._request_kwargs))
+            if self._request_kwargs else (None, None))
+        return telegram.Bot(self._token, **self._base_kwargs, local_mode=self._local_mode,
+                            request=request, get_updates_request=get_updates_request)
 
     def initialize(self) -> bool:
         """Call get_me() to validate token and cache identity.
@@ -160,23 +118,9 @@ class AuxiliaryBot:
         """Consume global then bot-chat capacity without waiting or rollback."""
         return self._rate_limiter.try_acquire(chat_id)
 
-    def get_chat_send_count(self, chat_id: int) -> int:
-        """Return this bot's current per-chat sliding-window send count."""
-        chat_count, _global_count = self._rate_limiter.get_counts(chat_id)
-        return chat_count
-
     def rate_limit_occupancy_snapshot(self) -> Dict[str, float]:
         """Return aggregate rate-limit occupancy without exposing chat identities."""
         return self._rate_limiter.occupancy_snapshot()
-
-    def get_known_member_chat_ids(self) -> set[int]:
-        """Return chat IDs where this bot is currently cached as a member."""
-        with self._membership_lock:
-            return {
-                chat_id
-                for chat_id, (is_member, _timestamp) in self._membership_cache.items()
-                if is_member
-            }
 
     def get_membership_cache_snapshot(self) -> Dict[str, int]:
         """Return membership cache counts without exposing chat IDs."""

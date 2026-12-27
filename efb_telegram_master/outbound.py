@@ -12,18 +12,14 @@ import math
 import numbers
 import os
 import pickle
-import pickletools
 import shutil
 import sqlite3
-import subprocess
-import sys
 import tempfile
 import threading
 from functools import partial
 import time
 import urllib.request
 from concurrent.futures import Executor, Future
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, IO, Iterable, Mapping, Optional, Protocol, TYPE_CHECKING, final
@@ -83,6 +79,13 @@ UNCONFIRMED_EDIT_RETRY = "unconfirmed_edit"
 UNCONFIRMED_SEND_RETRY = "unconfirmed_send"
 # Retry reason of a call with a picture that Telegram may take a little later.
 REFUSED_PICTURE_RETRY = "refused_picture"
+# What ``hold_reason`` says of a send in flight that uploads a file. Nothing is posted before the upload is complete.
+UPLOAD_STARTED = "upload started"
+UPLOAD_COMPLETE = "upload complete"
+# Sends whose file may be large. While a stop waits for the running sends, no other one of these starts.
+LARGE_FILE_OPERATIONS = frozenset({
+    "send_document", "send_video", "send_audio", "send_animation", "send_media_group",
+})
 # Longest Telegram error description kept with a held row.
 HOLD_REASON_LIMIT = 200
 
@@ -189,7 +192,6 @@ REQUIRED_SENDER_OPERATIONS = frozenset({
 })
 # A send that quotes a message names the bot that posted it; another bot can still send it without the quote.
 REPLY_SENDER_OPERATIONS = frozenset({"send_photo", "send_animation", "send_document", "send_sticker"})
-SCHEDULER_KEYS = frozenset({"_send_mode", "_slave_id", "_required_sender_bot_id"})
 _DIRECT_MEDIA_ARGUMENTS = {
     "send_animation": _DirectMediaArgument(1, "animation", Animation),
     "send_audio": _DirectMediaArgument(1, "audio", Audio),
@@ -351,6 +353,12 @@ class QueuedCall:
     # A low row that waited so long that it may take the last sends a bot has left in a chat.
     overdue: bool = False
 
+    @property
+    def retained(self) -> bool:
+        """Whether the row stays stored during its call, as it may be sent again or its log is written after it."""
+        return (self.priority <= 0 or self.log_context is not None or self.operation in RETAINED_OPERATIONS
+                or self.operation == "edit_message_media")
+
 
 @dataclass(frozen=True)
 class SenderSelection:
@@ -391,54 +399,6 @@ class SubmittedCall:
 
 
 @dataclass(frozen=True)
-class BlockingMediaRetry:
-    """An in-memory retry for one blocking media edit.
-
-    Blocking rows are intentionally removed before submission, so this state
-    must never survive a scheduler restart.
-    """
-
-    row: QueuedCall
-    selection: SenderSelection
-    retry_at: float
-    deadline: float
-    error: RetryAfter
-
-
-def _restore_inline_media(
-    content: bytes,
-    filename: Optional[str],
-    input_file: bool = False,
-    attach_name: Optional[str] = None,
-    mimetype: Optional[str] = None,
-) -> object:
-    if input_file:
-        restored = InputFile(content, filename=filename, attach=attach_name is not None)
-        restored.attach_name = attach_name
-        if mimetype is not None:
-            restored.mimetype = mimetype
-        return restored
-    stream = io.BytesIO(content)
-    if filename is not None:
-        stream.name = filename
-    return stream
-
-
-@dataclass(frozen=True)
-class _InlineMediaSnapshot:
-    content: bytes
-    filename: Optional[str]
-    input_file: bool = False
-    attach_name: Optional[str] = None
-    mimetype: Optional[str] = None
-
-    def __reduce__(self):
-        return _restore_inline_media, (
-            self.content, self.filename, self.input_file, self.attach_name, self.mimetype
-        )
-
-
-@dataclass(frozen=True)
 class _StoredMediaSnapshot:
     """Durable media reference kept outside the SQLite payload BLOB."""
 
@@ -449,156 +409,6 @@ class _StoredMediaSnapshot:
     input_file: bool = False
     attach_name: Optional[str] = None
     mimetype: Optional[str] = None
-
-
-@dataclass(frozen=True)
-class _LegacyInlineBlob:
-    """A v1 pickle byte string copied directly from SQLite into a sidecar."""
-
-    storage_name: str
-
-
-class _LegacyBytesIO:
-    """Receive a legacy BytesIO pickle state without materializing its bytes."""
-
-    def __setstate__(self, state) -> None:
-        try:
-            content = state[0]
-        except (IndexError, TypeError) as error:
-            raise InvalidQueuedPayloadError("Legacy BytesIO has an invalid state.") from error
-        if not isinstance(content, _LegacyInlineBlob):
-            raise InvalidQueuedPayloadError("Legacy BytesIO was not recovered as a sidecar.")
-        attributes = state[2] if len(state) > 2 else None
-        name = attributes.get("name") if isinstance(attributes, dict) else None
-        filename = Path(name).name if isinstance(name, (str, Path)) else None
-        self.snapshot = _StoredMediaSnapshot(content.storage_name, filename)
-
-
-def _restore_legacy_inline_blob(storage_name: str) -> _LegacyInlineBlob:
-    return _LegacyInlineBlob(storage_name)
-
-
-class _LegacyRecoveryUnpickler(pickle.Unpickler):
-    """Map v1 BytesIO objects to a state holder while decoding a filtered pickle."""
-
-    def find_class(self, module: str, name: str):
-        if module == "_io" and name == "BytesIO":
-            return _LegacyBytesIO
-        return super().find_class(module, name)
-
-
-# Python 3.10 can embed SQLite without exporting its C symbols. This helper
-# loads SQLite only in a separate process, so closing its files cannot release
-# the queue process's transaction locks. stdout carries a length then BLOB bytes.
-_SQLITE_BLOB_HELPER = r"""
-import ctypes
-import ctypes.util
-import os
-import sys
-
-name = ctypes.util.find_library("sqlite3")
-if not name:
-    raise RuntimeError("SQLite incremental BLOB access is unavailable")
-library = ctypes.CDLL(name)
-library.sqlite3_open_v2.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.c_char_p]
-library.sqlite3_close.argtypes = [ctypes.c_void_p]
-library.sqlite3_busy_timeout.argtypes = [ctypes.c_void_p, ctypes.c_int]
-library.sqlite3_blob_open.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_longlong, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
-library.sqlite3_blob_bytes.argtypes = [ctypes.c_void_p]
-library.sqlite3_blob_read.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
-library.sqlite3_blob_close.argtypes = [ctypes.c_void_p]
-database = ctypes.c_void_p()
-blob = ctypes.c_void_p()
-try:
-    if library.sqlite3_open_v2(os.fsencode(sys.argv[1]), ctypes.byref(database), 1, None):
-        raise RuntimeError("Cannot open queue")
-    library.sqlite3_busy_timeout(database, 5000)
-    if library.sqlite3_blob_open(database, b"main", b"outbound_queue", b"payload", int(sys.argv[2]), 0, ctypes.byref(blob)):
-        raise RuntimeError("Cannot open queued BLOB")
-    length = library.sqlite3_blob_bytes(blob)
-    sys.stdout.buffer.write(length.to_bytes(8, "little"))
-    sys.stdout.buffer.flush()
-    buffer = ctypes.create_string_buffer(64 * 1024)
-    for offset in range(0, length, len(buffer)):
-        size = min(len(buffer), length - offset)
-        if library.sqlite3_blob_read(blob, buffer, size, offset):
-            raise RuntimeError("Cannot read queued BLOB")
-        sys.stdout.buffer.write(buffer.raw[:size])
-    sys.stdout.buffer.flush()
-finally:
-    if blob.value:
-        library.sqlite3_blob_close(blob)
-    if database.value:
-        library.sqlite3_close(database)
-"""
-
-
-class _SQLiteBlobReader:
-    """Read one SQLite BLOB incrementally while preserving queue writer locks."""
-
-    def __init__(self, database: Path, row_id: int):
-        self._offset = 0
-        self._connection: Optional[sqlite3.Connection] = None
-        self._process: Optional[subprocess.Popen[bytes]] = None
-        self._stream: Optional[IO[bytes]] = None
-        try:
-            if hasattr(sqlite3.Connection, "blobopen"):
-                self._connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
-                blob = getattr(self._connection, "blobopen")("outbound_queue", "payload", row_id, readonly=True)
-                self._stream = blob
-                self.length = len(blob)
-            else:
-                self._process = subprocess.Popen(
-                    [sys.executable, "-I", "-S", "-c", _SQLITE_BLOB_HELPER, str(database), str(row_id)],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                )
-                self._stream = self._process.stdout
-                assert self._stream is not None
-                header = self._stream.read(8)
-                if len(header) != 8:
-                    raise QueuePersistenceError("Unable to open queued BLOB in the recovery process.")
-                self.length = int.from_bytes(header, "little")
-        except BaseException:
-            self.close()
-            raise
-
-    def read(self, size: int = -1) -> bytes:
-        if size < 0:
-            size = self.length - self._offset
-        size = min(size, self.length - self._offset)
-        if size <= 0:
-            return b""
-        assert self._stream is not None
-        value = self._stream.read(size)
-        if len(value) != size:
-            raise QueuePersistenceError("Unable to read queued BLOB incrementally.")
-        self._offset += size
-        return value
-
-    def readline(self, size: int = -1) -> bytes:
-        # Pickle only uses this for old text protocol payloads, which v1 never wrote.
-        return self.read(size)
-
-    def close(self) -> None:
-        try:
-            if self._stream is not None:
-                self._stream.close()
-                self._stream = None
-        finally:
-            if self._connection is not None:
-                self._connection.close()
-                self._connection = None
-            if self._process is not None:
-                if self._process.poll() is None:
-                    self._process.terminate()
-                self._process.wait()
-                self._process = None
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_args) -> None:
-        self.close()
 
 
 class _PostgresqlConnection:
@@ -671,80 +481,7 @@ class _PostgresqlConnection:
             self.rollback()
 
 
-class _PostgresqlBlobReader:
-    """Read one queued payload in bounded chunks on the queue's own session.
-
-    The payload column is stored uncompressed, so each chunk reads only its own
-    part of the value.
-    """
-
-    CHUNK_BYTES = 1024 * 1024
-
-    def __init__(self, connection: _PostgresqlConnection, row_id: int):
-        self._connection = connection
-        self._row_id = row_id
-        self._offset = 0
-        self._buffer = b""
-        self._position = 0
-        row = connection.execute(
-            "SELECT octet_length(payload) FROM outbound_queue WHERE id = ?", (row_id,)
-        ).fetchone()
-        if row is None:
-            raise QueuePersistenceError(f"Queued row {row_id} has no payload to read.")
-        self.length = int(row[0])
-
-    def read(self, size: int = -1) -> bytes:
-        remaining = self.length - self._offset
-        size = remaining if size < 0 else min(size, remaining)
-        if size <= 0:
-            return b""
-        buffered = len(self._buffer) - self._position
-        if buffered < size:
-            wanted = min(max(size - buffered, self.CHUNK_BYTES), remaining - buffered)
-            row = self._connection.execute(
-                "SELECT substring(payload FROM ? FOR ?) FROM outbound_queue WHERE id = ?",
-                (self._offset + buffered + 1, wanted, self._row_id),
-            ).fetchone()
-            chunk = row[0] if row is not None and row[0] is not None else b""
-            self._buffer = self._buffer[self._position:] + chunk
-            self._position = 0
-            if len(self._buffer) < size:
-                raise QueuePersistenceError("Unable to read queued BLOB incrementally.")
-        value = self._buffer[self._position:self._position + size]
-        self._position += size
-        self._offset += size
-        return value
-
-    def readline(self, size: int = -1) -> bytes:
-        # Pickle only uses this for old text protocol payloads, which v1 never wrote.
-        return self.read(size)
-
-    def close(self) -> None:
-        self._buffer = b""
-        self._position = 0
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_args) -> None:
-        self.close()
-
-
-_BlobReader = _SQLiteBlobReader | _PostgresqlBlobReader
 _QueueConnection = sqlite3.Connection | _PostgresqlConnection
-
-
-class _BlobSlice:
-    def __init__(self, source: _BlobReader, length: int):
-        self.source = source
-        self.remaining = length
-
-    def read(self, size: int = -1) -> bytes:
-        if size < 0:
-            size = self.remaining
-        value = self.source.read(min(size, self.remaining))
-        self.remaining -= len(value)
-        return value
 
 
 class _NamedMediaFile(io.BufferedReader):
@@ -760,12 +497,6 @@ class _NamedMediaFile(io.BufferedReader):
 
 
 class QueueAdapter(Protocol):
-    @staticmethod
-    def _rewrite_queued_chat_id(
-        operation: str, args: tuple, kwargs: dict, new_chat_id: int
-    ) -> tuple[tuple, dict]:
-        ...
-
     def _queue_operation(self, operation: str) -> Callable[..., object]:
         ...
 
@@ -789,11 +520,6 @@ class QueueAdapter(Protocol):
     def record_queued_failure(
         self, row: QueuedCall, error: BaseException, selection: SenderSelection
     ) -> QueuedCompletionDecision:
-        ...
-
-    def record_queued_retry_after(
-        self, row: QueuedCall, error: RetryAfter, selection: SenderSelection
-    ) -> None:
         ...
 
     def record_queued_success(
@@ -956,8 +682,7 @@ def create_postgresql_queue_tables(execute: Callable[[str], object]) -> None:
         "ADD CONSTRAINT outbound_queue_priority_check CHECK (priority IN (-1, 0, 1)); "
         "PERFORM set_config('lock_timeout', previous, true); END IF; END $$"
     )
-    # Payloads are read in chunks (legacy recovery, media sweeps, large
-    # deletes). Compressed values would be decompressed whole for every chunk.
+    # Payloads are stored uncompressed, as in every queue table made before.
     # The ALTER needs an ACCESS EXCLUSIVE lock, which waits for any reader such
     # as pg_dump and queues the running owner's writes behind it; run it only
     # once, on a table that does not have the setting yet.
@@ -983,20 +708,13 @@ class OutboundQueue:
     # Protect restart from already-inflated historical rows before reading their
     # BLOBs. Oversized rows are retained and reported, never silently discarded.
     MAX_REPLAY_BYTES = 128 * 1024 * 1024
-    # The orphan sweep opens one blob reader per queued row, so its cost scales
+    # The orphan sweep reads the payload of every queued row, so its cost scales
     # with the backlog rather than with the number of stored media files. It is
     # housekeeping only: skip it on a large queue and keep the sidecars.
     MAX_ORPHAN_SCAN_ROWS = 2000
-    # Repairing a legacy row's topic means decoding its payload; never pull an
-    # oversized row into memory just to learn it. Such rows keep their topic NULL
-    # until their own recovery path re-encodes them.
-    MAX_TOPIC_REPAIR_BYTES = 1024 * 1024
-    # Deleting a row inspects its payload to release sidecars; above this size the
-    # payload is streamed instead of fetched.
+    # Payloads are small, as media lives in sidecars. The startup sweep and the
+    # search for a newer edit do not fetch one above this size.
     MAX_INSPECT_BYTES = 1024 * 1024
-    # Legacy v1 rows may contain one complete media file inline. Recover one
-    # such row at a time, rewrite it to v2 sidecar storage, then let normal
-    # replay budgeting apply to the compact row.
 
     def __init__(self, channel_data_path: Path | str, metrics: Optional[QueueMetrics] = None,
                  transfer_min_mbps: Optional[float] = None, database: Mapping | None = None):
@@ -1007,7 +725,6 @@ class OutboundQueue:
         self._postgresql_config = database if backend == "postgresql" else None
         self._database_errors: tuple[type[BaseException], ...] = (sqlite3.Error,)
         self._empty_blob = "X''" if self._postgresql_config is None else "''::bytea"
-        self._lock_row_sql = "" if self._postgresql_config is None else " FOR UPDATE"
         self.transfer_min_mbps = transfer_min_mbps
         self.path = Path(channel_data_path) / self.filename
         self.media_dir = Path(channel_data_path) / "outbound-media"
@@ -1050,12 +767,6 @@ class OutboundQueue:
                 connection = self._open_sqlite()
             self._connection = connection
             self._cleanup_orphan_media()
-            repaired = self.repair_legacy_thread_ids()
-            if repaired:
-                logging.getLogger(__name__).info(
-                    "Recovered the forum topic of %d queued row(s) that stored it only in the "
-                    "request; those rows no longer share the chat's main lane.", repaired,
-                )
             self.refresh_depth()
         except BaseException:
             try:
@@ -1142,56 +853,11 @@ class OutboundQueue:
             if not owned or not owned[0]:
                 raise QueuePersistenceError("Outbound queue is already in use by another owner.")
             with connection:
-                self._repair_history_sender_holds(connection)
                 self._settle_interrupted_attempts(connection)
         except BaseException:
             connection.close()
             raise
         return connection
-
-    def repair_legacy_thread_ids(self, batch: int = 512) -> int:
-        """Fill ``thread_id`` for rows that kept their topic only inside the request.
-
-        Rows written before the topic column existed carry the topic in the payload
-        kwargs, and an aggregated container carries it in its context key. Without
-        this they all look like the chat's main topic and share one lane, so a topic
-        runs at half speed next to its own backlog and its two lanes can be
-        dispatched in parallel. Idempotent: only ``NULL`` topics are written.
-        """
-        repaired = 0
-        after_id = 0
-        while True:
-            with self._lock:
-                rows = self.connection.execute(
-                    "SELECT id, payload, log_context FROM outbound_queue "
-                    "WHERE id > ? AND delivery_state = 'queued' AND thread_id IS NULL "
-                    "AND length(payload) <= ? "
-                    f"AND length(COALESCE(log_context, {self._empty_blob})) <= ? "
-                    "ORDER BY id LIMIT ?",
-                    (after_id, self.MAX_TOPIC_REPAIR_BYTES, self.MAX_TOPIC_REPAIR_BYTES, batch),
-                ).fetchall()
-            if not rows:
-                return repaired
-            updates: list[tuple[int, int]] = []
-            for row_id, payload, log_context in rows:
-                after_id = int(row_id)
-                if not payload or bytes(payload[:1]) != b"\x02":
-                    # Legacy inline rows are re-encoded by their own recovery path.
-                    continue
-                try:
-                    _args, kwargs = self.decode_payload_raw(bytes(payload))
-                except InvalidQueuedPayloadError:
-                    continue
-                thread_id = queued_thread_id(kwargs, log_context)
-                if thread_id is not None:
-                    updates.append((thread_id, int(row_id)))
-            if updates:
-                with self._lock, self.connection:
-                    self.connection.executemany(
-                        "UPDATE outbound_queue SET thread_id = ? WHERE id = ? AND thread_id IS NULL",
-                        updates,
-                    )
-                repaired += len(updates)
 
     @staticmethod
     def _migrate_schema(connection: sqlite3.Connection) -> None:
@@ -1229,42 +895,34 @@ class OutboundQueue:
             connection.execute("DELETE FROM sqlite_sequence WHERE name = 'outbound_queue'")
             connection.execute("UPDATE sqlite_sequence SET name = 'outbound_queue' WHERE name = 'outbound_queue_old'")
             connection.execute("DROP TABLE outbound_queue_old")
-        OutboundQueue._repair_history_sender_holds(connection)
-
-    @staticmethod
-    def _repair_history_sender_holds(connection: _QueueConnection) -> None:
-        # Undo only pre-submission holds caused by the removed history sender
-        # constraint. Attempted/uncertain deliveries must never be auto-replayed.
-        repaired_hold = format_hold(HoldKind.HISTORY_FAILED, RequiredSenderUnavailableError.__name__)
-        connection.execute(
-            "UPDATE outbound_queue SET delivery_hold=NULL "
-            "WHERE substr(slave_id, 1, ?) = ? AND delivery_state=? "
-            "AND delivery_hold=? AND attempt_started_at IS NULL",
-            (len(HISTORY_SOURCE_PREFIX), HISTORY_SOURCE_PREFIX, QUEUED, repaired_hold),
-        )
 
     @staticmethod
     def _settle_interrupted_attempts(connection: _QueueConnection) -> None:
         """Settle every attempt a restart left in flight, whoever left it.
 
-        Nothing is in flight while the queue opens. A send's outcome is unknown, so
-        it is treated like a send whose answer was lost: sent once more, or held if
-        it already was; a held row does not keep the rows after it waiting. An edit
+        Nothing is in flight while the queue opens. A send whose upload was cut posted
+        nothing, so it is sent again, however often that happens. One whose upload was
+        complete is most likely in the chat, so it is held. The outcome of any other send
+        is unknown, so it is treated like a send whose answer was lost: sent once more, or
+        held if it already was; a held row does not keep the rows after it waiting. An edit
         is sent again as stored: if it already applied, Telegram answers "message is
         not modified", which counts as delivered.
         """
         interrupted = connection.execute(
-            "SELECT id, telegram_chat_id, operation, priority, unconfirmed_at FROM outbound_queue "
+            "SELECT id, telegram_chat_id, operation, priority, unconfirmed_at, hold_reason FROM outbound_queue "
             "WHERE delivery_state=? AND delivery_hold=? ORDER BY id", (QUEUED, HoldKind.IN_FLIGHT.value),
         ).fetchall()
-        for row_id, chat_id, operation, priority, unconfirmed_at in interrupted:
-            resend = operation in MESSAGE_CREATING_OPERATIONS and priority <= 0 and unconfirmed_at is None
+        for row_id, chat_id, operation, priority, unconfirmed_at, upload in interrupted:
+            cut = upload == UPLOAD_STARTED
+            resend = operation in MESSAGE_CREATING_OPERATIONS and (
+                cut or priority <= 0 and unconfirmed_at is None and upload != UPLOAD_COMPLETE)
             if operation in EDIT_OPERATIONS or resend:
                 connection.execute(
                     "UPDATE outbound_queue SET delivery_hold=NULL, reconcile_attempts=0, reconcile_after=0, "
-                    "unconfirmed_at=COALESCE(unconfirmed_at, ?) WHERE id=?", (time.time(), row_id),
+                    "unconfirmed_at=COALESCE(unconfirmed_at, ?) WHERE id=?", (None if cut else time.time(), row_id),
                 )
-                outcome = "it is sent once more" if resend else "its edit is sent again"
+                outcome = ("nothing was posted, as its upload was cut; it is sent again" if cut
+                           else "it is sent once more" if resend else "its edit is sent again")
             else:
                 connection.execute(
                     "UPDATE outbound_queue SET delivery_hold=? WHERE id=?",
@@ -1282,20 +940,23 @@ class OutboundQueue:
             raise QueuePersistenceError("Outbound queue is closed.")
         return self._connection
 
-    def _insert_row(self, sql: str, parameters: tuple) -> int | None:
-        """Insert one queue row and return its id."""
+    def _insert_row(self, prepared: tuple, predecessor_id: int | None, created_at: float) -> int:
+        """Insert one prepared request, inside the caller's transaction, and return the id of its row."""
+        operation, _args, kwargs, chat_id, priority, slave_id, required_sender, payload, log_context, _media = prepared
+        thread_id = queued_thread_id(kwargs, log_context)
+        sql = ("INSERT INTO outbound_queue (priority, telegram_chat_id, operation, payload, slave_id, "
+               "required_sender_bot_id, created_at, log_context, predecessor_id, thread_id) "
+               "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        parameters = (priority, chat_id, operation, payload, slave_id, required_sender, created_at, log_context,
+                      predecessor_id, thread_id)
         connection = self.connection
         if isinstance(connection, _PostgresqlConnection):
-            return int(connection.execute(sql + " RETURNING id", parameters).fetchone()[0])
-        # RETURNING needs SQLite 3.35; older supported versions report lastrowid.
-        return connection.execute(sql, parameters).lastrowid
-
-    def _payload_reader(self, row_id: int) -> _BlobReader:
-        """Read one row's payload incrementally without loading it whole."""
-        connection = self.connection
-        if isinstance(connection, _PostgresqlConnection):
-            return _PostgresqlBlobReader(connection, row_id)
-        return _SQLiteBlobReader(self.path, row_id)
+            row_id = connection.execute(sql + " RETURNING id", parameters).fetchone()[0]
+        else:
+            # RETURNING needs SQLite 3.35; older supported versions report lastrowid.
+            row_id = connection.execute(sql, parameters).lastrowid
+        self.mark_destination_dirty(chat_id, thread_id)
+        return int(row_id)
 
     def close(self) -> None:
         with self._lock:
@@ -1340,7 +1001,6 @@ class OutboundQueue:
         source,
         filename: Optional[str],
         *,
-        input_file: bool = True,
         attach_name: Optional[str] = None,
         mimetype: Optional[str] = None,
         created_media: Optional[set[str]] = None,
@@ -1370,7 +1030,7 @@ class OutboundQueue:
         snapshot = _StoredMediaSnapshot(
             storage_name,
             filename,
-            input_file=input_file,
+            input_file=True,
             attach_name=attach_name,
             mimetype=mimetype,
         )
@@ -1386,10 +1046,6 @@ class OutboundQueue:
     ) -> object:
         if isinstance(value, _StoredMediaSnapshot):
             return value
-        if isinstance(value, _LegacyInlineBlob):
-            return _StoredMediaSnapshot(value.storage_name, None)
-        if isinstance(value, _LegacyBytesIO):
-            return value.snapshot
         if isinstance(value, bytes):
             return self._store_media_stream(io.BytesIO(value), None, created_media=created_media)
         local_path = self._local_media_path(value)
@@ -1422,7 +1078,6 @@ class OutboundQueue:
                 return self._store_media_stream(
                     byte_stream,
                     value.filename,
-                    input_file=True,
                     attach_name=value.attach_name,
                     mimetype=value.mimetype,
                     created_media=created_media,
@@ -1489,7 +1144,7 @@ class OutboundQueue:
 
     @classmethod
     def _needs_media_snapshot(cls, value: object) -> bool:
-        return isinstance(value, (_StoredMediaSnapshot, _LegacyInlineBlob, _LegacyBytesIO, bytes)) or cls._local_media_path(value) is not None or isinstance(value, InputFile) or any(
+        return isinstance(value, (_StoredMediaSnapshot, bytes)) or cls._local_media_path(value) is not None or isinstance(value, InputFile) or any(
             callable(getattr(value, name, None)) for name in ("tell", "seek", "read")
         )
 
@@ -1714,8 +1369,10 @@ class OutboundQueue:
 
     @staticmethod
     def decode_payload_raw(payload: bytes) -> tuple[tuple, dict]:
-        if not payload or payload[0] not in (1, 2):
-            raise InvalidQueuedPayloadError("Queued payload has an unknown version.")
+        if not payload or payload[0] != 2:
+            raise InvalidQueuedPayloadError(
+                f"Queued payload has version {payload[0] if payload else None}; only version 2 can be read."
+            )
         try:
             value = pickle.loads(payload[1:])
         except Exception as error:
@@ -1729,20 +1386,18 @@ class OutboundQueue:
 
     def decode_payload(self, payload: bytes) -> tuple[tuple, dict]:
         args, kwargs = self.decode_payload_raw(payload)
-        if payload[0] == 2:
-            opened: list[object] = []
-            try:
-                restored_args = self._restore_media_references(args, opened)
-                restored_kwargs = self._restore_media_references(kwargs, opened)
-                assert isinstance(restored_args, tuple) and isinstance(restored_kwargs, dict)
-                files = restored_kwargs.get(RICH_MEDIA_KEY)
-                if files and not any(files) and not str(kwargs.get("text", "?")).replace(RICH_MEDIA_SLOT, "").strip():
-                    raise MissingQueuedExternalMediaError("Every file of a queued message without text is missing.")
-                return restored_args, restored_kwargs
-            except BaseException:
-                self.close_payload_resources(tuple(reversed(opened)))
-                raise
-        return args, kwargs
+        opened: list[object] = []
+        try:
+            restored_args = self._restore_media_references(args, opened)
+            restored_kwargs = self._restore_media_references(kwargs, opened)
+            assert isinstance(restored_args, tuple) and isinstance(restored_kwargs, dict)
+            files = restored_kwargs.get(RICH_MEDIA_KEY)
+            if files and not any(files) and not str(kwargs.get("text", "?")).replace(RICH_MEDIA_SLOT, "").strip():
+                raise MissingQueuedExternalMediaError("Every file of a queued message without text is missing.")
+            return restored_args, restored_kwargs
+        except BaseException:
+            self.close_payload_resources(tuple(reversed(opened)))
+            raise
 
     @classmethod
     def _collect_media_references(cls, value: object, found: list[_StoredMediaSnapshot]) -> None:
@@ -1817,29 +1472,27 @@ class OutboundQueue:
                     int(queued), self.MAX_ORPHAN_SCAN_ROWS,
                 )
                 return
-            cursor = self.connection.execute("SELECT id, log_context FROM outbound_queue")
-            for row_id, log_context in cursor:
-                with self._payload_reader(int(row_id)) as payload:
-                    version = payload.read(1)
-                    if version == b"\x01":
-                        continue
-                    if version != b"\x02":
-                        # Unknown encodings may still own any of the sidecars.
-                        return
-                    # A v2 row can still contain oversized opaque data.  Keep
-                    # all sidecars until bounded recovery can inspect it.
-                    if payload.length > self.MAX_REPLAY_BYTES:
-                        return
-                    try:
-                        value = pickle.Unpickler(payload).load()
-                        # The files of a combined message that is not built yet are in its members.
-                        members: list[_StoredMediaSnapshot] = []
-                        self._collect_media_references(decode_aggregation(bytes(log_context or b"")), members)
-                        referenced.update(item.storage_name for item in members if item.storage_name is not None)
-                    except Exception:
-                        # A corrupt live row may still reference any sidecar name.
-                        # Preserve all files rather than risk deleting its media.
-                        return
+            cursor = self.connection.execute("SELECT id, length(payload), log_context FROM outbound_queue")
+            for row_id, size, log_context in cursor:
+                # A row too large to read here may own any of the sidecars.
+                if size > self.MAX_INSPECT_BYTES:
+                    return
+                payload = self.connection.execute(
+                    "SELECT payload FROM outbound_queue WHERE id = ?", (row_id,)
+                ).fetchone()[0]
+                if payload[:1] != b"\x02":
+                    # Unknown encodings may still own any of the sidecars.
+                    return
+                try:
+                    value = pickle.loads(payload[1:])
+                    # The files of a combined message that is not built yet are in its members.
+                    members: list[_StoredMediaSnapshot] = []
+                    self._collect_media_references(decode_aggregation(bytes(log_context or b"")), members)
+                    referenced.update(item.storage_name for item in members if item.storage_name is not None)
+                except Exception:
+                    # A corrupt live row may still reference any sidecar name.
+                    # Preserve all files rather than risk deleting its media.
+                    return
                 references: list[_StoredMediaSnapshot] = []
                 self._collect_media_references(value, references)
                 for item in references:
@@ -2093,20 +1746,9 @@ class OutboundQueue:
                 identifiers: list[int] = []
                 now = time.time()
                 for request, item in zip(request_list, prepared):
-                    operation, _args, _kwargs, chat_id, priority, slave_id, required_sender, payload, log_context, _created_media = item
-                    _kwargs_thread = queued_thread_id(_kwargs, log_context)
                     identifier = self._insert_row(
-                        "INSERT INTO outbound_queue "
-                        "(priority, telegram_chat_id, operation, payload, slave_id, required_sender_bot_id, "
-                        "created_at, log_context, predecessor_id, thread_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (priority, chat_id, operation, payload, slave_id, required_sender, now, log_context,
-                         predecessor if logical_split else request.predecessor_id,
-                         queued_thread_id(_kwargs, log_context)),
-                    )
-                    if identifier is None:
-                        raise QueueEnqueueError("SQLite did not return an inserted queue row ID.")
+                        item, predecessor if logical_split else request.predecessor_id, now)
                     identifiers.append(identifier)
-                    self.mark_destination_dirty(chat_id, _kwargs_thread)
                     if logical_split:
                         predecessor = identifier
                 if logical_split:
@@ -2158,8 +1800,8 @@ class OutboundQueue:
         """Read unfinished logical/frozen aggregation rows without their payloads.
 
         Recovery and source lookups read `log_context`, identity and ordering only.
-        Reading the payload here materialised every stored file (and every legacy
-        inline media row) on each recovery pass and on each source lookup.
+        Reading the payload here materialised every stored file on each recovery
+        pass and on each source lookup.
         """
         with self._lock:
             rows = self.connection.execute(
@@ -2266,7 +1908,7 @@ class OutboundQueue:
             for row_id, payload in self.connection.execute(
                     "SELECT id, payload FROM outbound_queue WHERE telegram_chat_id=? AND operation='delete_message' AND "
                     + waiting_sql(), (chat_id,)).fetchall():
-                if self.decode_payload_raw(bytes(payload))[1].get("message_id") == message_id:
+                if self.edited_message_id("delete_message", payload) == message_id:
                     self.delete(row_id)
             self.refresh_depth()
 
@@ -2311,7 +1953,7 @@ class OutboundQueue:
             self._transition(row_id, Event.MATERIALIZE)
             cursor = self.connection.execute(
                 "UPDATE outbound_queue SET operation=?, payload=?, log_context=?, required_sender_bot_id=?, "
-                "attempt_sender_bot_id=?, delivery_hold=?, attempt_started_at=? "
+                "attempt_sender_bot_id=?, delivery_hold=?, hold_reason=NULL, attempt_started_at=? "
                 "WHERE id=? AND " + waiting_sql(),
                 (operation, payload, context, selection.sender_bot_id or "__main__", selection.sender_bot_id,
                  HoldKind.IN_FLIGHT.value, time.time(), row_id),
@@ -2338,18 +1980,8 @@ class OutboundQueue:
                 inserted = []
                 for request in requests:
                     item = self._prepare(request, operation_resolver(request.operation))
-                    operation, _, kwargs, chat_id, priority, slave_id, required_sender, payload, context, _ = item
-                    identifier = self._insert_row(
-                        "INSERT INTO outbound_queue (priority, telegram_chat_id, operation, payload, slave_id, "
-                        "required_sender_bot_id, created_at, log_context, predecessor_id, thread_id) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (priority, chat_id, operation, payload, slave_id, required_sender, time.time(), context,
-                         request.predecessor_id, queued_thread_id(kwargs, context)))
-                    if identifier is None:
-                        raise QueuePersistenceError("SQLite did not return the aggregation successor ID.")
-                    self.mark_destination_dirty(chat_id, queued_thread_id(kwargs, context))
-                    identifiers.append(identifier)
-                    inserted.append((priority, operation))
+                    identifiers.append(self._insert_row(item, request.predecessor_id, time.time()))
+                    inserted.append((item[4], item[0]))
                 parent = decode_aggregation(parent_context)
                 rows = self.connection.execute(
                     "SELECT id, log_context FROM outbound_queue WHERE predecessor_id=? OR predecessor_id=?",
@@ -2688,375 +2320,6 @@ class OutboundQueue:
             ).fetchone()
         return None if row is None else int(row[0])
 
-    def queued_payload_version(self, row_id: int) -> Optional[int]:
-        with self._lock:
-            row = self.connection.execute(
-                "SELECT 1 FROM outbound_queue "
-                "WHERE id = ? AND delivery_state = 'queued'",
-                (row_id,),
-            ).fetchone()
-        if row is None:
-            return None
-        # The PostgreSQL reader runs on the shared queue session, so it must
-        # not interleave with another thread's transaction there.
-        shared_session = isinstance(self.connection, _PostgresqlConnection)
-        with self._lock if shared_session else nullcontext(), self._payload_reader(row_id) as payload:
-            marker = payload.read(1)
-        return marker[0] if marker else None
-
-    @staticmethod
-    def _legacy_marker_pickle(storage_name: str) -> bytes:
-        module = b"efb_telegram_master.outbound"
-        name = b"_restore_legacy_inline_blob"
-        encoded_name = storage_name.encode("utf-8")
-        if len(encoded_name) > 255:
-            raise QueuePersistenceError("Legacy media storage name is unexpectedly long.")
-        return (
-            b"c" + module + b"\n" + name + b"\n" +
-            b"\x8c" + bytes((len(encoded_name),)) + encoded_name + b"\x85R"
-        )
-
-    def _stream_legacy_pickle(
-        self, source: _BlobReader, *, max_output_bytes: Optional[int] = None,
-    ) -> tuple[tuple, dict, set[str]]:
-        """Replace v1 ``BytesIO`` data while retaining bounded non-media values.
-
-        ``pickletools`` supplies the complete opcode table.  Argument sizes are
-        checked before a variable payload is read, so bytes inside ordinary
-        values are never mistaken for opcodes and cannot inflate recovery.
-        """
-        if max_output_bytes is None:
-            max_output_bytes = self.MAX_REPLAY_BYTES
-        output = bytearray()
-        opcodes = {operation.code: operation for operation in pickletools.opcodes}
-        created: set[str] = set()
-        marker = object()
-        other = object()
-        bytesio_class = object()
-        bytesio_instance = object()
-        stack: list[object] = []
-        memo: dict[int, object] = {}
-        expecting_bytesio_content = False
-        fixed_readers = {
-            "uint1": 1, "uint2": 2, "uint4": 4, "int4": 4,
-            "uint8": 8, "float8": 8,
-        }
-        sized_readers = {
-            "long1": 1, "long4": 4,
-            "string1": 1, "string4": 4,
-            "bytes1": 1, "bytes4": 4, "bytes8": 8,
-            "bytearray8": 8,
-            "unicodestring1": 1, "unicodestring4": 4,
-            "unicodestring8": 8,
-        }
-        newline_readers = {
-            "decimalnl_short", "decimalnl_long", "stringnl",
-            "unicodestringnl", "floatnl", "stringnl_noescape",
-            "stringnl_noescape_pair",
-        }
-
-        def take(size: int) -> bytes:
-            value = source.read(size)
-            if len(value) != size:
-                raise InvalidQueuedPayloadError("Legacy queued payload is truncated.")
-            return value
-
-        def reserve(size: int) -> None:
-            if len(output) + size > max_output_bytes:
-                raise OversizedQueuedPayloadError(
-                    f"Legacy payload needs more than the {self.MAX_REPLAY_BYTES}-byte replay budget. "
-                    "Row retained; offline recovery is required before it can be loaded safely."
-                )
-
-        def append(value: bytes) -> None:
-            reserve(len(value))
-            output.extend(value)
-
-        def pop() -> object:
-            return stack.pop() if stack else other
-
-        def pop_mark() -> list[object]:
-            items: list[object] = []
-            while stack:
-                item = stack.pop()
-                if item is marker:
-                    return items
-                items.append(item)
-            return items
-
-        def memoize(index: int) -> None:
-            memo[index] = stack[-1] if stack else other
-
-        def copy_newline() -> list[bytes]:
-            parts: list[bytes] = []
-            for _ in range(2):
-                part = bytearray()
-                while True:
-                    reserve(1)
-                    character = take(1)
-                    output.extend(character)
-                    if character == b"\n":
-                        break
-                    part.extend(character)
-                parts.append(bytes(part))
-                if current_reader != "stringnl_noescape_pair":
-                    break
-            return parts
-
-        def copy_nonmedia(prefix: bytes, size: int, *, note_unicode: bool) -> object:
-            reserve(len(prefix) + size)
-            output.extend(prefix)
-            remembered = bytearray() if note_unicode and size <= 256 else None
-            remaining = size
-            while remaining:
-                chunk = take(min(64 * 1024, remaining))
-                output.extend(chunk)
-                if remembered is not None:
-                    remembered.extend(chunk)
-                remaining -= len(chunk)
-            return bytes(remembered) if remembered is not None else other
-
-        try:
-            while source._offset < source.length:
-                opcode = take(1)
-                operation = opcodes.get(opcode.decode("latin1"))
-                if operation is None:
-                    raise InvalidQueuedPayloadError("Legacy queued payload contains an unknown pickle opcode.")
-                name = operation.name
-                current_reader = operation.arg.reader.__name__.removeprefix("read_") if operation.arg else ""
-                if name == "FRAME":
-                    take(8)
-                    continue
-                if expecting_bytesio_content and name not in {
-                    "SHORT_BINBYTES", "BINBYTES", "BINBYTES8", "BYTEARRAY8", "MEMOIZE",
-                    "BINPUT", "LONG_BINPUT",
-                }:
-                    expecting_bytesio_content = False
-                append(opcode)
-                argument: object = None
-                if current_reader in fixed_readers:
-                    raw = take(fixed_readers[current_reader])
-                    append(raw)
-                    argument = int.from_bytes(raw, "little") if current_reader.startswith("uint") else None
-                elif current_reader in sized_readers:
-                    prefix_size = sized_readers[current_reader]
-                    prefix = take(prefix_size)
-                    size = int.from_bytes(prefix, "little")
-                    if expecting_bytesio_content and name in {
-                        "SHORT_BINBYTES", "BINBYTES", "BINBYTES8", "BYTEARRAY8",
-                    }:
-                        snapshot = self._store_media_stream(_BlobSlice(source, size), None, input_file=False)
-                        assert snapshot.storage_name is not None
-                        created.add(snapshot.storage_name)
-                        output[-1:] = self._legacy_marker_pickle(snapshot.storage_name)
-                        expecting_bytesio_content = False
-                        argument = other
-                    else:
-                        argument = copy_nonmedia(prefix, size, note_unicode=current_reader.startswith("unicodestring"))
-                elif current_reader in newline_readers:
-                    argument = copy_newline()
-                elif operation.arg is not None:
-                    raise InvalidQueuedPayloadError("Legacy queued payload has an unsupported pickle argument.")
-
-                if name == "MARK":
-                    stack.append(marker)
-                elif name in {"SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8", "UNICODE"}:
-                    stack.append(argument if isinstance(argument, bytes) else other)
-                elif name in {"GLOBAL", "INST"}:
-                    parts = argument if isinstance(argument, list) else []
-                    stack.append(bytesio_class if parts == [b"_io", b"BytesIO"] else other)
-                elif name == "STACK_GLOBAL":
-                    class_name, module = pop(), pop()
-                    stack.append(bytesio_class if (module, class_name) == (b"_io", b"BytesIO") else other)
-                elif name in {"BINGET", "LONG_BINGET", "GET", "PUT", "BINPUT", "LONG_BINPUT"}:
-                    if isinstance(argument, list):
-                        argument = int(argument[0])
-                    if not isinstance(argument, int):
-                        raise InvalidQueuedPayloadError("Legacy pickle memo index is invalid.")
-                    if name in {"BINGET", "LONG_BINGET", "GET"}:
-                        stack.append(memo.get(argument, other))
-                    else:
-                        memoize(argument)
-                elif name == "MEMOIZE":
-                    memoize(len(memo))
-                elif name == "NEWOBJ":
-                    pop()
-                    cls = pop()
-                    stack.append(bytesio_instance if cls is bytesio_class else other)
-                    expecting_bytesio_content = cls is bytesio_class
-                elif name == "NEWOBJ_EX":
-                    pop(); pop()
-                    cls = pop()
-                    stack.append(bytesio_instance if cls is bytesio_class else other)
-                    expecting_bytesio_content = cls is bytesio_class
-                elif name == "OBJ":
-                    values = pop_mark()
-                    cls = values[-1] if values else other
-                    stack.append(bytesio_instance if cls is bytesio_class else other)
-                    expecting_bytesio_content = cls is bytesio_class
-                elif name == "BUILD":
-                    pop()
-                elif name in {"TUPLE", "LIST", "DICT", "FROZENSET"}:
-                    pop_mark(); stack.append(other)
-                elif name in {"TUPLE1", "TUPLE2", "TUPLE3"}:
-                    for _ in range(int(name[-1])): pop()
-                    stack.append(other)
-                elif name in {"EMPTY_TUPLE", "EMPTY_LIST", "EMPTY_DICT", "EMPTY_SET"}:
-                    stack.append(other)
-                elif name in {"REDUCE", "RREDUCE"}:
-                    pop(); pop(); stack.append(other)
-                elif name == "APPEND":
-                    pop()
-                elif name in {"APPENDS", "SETITEMS", "ADDITEMS"}:
-                    pop_mark()
-                elif name == "SETITEM":
-                    pop(); pop()
-                elif name == "DUP":
-                    stack.append(stack[-1] if stack else other)
-                elif name == "POP":
-                    pop()
-                elif name == "POP_MARK":
-                    pop_mark()
-                elif name in {"PERSID", "BINPERSID", "EXT1", "EXT2", "EXT4"}:
-                    if name == "BINPERSID": pop()
-                    stack.append(other)
-                elif name not in {"PROTO", "STOP", "NEXT_BUFFER", "READONLY_BUFFER"}:
-                    stack.append(other)
-            value = _LegacyRecoveryUnpickler(io.BytesIO(output)).load()
-            if not isinstance(value, tuple) or len(value) != 2:
-                raise InvalidQueuedPayloadError("Queued payload has an invalid outer shape.")
-            args, kwargs = value
-            if not isinstance(args, tuple) or not isinstance(kwargs, dict):
-                raise InvalidQueuedPayloadError("Queued payload has invalid arguments.")
-            return args, kwargs, created
-        except Exception:
-            self._cleanup_created_media(created)
-            raise
-
-    def _replace_legacy_media_references(
-        self, value: object, memo: Optional[dict[int, object]] = None,
-    ) -> object:
-        """Replace streamed legacy objects everywhere they are aliased in a pickle."""
-        if memo is None:
-            memo = {}
-        cached = memo.get(id(value))
-        if cached is not None:
-            return cached
-        if isinstance(value, _LegacyInlineBlob):
-            snapshot = _StoredMediaSnapshot(value.storage_name, None)
-            memo[id(value)] = snapshot
-            return snapshot
-        if isinstance(value, _LegacyBytesIO):
-            memo[id(value)] = value.snapshot
-            return value.snapshot
-        if isinstance(value, tuple):
-            restored = tuple(self._replace_legacy_media_references(item, memo) for item in value)
-            memo[id(value)] = restored
-            return restored
-        if isinstance(value, list):
-            restored_list: list[object] = []
-            memo[id(value)] = restored_list
-            restored_list.extend(self._replace_legacy_media_references(item, memo) for item in value)
-            return restored_list
-        if isinstance(value, dict):
-            restored_dict: dict[object, object] = {}
-            memo[id(value)] = restored_dict
-            restored_dict.update(
-                (key, self._replace_legacy_media_references(item, memo))
-                for key, item in value.items()
-            )
-            return restored_dict
-        if isinstance(value, InputMedia):
-            restored_media = copy.copy(value)
-            memo[id(value)] = restored_media
-            object.__setattr__(
-                restored_media, "media", self._replace_legacy_media_references(value.media, memo)
-            )
-            for field in _INPUT_MEDIA_ATTACHMENT_FIELDS.get(type(value), ()):
-                attachment = getattr(value, field, None)
-                if attachment is not None:
-                    object.__setattr__(
-                        restored_media, field,
-                        self._replace_legacy_media_references(attachment, memo),
-                    )
-            return restored_media
-        return value
-
-    def recover_legacy_media_payload(self, row_id: int) -> QueuedCall:
-        """Compact one v1 media row without ever loading its inline BLOB."""
-        with self._lock:
-            created: set[str] = set()
-            try:
-                # A reserved writer transaction keeps the metadata snapshot and
-                # incremental BLOB read coherent with the guarded replacement.
-                self.connection.execute("BEGIN IMMEDIATE")
-                metadata_size = self.connection.execute(
-                    "SELECT COALESCE(length(log_context), 0) + COALESCE(length(completion_receipt), 0) "
-                    "FROM outbound_queue WHERE id = ? AND delivery_state = 'queued'" + self._lock_row_sql,
-                    (row_id,),
-                ).fetchone()
-                if metadata_size is None:
-                    raise QueuePersistenceError(f"Queued row {row_id} disappeared before recovery.")
-                self.check_replay_size(row_id, int(metadata_size[0]))
-                metadata = self.connection.execute(
-                    "SELECT id, priority, telegram_chat_id, operation, slave_id, required_sender_bot_id, "
-                    "created_at, log_context, delivery_state, completion_receipt "
-                    "FROM outbound_queue WHERE id = ? AND delivery_state = 'queued'", (row_id,),
-                ).fetchone()
-                if metadata is None:
-                    raise QueuePersistenceError(f"Queued row {row_id} disappeared before recovery.")
-                with self._payload_reader(row_id) as source:
-                    if source.read(1) != b"\x01":
-                        raise QueuePersistenceError(f"Queued row {row_id} is not a legacy v1 payload.")
-                    metadata_bytes = len(metadata[7] or b"") + len(metadata[9] or b"")
-                    self.check_replay_size(row_id, metadata_bytes)
-                    args, kwargs, created = self._stream_legacy_pickle(
-                        source, max_output_bytes=self.MAX_REPLAY_BYTES - metadata_bytes,
-                    )
-                restored: dict[int, object] = {}
-                restored_args = self._replace_legacy_media_references(args, restored)
-                restored_kwargs = self._replace_legacy_media_references(kwargs, restored)
-                assert isinstance(restored_args, tuple) and isinstance(restored_kwargs, dict)
-                operation = str(metadata[3])
-                normalized_args, normalized_kwargs = self._normalize_direct_media(
-                    operation, restored_args, restored_kwargs, frozenset(), created
-                )
-                normalized_args, normalized_kwargs = self._normalize_nested_media(
-                    operation, normalized_args, normalized_kwargs, frozenset(), created
-                )
-                normalized_kwargs = self._normalize_thumbnail(
-                    operation, normalized_kwargs, frozenset(), created
-                )
-                normalized_kwargs = self._normalize_keyword_media(
-                    operation, normalized_kwargs, frozenset(), created
-                )
-                payload = self.encode_payload(normalized_args, normalized_kwargs)
-                references = self._media_reference_keys(payload)
-                self._cleanup_created_media(
-                    created - {name for kind, name in references if kind == "stored"}
-                )
-                cursor = self.connection.execute(
-                    f"UPDATE outbound_queue SET payload = ? WHERE id = ? AND delivery_state = '{QUEUED}' "
-                    "AND created_at = ?", (payload, row_id, metadata[6]),
-                )
-                if cursor.rowcount != 1:
-                    raise QueuePersistenceError(
-                        f"Queued row {row_id} changed before legacy recovery could commit."
-                    )
-                self.connection.commit()
-            except Exception:
-                try:
-                    self.connection.rollback()
-                except self._database_errors:
-                    pass
-                self._cleanup_created_media(created)
-                raise
-        return QueuedCall(
-            int(metadata[0]), int(metadata[1]), int(metadata[2]), operation, payload, metadata[4], metadata[5],
-            float(metadata[6]), metadata[7], str(metadata[8]), metadata[9],
-            len(payload) + len(metadata[7] or b"") + len(metadata[9] or b""),
-        )
-
     def check_replay_size(self, row_id: int, size: int) -> None:
         if size > self.MAX_REPLAY_BYTES:
             raise OversizedQueuedPayloadError(
@@ -3175,12 +2438,20 @@ class OutboundQueue:
                 return
             self._transition(row_id, Event.BEGIN_ATTEMPT)
             cursor = self.connection.execute(
-                "UPDATE outbound_queue SET delivery_hold=?, attempt_sender_bot_id=?, "
+                "UPDATE outbound_queue SET delivery_hold=?, hold_reason=NULL, attempt_sender_bot_id=?, "
                 "attempt_started_at=? WHERE id=? AND " + waiting_sql(),
                 (HoldKind.IN_FLIGHT.value, selection.sender_bot_id, time.time(), row_id),
             )
             if cursor.rowcount != 1:
                 raise QueuePersistenceError(f"Queue row {row_id} is not available for a send attempt.")
+
+    def note_upload(self, row_id: int, complete: bool) -> None:
+        """Store how far the upload of a send in flight is, before it goes that far."""
+        with self._lock, self.connection:
+            self.connection.execute(
+                "UPDATE outbound_queue SET hold_reason=? WHERE id=? AND delivery_hold=?",
+                (UPLOAD_COMPLETE if complete else UPLOAD_STARTED, row_id, HoldKind.IN_FLIGHT.value),
+            )
 
     def release_delivery_attempt(self, row_id: int) -> None:
         """Use only when submission failed or Telegram definitely rejected the call.
@@ -3213,7 +2484,7 @@ class OutboundQueue:
     def _hold(self, row_id: int, event: Event, hold: str, reason: str | None = None) -> None:
         """Retain a row under ``hold``; it stops being an ordering barrier for its dependents.
 
-        ``reason`` is Telegram's error description, kept for the operator.
+        ``reason`` is kept for the operator: Telegram's error description, or why the payload cannot be read.
         """
         with self._lock, self.connection:
             self._transition(row_id, event, dependents=True)
@@ -3306,9 +2577,9 @@ class OutboundQueue:
                 return "a newer edit of the same message is queued"
         return None
 
-    def hold_invalid_payload(self, row_id: int) -> None:
+    def hold_invalid_payload(self, row_id: int, error: InvalidQueuedPayloadError) -> None:
         """Retain undecodable work while allowing later rows to dispatch."""
-        self._hold(row_id, Event.HOLD_INVALID_PAYLOAD, format_hold(HoldKind.INVALID_PAYLOAD))
+        self._hold(row_id, Event.HOLD_INVALID_PAYLOAD, format_hold(HoldKind.INVALID_PAYLOAD), str(error))
 
     def hold_failed_history(self, row_id: int, error: BaseException, *, supplement: bool = False) -> None:
         """Keep rejected history, supplemental work or a text with files in it available for repair."""
@@ -3457,21 +2728,12 @@ class OutboundQueue:
                 parent = decode_aggregation(parent_context) if parent_context else None
                 check_receipt(row_id, parent)
                 if prepared is not None:
-                    operation, _args, _kwargs, chat_id, priority, slave_id, required_sender, payload, log_context, _created_media = prepared
                     if parent is not None:
-                        log_context = encode_aggregation(dict(format_version=1, kind=ContextKind.BOUNDARY, key=parent["key"],
+                        prepared = (*prepared[:8], encode_aggregation(dict(
+                            format_version=1, kind=ContextKind.BOUNDARY, key=parent["key"],
                             generation=parent.get("generation", 0), recent=parent.get("recent", []),
-                            last_new=parent.get("last_new", 0), members=[], legacy_context=log_context))
-                    supplement_id = self._insert_row(
-                        "INSERT INTO outbound_queue "
-                        "(priority, telegram_chat_id, operation, payload, slave_id, required_sender_bot_id, "
-                        "created_at, log_context, predecessor_id, thread_id) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (priority, chat_id, operation, payload, slave_id, required_sender, time.time(), log_context,
-                         row_id if parent is not None else None,
-                         queued_thread_id(_kwargs, log_context)),
-                    )
-                    self.mark_destination_dirty(chat_id, queued_thread_id(_kwargs, log_context))
+                            last_new=parent.get("last_new", 0), members=[], legacy_context=prepared[8])), prepared[9])
+                    supplement_id = self._insert_row(prepared, row_id if parent is not None else None, time.time())
                     if parent is not None:
                         parent["supplement_id"] = supplement_id
                         self.connection.execute("UPDATE outbound_queue SET predecessor_id=? WHERE predecessor_id=? AND id!=?",
@@ -3523,10 +2785,10 @@ class OutboundQueue:
                 if existing is None:
                     raise QueuePersistenceError(f"Queued row {row_id} cannot be retargeted.")
                 old_payload = existing[0]
-                if not old_payload or old_payload[0] not in (1, 2):
+                if not old_payload or old_payload[0] != 2:
                     raise QueuePersistenceError(f"Queued row {row_id} has an unknown payload version.")
                 try:
-                    new_payload = bytes((old_payload[0],)) + pickle.dumps((args, kwargs), protocol=5)
+                    new_payload = b"\x02" + pickle.dumps((args, kwargs), protocol=5)
                 except Exception as encode_error:
                     raise QueuePersistenceError(
                         f"Queued row {row_id} retarget payload cannot be encoded."
@@ -3561,25 +2823,13 @@ class OutboundQueue:
         with self._lock:
             try:
                 if cleanup_media:
-                    # One read answers existence, payload version and media cleanup
-                    # for the ordinary case. Payloads are small: media lives in
-                    # sidecars. Only a row too large to hold in memory falls back to
-                    # the streaming blob read, which costs a second connection.
+                    # The startup sweep finds the files of a row too large to load.
                     row = self.connection.execute(
                         "SELECT payload FROM outbound_queue WHERE id = ? AND length(payload) <= ?",
-                        (row_id, self.MAX_INSPECT_BYTES),
+                        (row_id, self.MAX_REPLAY_BYTES),
                     ).fetchone()
                     if row is not None:
-                        if bytes(row[0][:1]) == b"\x02":
-                            payload = row[0]
-                    elif self.connection.execute(
-                        "SELECT 1 FROM outbound_queue WHERE id = ?", (row_id,)
-                    ).fetchone() is not None:
-                        with self._payload_reader(row_id) as blob:
-                            if blob.read(1) == b"\x02":
-                                payload = self.connection.execute(
-                                    "SELECT payload FROM outbound_queue WHERE id = ?", (row_id,)
-                                ).fetchone()[0]
+                        payload = row[0]
                 self._transition(row_id, Event.REMOVE, dependents=True)
                 self.connection.execute("BEGIN")
                 if successful:
@@ -3750,12 +3000,13 @@ class OutboundQueueScheduler:
         self._stall_reported_at = 0.0
         self.wake_event = threading.Event()
         self.stopping = False
+        # A stop waits for the running sends, so no large file starts.
+        self.finishing = False
         self.failure: Optional[QueuePersistenceError] = None
         self.in_flight: dict[int, SubmittedCall] = {}
         # One in-flight call per Telegram topic. Topics of the same group keep
         # their own order but must not block each other. A low row blocks nothing.
         self.in_flight_destinations: set[tuple] = set()
-        self.blocking_media_retries: dict[int, BlockingMediaRetry] = {}
         self.quarantined_rows: dict[int, str] = {}
         self._row_not_before: dict[int, float] = {}
         # When the last low row of each chat was sent, in Unix time.
@@ -3873,8 +3124,11 @@ class OutboundQueueScheduler:
             payload = row.payload or self.queue.load_queued(row.id).payload
             try:
                 _args, kwargs = self.queue.decode_payload_raw(payload)
-            except InvalidQueuedPayloadError:
-                return False
+            except InvalidQueuedPayloadError as unreadable:
+                self.queue.hold_invalid_payload(row.id, unreadable)
+                self.queue.fail_waiter(row.id, error)
+                self.wake_event.set()
+                return True
             # An edit that changes nothing has no file the message does not show already.
             if not kwargs.get(SUPPLEMENTAL_KEY) and (
                     RICH_MEDIA_KEY not in kwargs or "message is not modified" in str(error).lower()):
@@ -3957,160 +3211,6 @@ class OutboundQueueScheduler:
         self, _future: Future, *, closeables: tuple[object, ...]
     ) -> None:
         self.queue.close_payload_resources(closeables)
-
-    @staticmethod
-    def _retry_after_seconds(error: RetryAfter) -> float:
-        retry_after = error.retry_after
-        return retry_after.total_seconds() if hasattr(retry_after, "total_seconds") else float(retry_after)
-
-    @staticmethod
-    def _is_blocking_media_retry(row: QueuedCall, error: BaseException) -> bool:
-        return (
-            row.priority == 1
-            and row.operation == "edit_message_media"
-            and isinstance(error, RetryAfter)
-        )
-
-    def _blocking_media_retry_row(self, row: QueuedCall, error: RetryAfter) -> QueuedCall:
-        migrated_chat_id = getattr(error, "_etm_telegram_chat_id", row.telegram_chat_id)
-        if migrated_chat_id == row.telegram_chat_id:
-            return row
-        args, kwargs = self.queue.decode_payload_raw(row.payload)
-        args, kwargs = self.adapter._rewrite_queued_chat_id(
-            row.operation, args, kwargs, migrated_chat_id
-        )
-        return replace(
-            row,
-            telegram_chat_id=migrated_chat_id,
-            payload=self.queue.encode_payload(args, kwargs),
-        )
-
-    def _fail_blocking_retry(self, retry: BlockingMediaRetry, error: BaseException) -> None:
-        # A delayed retry retains the manager's database-update context.  Claim
-        # it before completing the terminal adapter path so concurrent terminal
-        # conditions cannot consume that context or fail the waiter twice.
-        if self.blocking_media_retries.pop(retry.row.id, None) is not retry:
-            return
-        self.adapter.record_queued_failure(retry.row, error, retry.selection)
-        if retry.row.log_context is not None:
-            try:
-                self.queue.delete(retry.row.id)
-            except Exception as delete_error:
-                self._stop_for_persistence_error(delete_error)
-                return
-            self._record_terminal_discard(retry.row)
-        else:
-            self.queue.cleanup_payload_media(retry.row.payload)
-        self.queue.fail_waiter(retry.row.id, error)
-        self.queue.observe_metrics(
-            lambda metrics: metrics.record_failure(retry.row.priority, retry.row.operation, "terminal")
-        )
-        self._record_terminal_completion(retry.row, retry.selection, "failure")
-
-    def _schedule_blocking_retry_before_deadline(
-        self, retry: BlockingMediaRetry, retry_at: Optional[float] = None
-    ) -> bool:
-        """Schedule a retry only while its original wall-clock deadline remains valid."""
-        remaining = retry.deadline - time.time()
-        if remaining <= 0:
-            self._fail_blocking_retry(retry, retry.error)
-            return False
-        deadline_at = time.monotonic() + remaining
-        self._schedule_retry(deadline_at if retry_at is None else min(retry_at, deadline_at))
-        return True
-
-    def _dispatch_blocking_media_retries(self) -> None:
-        now = time.monotonic()
-        for row_id, retry in tuple(self.blocking_media_retries.items()):
-            if retry.retry_at > now:
-                self._schedule_blocking_retry_before_deadline(retry, retry.retry_at)
-                continue
-            if time.time() >= retry.deadline:
-                self._fail_blocking_retry(retry, retry.error)
-                continue
-            if self._destination_key(retry.row) in self.in_flight_destinations:
-                self._schedule_blocking_retry_before_deadline(retry)
-                continue
-            slot = self.slots.reserve()
-            if slot is None:
-                self._record_dispatch("deferred")
-                self.queue.observe_metrics(
-                    lambda metrics: metrics.record_retry(retry.row.priority, retry.row.operation, "worker_capacity")
-                )
-                self._schedule_blocking_retry_before_deadline(retry)
-                continue
-            with slot:
-                decision = self._select_sender(retry.row, now)
-                if decision is None:
-                    # The sender lookup raised: hold the row for the delay the log names.
-                    retry = self.blocking_media_retries[row_id] = replace(
-                        retry, retry_at=now + self.STALL_RESCAN_SECONDS)
-                    self._schedule_blocking_retry_before_deadline(retry, retry.retry_at)
-                    continue
-                if decision.terminal_error_class is not None:
-                    self._record_dispatch("failed")
-                    self._fail_blocking_retry(
-                        retry, RequiredSenderUnavailableError(decision.terminal_error_class)
-                    )
-                    continue
-                if decision.selection is None:
-                    self._record_dispatch("deferred")
-                    if decision.retry_at is not None:
-                        self._schedule_blocking_retry_before_deadline(retry, decision.retry_at)
-                    continue
-                if (
-                    decision.selection.sender is not retry.selection.sender
-                    or decision.selection.sender_bot_id != retry.selection.sender_bot_id
-                ):
-                    self._record_dispatch("failed")
-                    self._fail_blocking_retry(retry, retry.error)
-                    continue
-                limits_acquired = self._acquire_sender_limits(retry.row, retry.selection)
-                if limits_acquired is None:
-                    # Acquiring the sender's limits raised: hold the row for the delay the log names.
-                    retry = self.blocking_media_retries[row_id] = replace(
-                        retry, retry_at=now + self.STALL_RESCAN_SECONDS)
-                    self._schedule_blocking_retry_before_deadline(retry, retry.retry_at)
-                    continue
-                if not limits_acquired:
-                    self._record_dispatch("deferred")
-                    self.queue.observe_metrics(
-                        lambda metrics: metrics.record_retry(retry.row.priority, retry.row.operation, "local_limit")
-                    )
-                    self._schedule_blocking_retry_before_deadline(retry, now + 0.25)
-                    continue
-                closeables: tuple[object, ...] = ()
-                try:
-                    args, kwargs = self.queue.decode_payload(retry.row.payload)
-                    closeables = self.queue.payload_closeables(args, kwargs)
-                    dispatched_at = self._record_dispatch_attempt(retry.row)
-                    future = self.executor.submit(
-                        self.adapter.execute_queued_call, retry.row, args, kwargs, retry.selection
-                    )
-                except BaseException as error:
-                    self.queue.close_payload_resources(closeables)
-                    self._record_dispatch("failed")
-                    self.queue.observe_metrics(
-                        lambda metrics: metrics.record_failure(retry.row.priority, retry.row.operation, "dispatch")
-                    )
-                    self._fail_blocking_retry(retry, error)
-                    continue
-                self.blocking_media_retries.pop(row_id, None)
-                self._record_dispatch("submitted")
-                future.add_done_callback(partial(
-                    self._close_payload_on_future_completion, closeables=closeables
-                ))
-                future.add_done_callback(self._wake_on_future_completion)
-                self.in_flight[row_id] = SubmittedCall(
-                    retry.row, retry.selection, future, dispatched_at, closeables
-                )
-                slot.own(row_id)
-                self.in_flight_destinations.add(self._destination_key(retry.row))
-                self.queue.observe_metrics(
-                    lambda metrics: metrics.increment_in_flight(
-                        retry.row.priority, retry.row.operation, self._sender_kind(retry.selection)
-                    )
-                )
 
     # A sender lookup that raises defers its row instead of stopping the worker.
     SENDER_FAILURE_MESSAGE = (
@@ -4215,7 +3315,6 @@ class OutboundQueueScheduler:
             self.reconcile_sent_pending()
             if self.stopping:
                 return
-            self._dispatch_blocking_media_retries()
             if not self.slots.free:
                 if self.in_flight:
                     return  # A completion will wake us; do not scan the backlog.
@@ -4226,9 +3325,6 @@ class OutboundQueueScheduler:
                     "resetting them. Queued rows are retained."
                 )
                 self.slots.reset()
-            retry_destinations = {
-                self._destination_key(retry.row) for retry in self.blocking_media_retries.values()
-            }
             for row_id in tuple(self.quarantined_rows):
                 stored_size = self.queue.queued_stored_size(row_id)
                 if stored_size is None:
@@ -4237,10 +3333,6 @@ class OutboundQueueScheduler:
                 try:
                     self.queue.check_replay_size(row_id, stored_size)
                 except QueuePersistenceError:
-                    # A legacy v1 row can be compacted to sidecar-backed v2.
-                    # Re-admit it so one recovery attempt can run normally.
-                    if self.queue.queued_payload_version(row_id) == 1:
-                        self.quarantined_rows.pop(row_id, None)
                     continue
                 self.quarantined_rows.pop(row_id, None)
             heads = self._dispatch_heads()
@@ -4263,10 +3355,10 @@ class OutboundQueueScheduler:
             for row in self._with_low_rows(heads):
                 if (
                     row.id in self.in_flight
+                    or self.finishing and row.operation in LARGE_FILE_OPERATIONS
                     or row.priority < 0 and self._low_rows_full()
                     or row.overdue and not self._overdue(row)  # another one of its chat was sent in this pass
                     or self._destination_key(row) in self.in_flight_destinations
-                    or self._destination_key(row) in retry_destinations
                 ):
                     continue
                 if row.id in self.quarantined_rows:
@@ -4275,19 +3367,14 @@ class OutboundQueueScheduler:
                     except QueuePersistenceError:
                         continue
                     self.quarantined_rows.pop(row.id, None)
-                legacy_recovery = False
                 try:
                     self.queue.check_replay_size(row.id, row.stored_bytes)
                 except QueuePersistenceError as error:
-                    if self.queue.queued_payload_version(row.id) == 1:
-                        legacy_recovery = True
-                    else:
-                        self.quarantined_rows[row.id] = str(error)
-                        self._heal_heads = True
-                        continue
+                    self.quarantined_rows[row.id] = str(error)
+                    self._heal_heads = True
+                    continue
                 retained_bytes = sum(item.row.stored_bytes for item in self.in_flight.values())
-                retained_bytes += sum(item.row.stored_bytes for item in self.blocking_media_retries.values())
-                if not legacy_recovery and retained_bytes + row.stored_bytes > self.queue.MAX_REPLAY_BYTES:
+                if retained_bytes + row.stored_bytes > self.queue.MAX_REPLAY_BYTES:
                     continue  # Existing completion/retry events release this byte budget.
                 now = time.monotonic()
                 if row.retry_after > time.time():
@@ -4366,11 +3453,7 @@ class OutboundQueueScheduler:
                         self._schedule_retry(now + self.LOCAL_LIMIT_RETRY_SECONDS)
                         continue
                     try:
-                        if legacy_recovery:
-                            row = self.queue.recover_legacy_media_payload(row.id)
-                            self.queue.check_replay_size(row.id, row.stored_bytes)
-                        else:
-                            row = self.queue.load_queued(row.id)
+                        row = self.queue.load_queued(row.id)
                         row = self.adapter.materialize_queued_aggregation(row, decision.selection)
                         args, kwargs = self.queue.decode_payload(row.payload)
                     except MissingQueuedExternalMediaError as error:
@@ -4391,7 +3474,7 @@ class OutboundQueueScheduler:
                         continue
                     except InvalidQueuedPayloadError as error:
                         try:
-                            self.queue.hold_invalid_payload(row.id)
+                            self.queue.hold_invalid_payload(row.id, error)
                         except Exception as persistence_error:
                             self._stop_for_persistence_error(persistence_error)
                             return
@@ -4408,21 +3491,11 @@ class OutboundQueueScheduler:
                         self.queue.fail_waiter(row.id, error)
                         self.wake_event.set()
                         continue
-                    except QueuePersistenceError as error:
-                        if legacy_recovery:
-                            self.quarantined_rows[row.id] = str(error)
-                            self._heal_heads = True
-                            continue
-                        self._stop_for_persistence_error(error)
-                        return
                     except Exception as error:
                         self._stop_for_persistence_error(error)
                         return
-                    # Rows carrying a durable log context are retained until the
-                    # MsgLog write is committed, regardless of blocking priority.
-                    retained = row.priority <= 0 or row.log_context is not None or row.operation in RETAINED_OPERATIONS
                     closeables = self.queue.payload_closeables(args, kwargs)
-                    if not retained:
+                    if not row.retained:
                         try:
                             self.queue.delete(row.id, cleanup_media=False)
                         except Exception as delete_error:
@@ -4459,7 +3532,7 @@ class OutboundQueueScheduler:
                         self.queue.observe_metrics(
                             lambda metrics: metrics.record_failure(row.priority, row.operation, "dispatch")
                         )
-                        if retained:
+                        if row.retained:
                             self._schedule_retry(now + self.LOCAL_LIMIT_RETRY_SECONDS)
                         else:
                             self.queue.cleanup_payload_media(row.payload)
@@ -4490,7 +3563,7 @@ class OutboundQueueScheduler:
 
     def _finish_pass(self, heads: list[QueuedCall]) -> None:
         """A stalled pass reports itself and schedules a rescan."""
-        if self.stopping:
+        if self.stopping or self.finishing:
             return
         if (
             self.next_deadline is None and not self.in_flight
@@ -4565,26 +3638,6 @@ class OutboundQueueScheduler:
                     if isinstance(error, QueuePersistenceError):
                         self._stop_for_persistence_error(error)
                         return
-                    if self._is_blocking_media_retry(submitted.row, error):
-                        assert isinstance(error, RetryAfter)
-                        retry_after = self._retry_after_seconds(error)
-                        deadline = submitted.row.created_at + self.queue.blocking_timeout(submitted.row.payload)
-                        if not self.stopping and time.time() + retry_after <= deadline:
-                            retry_row = self._blocking_media_retry_row(submitted.row, error)
-                            self.adapter.record_queued_retry_after(
-                                retry_row, error, submitted.selection
-                            )
-                            retry_at = time.monotonic() + retry_after
-                            self.blocking_media_retries[row_id] = BlockingMediaRetry(
-                                retry_row, submitted.selection, retry_at, deadline, error
-                            )
-                            self._schedule_retry(retry_at)
-                            self.queue.observe_metrics(
-                                lambda metrics: metrics.record_retry(
-                                    submitted.row.priority, submitted.row.operation, "rate_limit"
-                                )
-                            )
-                            continue
                     decision = self.adapter.record_queued_failure(submitted.row, error, submitted.selection)
                     if decision.retry_reason == "acquisition":
                         try:
@@ -4658,7 +3711,7 @@ class OutboundQueueScheduler:
                             type(error.__cause__).__name__ if error.__cause__ else "none",
                             submitted.selection.sender_bot_id or "main",
                         )
-                    if decision.kind == "retry_eventual" and (submitted.row.priority <= 0 or unconfirmed_edit):
+                    if decision.kind == "retry_eventual":
                         if decision.retry_at is None:
                             raise RuntimeError("Retry decision requires a retry deadline.")
                         try:
@@ -4708,8 +3761,7 @@ class OutboundQueueScheduler:
                                 )
                             )
                         continue
-                    if (submitted.row.priority <= 0 or submitted.row.log_context is not None
-                            or submitted.row.operation in RETAINED_OPERATIONS):
+                    if submitted.row.retained:
                         try:
                             if self.queue.hold_failed_aggregation(row_id, error):
                                 self.queue.fail_waiter(row_id, error)
@@ -4753,31 +3805,40 @@ class OutboundQueueScheduler:
                         self.reconcile_sent_pending(row_id)
                         if self.failure is not None:
                             return
-                    if (submitted.row.log_context is None and submitted.row.priority == 1
-                            and submitted.row.operation not in RETAINED_OPERATIONS):
+                    if not submitted.row.retained:
                         self.queue.release_dependents(row_id)
                     self.adapter.record_queued_success(submitted.row, result, submitted.selection)
-                    if (submitted.row.priority <= 0 or submitted.row.operation in RETAINED_OPERATIONS) and submitted.row.log_context is None:
+                    if submitted.row.retained and submitted.row.log_context is None:
                         try:
                             self.queue.delete(row_id, successful=True)
                         except Exception as delete_error:
                             self._stop_for_persistence_error(delete_error)
                             return
                         self._record_submitted_removal(submitted.row)
-                    elif submitted.row.priority == 1 and submitted.row.log_context is None:
+                    elif submitted.row.log_context is None:
                         self.queue.cleanup_payload_media(submitted.row.payload)
                     self.queue.complete_waiter(row_id, result, submitted.selection)
                     self._record_terminal_completion(submitted.row, submitted.selection, "success")
             if any_harvested:
                 self.wake_event.set()
 
+    def finish_running(self, timeout: float) -> None:
+        """Wait for the sends in flight, for ``timeout`` seconds at most. Meanwhile, all but large files still go out."""
+        with self._lock:
+            self.finishing = True
+            running = dict(self.in_flight)
+        deadline = time.monotonic() + timeout
+        while not self.stopping and time.monotonic() < deadline:
+            with self._lock:
+                if not any(self.in_flight.get(row_id) is submitted for row_id, submitted in running.items()):
+                    return
+            time.sleep(0.05)
+
     def stop_and_drain(self, timeout: float = 5.0) -> None:
         with self._lock:
             self.stopping = True
             self._row_not_before.clear()
             stopped_error = self.failure or SchedulerStoppedError("Outbound scheduler stopped.")
-            for retry in tuple(self.blocking_media_retries.values()):
-                self._fail_blocking_retry(retry, stopped_error)
             for row_id in tuple(self.queue.waiters):
                 if row_id not in self.in_flight:
                     self.queue.fail_waiter(row_id, stopped_error)

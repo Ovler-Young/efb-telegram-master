@@ -1,4 +1,4 @@
-"""Live relink fetches media with its owner and sends through ordinary selection."""
+"""Live relink fetches media with its owner and sends it through the bot that posted it."""
 
 import asyncio
 import time
@@ -65,7 +65,7 @@ async def test_relink_owner_fetch_is_independent_of_sending_and_text_batching(
 
     def prefer(owner):
         # Seed original messages with different senders through real affinity.
-        # Historical identity must not override the ordinary replay selection.
+        # Only a copied message goes back to the bot that posted it.
         for bot in pool.bots:
             pool.remove_failed_membership_affinity(source, bot.bot_id)
         if owner == aux_id:
@@ -128,6 +128,7 @@ async def test_relink_owner_fetch_is_independent_of_sending_and_text_batching(
         for output, start in ((2, 4), (4, 6)):
             assert labels[start] in matches[output].raw_text and labels[start + 1] in matches[output].raw_text
         assert matches[1].photo is not None and matches[3].video is not None
+        assert matches[1].sender_id == matches[3].sender_id == aux_id
         photo_bytes = await client.download_media(matches[1], file=bytes)
         with Image.open(BytesIO(original_media[0])) as original, Image.open(BytesIO(photo_bytes)) as restored:
             assert original.size == restored.size
@@ -254,7 +255,7 @@ async def test_main_confirmation_of_auxiliary_document_keeps_observer_file_owner
         with patch.object(manager._bot, 'get_file', wraps=manager._bot.get_file) as main_fetch, \
                 patch.object(auxiliary.bot, 'get_file', wraps=auxiliary.bot.get_file) as aux_fetch:
             waiter = manager.enqueue_history_operation(
-                source_key=source, target_chat_id=bot_group, operation=operation, args=(), kwargs=kwargs,
+                source_key=source, operation=operation, kwargs=kwargs,
                 history_entry_ids=[],
             )
             result = await asyncio.wait_for(asyncio.wrap_future(waiter), 90)

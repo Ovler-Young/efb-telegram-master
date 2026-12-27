@@ -345,7 +345,7 @@ def test_migrate_chat_history_enqueues_ordered_batches_and_clears_pending_entrie
     with patch.object(manager.db, "get_recent_messages", return_value=msg_logs), \
          patch.object(manager.db, "get_msg_log", return_value=source), \
          patch.object(manager.bot, "enqueue_history_operation", side_effect=waiters) as enqueue:
-        manager._migrate_chat_history_background("tests.mocks.slave.chat", 12345)
+        manager._queue_and_process_history_migration("tests.mocks.slave.chat", 12345)
 
     assert enqueue.call_count == 4
     assert [call.kwargs["operation"] for call in enqueue.call_args_list] == [
@@ -481,9 +481,7 @@ def test_process_pending_history_migrations_transfers_entries_to_durable_queue_b
     manager.bot.enqueue_history_operation.assert_has_calls([
         call(
             source_key="tests.mocks.slave.chat",
-            target_chat_id=12345,
             operation="send_message",
-            args=(),
             kwargs={
                 "chat_id": 12345,
                 "text": "first\nsecond\n",
@@ -494,14 +492,13 @@ def test_process_pending_history_migrations_transfers_entries_to_durable_queue_b
         ),
         call(
             source_key="tests.mocks.slave.chat",
-            target_chat_id=12345,
             operation="copy_message",
-            args=(),
             kwargs={
                 "chat_id": 12345,
                 "from_chat_id": 10,
                 "message_id": 22,
                 "disable_notification": True,
+                "_required_sender_bot_id": "__main__",
             },
             history_entry_ids=[3], history_keys=["legacy:3"],
         ),

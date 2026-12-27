@@ -230,11 +230,10 @@ an original-bot constraint. Only saved-file acquisition uses the file-ID issuer.
 See the `history replay guide <docs/history-replay.md>`_ and
 `delivery recovery guide <docs/delivery-recovery.md>`_ for recovery boundaries.
 
-Runtime queue recovery streams oversized legacy media into sidecars while
-retaining filenames. Failed preparation and decoding preserve existing media;
-corrupt queued payloads are held for repair. The encoded queue budget is not a
-total-process memory limit; see the migration guide for the runtime and offline
-import boundaries.
+Failed preparation and decoding preserve existing media. Queued payloads that
+are corrupt, or in the format used until September 2026, are held and not sent.
+The encoded queue budget is not a total-process memory limit; see the migration
+guide for the runtime and offline import boundaries.
 
 New code reads older completion receipts, but older code cannot read new receipts
 that include a separate file-ID issuer; this is not rollback compatibility.
@@ -743,22 +742,10 @@ e.g.:
    as you do with an unlinked chat. Disable to link remote chats and
    Telegram group one-to-one.
 
--  ``prevent_message_removal`` *(bool)* [Default: ``true``]
-
-   When a slave channel requires to remove a message, EFB will ignore
-   the request if this value is ``true``.
-
 -  ``auto_locale`` *(str)* [Default: ``true``]
 
    Detect the locale from admins’ messages automatically. Locale
    defined in environment variables will be used otherwise.
-
--   ``retry_on_error`` *(bool)* [Default: ``false``]
-
-    Retry infinitely when an error occurred while sending request
-    to Telegram Bot API. Note that this may lead to repetitive
-    message delivery, as the respond of Telegram Bot API is
-    not reliable, and may not reflect the actual result.
 
 -   ``send_image_as_file`` *(bool)* [Default: ``false``]
 
@@ -1044,19 +1031,10 @@ Development notes (CI and tooling)
 
 - **CI Python versions**: GitHub Actions workflows in this branch run tests on
   Python 3.10+ (and use Python 3.10 for Crowdin tasks).
-- **Pre-commit on Windows**: the local version bump hook is disabled in this
-  branch as it is not compatible with Windows development environments.
 - **Media sending with local Bot API**: when ``local_tdlib_api`` is enabled,
   ETM can copy files into a shared directory derived from ``api_base_file_url``
   (when it is a ``file://`` URL) for better container/shared-filesystem
   compatibility.
-- **Remote image URLs from slave channels**: for Telegram-specific delivery,
-  slave channels may set ``msg.vendor_specific["blueset.telegram.image_url"]``
-  on ``MsgType.Image`` messages to an HTTP(S) image URL. ETM will pass the URL
-  to Telegram for server-side download instead of requiring ``msg.file`` and
-  ``msg.path``. If Telegram cannot download the URL on first send, ETM sends
-  an editable placeholder media message so a later media edit can replace it
-  with a reachable URL.
 - **Messages in several parts**: a slave channel that has to hand over one
   message with text and pictures as several messages may mark each of them with
   ``msg.vendor_specific["blueset.telegram.message_part"]``. ETM then sends them
@@ -1071,7 +1049,9 @@ Development notes (CI and tooling)
   ``msg.vendor_specific["blueset.telegram.sent_time"]`` to the Unix time at
   which a message was sent in its app. Pictures and GIFs that one sender posts
   at most 15 seconds apart then share one Telegram message. See
-  ``docs/text-aggregation.md``.
+  ``docs/text-aggregation.md``. ETM also takes a message for a new one if
+  it was sent more than a day after the logged message with the same ``uid``.
+  A message that is delivered again must therefore keep its time.
 - **Sticker pictures from slave channels**: a slave channel may set
   ``msg.vendor_specific["blueset.telegram.qq_sticker"] = True`` on a
   ``MsgType.Image`` or ``MsgType.Animation`` message without text that the

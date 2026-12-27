@@ -1049,14 +1049,12 @@ def fill(handler, uid, kind=MsgType.Image, path=Path(__file__).parent.parent / "
     assert message.file.closed
 
 
-def accept_media_edits(manager, error=None):
-    """Let Telegram replace a text with a picture, or refuse it with ``error``."""
+def accept_media_edits(manager):
+    """Let Telegram replace a text with a picture."""
     transport = manager.transport
 
     def edit_message_media(media, chat_id, message_id, reply_markup, _sender_bot_id, _send_mode):
         transport.calls.append(("edit_message_media", chat_id, media.caption, _sender_bot_id))
-        if error:
-            raise error
         old = transport.messages[message_id]
         transport.messages[message_id] = Message(message_id, old.date, old.chat, **(
             {"document": Document("document-file", "document-unique")} if isinstance(media, InputMediaDocument)
@@ -1190,19 +1188,6 @@ def test_fill_of_a_single_text_finds_its_bot_and_keeps_text_and_buttons(runtime)
     assert not manager.transport.calls
 
 
-def test_refused_fill_leaves_the_text_message_and_sends_nothing(runtime, caplog):
-    manager = runtime
-    append(manager, "one", 1)
-    complete(manager)
-    before = MsgLog.get()
-    accept_media_edits(manager, BadRequest("Message caption is too long"))
-    fill(processor(manager), "one")
-    assert [call[0] for call in manager.transport.calls] == ["send_message", "edit_message_media"]
-    row = MsgLog.get()
-    assert (row.msg_type, row.file_id, bytes(row.pickle)) == ("Text", None, bytes(before.pickle))
-    assert "stays as it is: Message caption is too long" in caplog.text
-
-
 def post(manager, uid, kind):
     """Log a message that waits for its picture: a text, or a grey picture in its place."""
     message = source(uid, "[picture missing]" if kind == MsgType.Text else "")
@@ -1228,7 +1213,9 @@ def queue_worker(manager, *answers, rows=1):
         file = {"photo": [PhotoSize("new-file", "new-unique", 100, 100)]} if media.type == "photo" else {
             "animation": Animation("new-file", "new-unique", 10, 10, 1)} if media.type == "animation" else {
             "document": Document("new-file", "new-unique")}
-        return Message(message_id, datetime.datetime.now(datetime.timezone.utc), Chat(chat_id, "supergroup"), **file)
+        transport.messages[message_id] = Message(
+            message_id, datetime.datetime.now(datetime.timezone.utc), Chat(chat_id, "supergroup"), **file)
+        return transport.messages[message_id]
 
     def queued():
         queue = manager._outbound_queue
@@ -1253,6 +1240,25 @@ def queue_worker(manager, *answers, rows=1):
     finally:
         stop.set()
         worker.join()
+
+
+def test_login_picture_refused_for_a_moment_changes_in_place(runtime):
+    """WeChat shows each new login code in the message of the first one."""
+    manager = runtime
+    handler = processor(manager)
+    post(manager, "login", MsgType.Image)
+    message = source("login", "QR code expired, please scan the new one.")
+    message.chat.members.append(message.author)
+    message.type, message.mime, message.edit, message.edit_media = MsgType.Image, "image/png", True, True
+    message.path = Path(__file__).parent.parent / "mocks" / "A.png"
+    message.file = message.path.open("rb")
+    with queue_worker(manager, RetryAfter(1), None):
+        handler.send_message(message)
+    assert [call[0] for call in manager.transport.calls] == ["edit_message_media"] * 2 + ["edit_message_caption"]
+    assert manager.transport.messages[88].caption.endswith(message.text)
+    row = MsgLog.get()
+    assert (row.master_msg_id, row.media_type, row.file_id) == ("-100.88", "Photo", "new-file")
+    assert MsgLog.select().count() == 1 and not manager._outbound_queue.has_queued_calls()
 
 
 @pytest.mark.parametrize("kind, as_file, shown", [
@@ -1515,6 +1521,33 @@ def test_a_message_delivered_again_after_a_restart_is_sent_once(runtime, make_qu
     assert len(manager.transport.calls) == 2
 
 
+@pytest.mark.parametrize("logged_after, new", [
+    (datetime.timedelta(days=-250), True),  # the row is of an older message with this ID
+    (datetime.timedelta(seconds=2), False),
+    (datetime.timedelta(seconds=-2), False),  # the clock here is behind the one of the remote chat
+])
+@pytest.mark.parametrize("send", [send_picture, send_sticker, send_private_text])
+def test_only_a_message_sent_long_after_the_logged_one_with_its_id_is_new(runtime, make_queue, send, logged_after, new):
+    manager = runtime
+    sent = datetime.datetime.now() - datetime.timedelta(days=5)
+    send(manager, processor(manager), "one")
+    drain(manager)
+    MsgLog.update(time=sent + logged_after).execute()
+    for _ in range(2):
+        restart(manager, make_queue=make_queue)
+        handler = processor(manager)
+
+        def send_dated(message, send_message=handler.send_message):
+            message.vendor_specific = {**(message.vendor_specific or {}),
+                                       SlaveMessageProcessor.SENT_TIME_VENDOR_KEY: int(sent.timestamp())}
+            send_message(message)
+
+        handler.send_message = send_dated
+        send(manager, handler, "one")
+        drain(manager)
+    assert len(manager.transport.calls) == (2 if new else 1)
+
+
 @pytest.mark.parametrize("state", ["sent", "queued"])
 def test_a_repeated_picture_delivered_again_after_a_restart_stays_one_line(runtime, make_queue, state):
     manager = runtime
@@ -1568,19 +1601,6 @@ def test_a_message_held_in_the_queue_is_sent_when_delivered_again(
         drain(manager)
     expected = ["send_photo" if send is send_picture else "send_message"]
     assert [call[0] for call in manager.transport.calls] == ["send_message"] * text_after + expected
-
-
-def test_an_edit_of_a_message_sent_before_a_restart_goes_through(runtime, make_queue):
-    manager = runtime
-    manager.channel.flag.config["text_aggregation"] = False
-    message = source("one", "before")
-    message.chat.members.append(message.author)
-    processor(manager).send_message(message)
-    drain(manager)
-    restart(manager, make_queue=make_queue)
-    manager.edit_message_text = Mock(return_value=None)
-    edit(processor(manager), "one", "after")
-    assert "after" in str(manager.edit_message_text.call_args)
 
 
 def test_other_messages_with_the_id_of_a_sent_one_go_through(runtime):

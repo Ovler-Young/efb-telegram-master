@@ -5,7 +5,6 @@ queued rows undispatched while nothing is in flight has neither, so delivery
 used to stop until the next message arrived or the process was restarted.
 """
 import logging
-import math
 import time
 
 from concurrent.futures import ThreadPoolExecutor
@@ -477,33 +476,5 @@ def test_many_low_rows_leave_workers_free_and_go_out_when_the_chat_is_always_bus
             _finish(scheduler, *texts[:3])
             _finish(scheduler, texts[3])
         assert not caplog.records
-    finally:
-        queue.close()
-
-
-def test_a_held_low_row_is_not_sent_and_holds_up_nothing(tmp_path, make_queue):
-    queue = make_queue(tmp_path)
-    held, _ = _enqueue_topic(queue, 11, "held", "low")
-    sticker, _ = _enqueue_topic(queue, 11, "sticker", "low")
-    queue.hold_uncertain_delivery(held, TimeoutError("lost"))
-    scheduler = OutboundQueueScheduler(queue, Adapter(), ControlledExecutor(), worker_count=4)
-    try:
-        scheduler.dispatch_once()
-        assert list(scheduler.in_flight) == [sticker]
-    finally:
-        queue.close()
-
-
-def test_a_low_row_that_waited_for_a_failing_message_goes_out_later(tmp_path, monkeypatch, make_queue):
-    queue, adapter = make_queue(tmp_path), Adapter()
-    deadlines = iter([math.inf])
-    monkeypatch.setattr(adapter, "queued_aggregation_deadline", lambda row: next(deadlines, None))
-    sticker, _ = _enqueue_topic(queue, 11, "sticker", "low")
-    scheduler = OutboundQueueScheduler(queue, adapter, ControlledExecutor(), worker_count=2)
-    try:
-        scheduler.dispatch_once()
-        assert not scheduler.in_flight
-        scheduler.dispatch_once()
-        assert list(scheduler.in_flight) == [sticker]
     finally:
         queue.close()

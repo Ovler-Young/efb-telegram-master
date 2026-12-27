@@ -1,3 +1,4 @@
+import asyncio
 from io import BytesIO
 import os
 import tempfile
@@ -18,11 +19,12 @@ from ehforwarderbot.constants import MsgType
 from ehforwarderbot.chat import ChatMember
 from ehforwarderbot.types import MessageID, ReactionName
 from efb_telegram_master import TelegramChannel
+from efb_telegram_master.bot_manager import AsyncTelegramRuntime
 from efb_telegram_master.constants import Emoji
 from efb_telegram_master.outbound import RequiredSenderUnavailableError
 from efb_telegram_master.qq_sticker import VENDOR_KEY
 from efb_telegram_master.slave_message import SlaveMessageProcessor
-from tests.unit.test_live_aggregate import idle_live_aggregation
+from tests.unit.test_live_aggregate import bare_manager, idle_live_aggregation
 
 
 def test_slave_message_reaction_footer(slave):
@@ -105,12 +107,9 @@ def build_dummy_message(chat: Chat, author: ChatMember) -> Message:
     return message
 
 
-REMOTE_IMAGE_URL = "https://example.com/images/photo.jpg"
-
-
-def build_remote_image_message(remote_image_url: str = REMOTE_IMAGE_URL) -> Message:
+def build_image_message() -> Message:
     message = Message()
-    message.uid = MessageID("__remote_image_msg__")
+    message.uid = MessageID("__image_msg__")
     message.type = MsgType.Image
     message.text = "remote <image>"
     message.chat = SimpleNamespace(module_id="tests.mocks.slave", uid="__chat_id__")
@@ -121,9 +120,7 @@ def build_remote_image_message(remote_image_url: str = REMOTE_IMAGE_URL) -> Mess
     message.edit_media = False
     message.commands = None
     message.substitutions = None
-    message.vendor_specific = {
-        SlaveMessageProcessor.REMOTE_IMAGE_URL_VENDOR_KEY: remote_image_url,
-    }
+    message.vendor_specific = {}
     return message
 
 
@@ -174,7 +171,8 @@ def build_stopping_channel() -> TelegramChannel:
     channel = TelegramChannel.__new__(TelegramChannel)
     channel.logger = Mock()
     channel.slave_messages = Mock()
-    channel.bot_manager = SimpleNamespace(_stopping=False)
+    channel.bot_manager = SimpleNamespace(_stopping=False, started=threading.Event())
+    channel.bot_manager.started.set()
     channel._stop_polling_called = True
     return channel
 
@@ -211,22 +209,38 @@ def test_channel_drops_slave_message_after_bot_manager_shutdown_starts():
     channel.slave_messages.send_message.assert_not_called()
 
 
-def test_make_send_kwargs_use_slave_target_for_new_message():
-    processor = SlaveMessageProcessor.__new__(SlaveMessageProcessor)
-    message = SimpleNamespace(
-        vendor_specific={},
-        commands=[],
-        edit=False,
-        type=MsgType.Text,
-        chat=SimpleNamespace(module_id="tests.mocks.slave", uid="__chat_id__"),
-    )
+@pytest.mark.parametrize("method", ["send_message", "send_status"])
+async def test_what_a_slave_sends_before_the_start_survives_the_change_of_loop(method):
+    channel = build_stopping_channel()
+    channel._stop_polling_called = False
+    channel.bot_manager = manager = bare_manager()
+    manager.started = threading.Event()
+    manager.bot_pool = None
+    manager._shutdown_complete_event = threading.Event()
+    manager._send_worker_stop = threading.Event()
+    manager._send_worker_stop.set()  # no send worker is needed here
+    manager._runtime = AsyncTelegramRuntime(Mock())
+    manager._runtime._ensure_background_loop()
+    # Like the typing action, the first request that a message makes.
+    setattr(channel.slave_messages, method, lambda _: manager._runtime.call(asyncio.sleep(0.3, "sent")))
 
-    kwargs = SlaveMessageProcessor._make_send_kwargs(processor, message, None)
+    sending = asyncio.create_task(asyncio.to_thread(getattr(channel, method), SimpleNamespace()))
+    await asyncio.sleep(0.1)
+    await manager._post_init(SimpleNamespace())
 
-    assert kwargs == {
-        "_send_mode": "eventual",
-        "_slave_id": "tests.mocks.slave __chat_id__",
-    }
+    assert await sending == "sent"
+
+
+def test_slave_message_goes_on_when_the_start_outlasts_the_limit(monkeypatch):
+    monkeypatch.setattr(TelegramChannel, "START_WAIT", 0.01)
+    channel = build_stopping_channel()
+    channel._stop_polling_called = False
+    channel.bot_manager.started.clear()
+    message = SimpleNamespace()
+
+    channel.send_message(message)
+
+    channel.slave_messages.send_message.assert_called_once_with(message)
 
 
 @pytest.mark.parametrize("kind, size, marked, mode", [
@@ -527,64 +541,6 @@ def test_build_inline_keyboard_existing_buttons(build_inline_keyboard, private):
     assert "__reactions__" in seq
 
 
-def test_slave_message_image_sends_remote_image_url():
-    processor = build_slave_message_processor()
-    processor.bot.send_photo.return_value = "__telegram_message__"
-    msg = build_remote_image_message()
-
-    result = processor.slave_message_image(
-        msg, 100, 200, "__template__", "__reactions__",
-        target_msg_id=300, silent=True
-    )
-
-    assert result == "__telegram_message__"
-    processor.bot.send_photo.assert_called_once_with(
-        100,
-        REMOTE_IMAGE_URL,
-        prefix="__template__",
-        suffix="__reactions__",
-        caption="remote &lt;image&gt;",
-        parse_mode="HTML",
-        reply_to_message_id=300,
-        message_thread_id=200,
-        reply_markup=None,
-        disable_notification=True,
-        _fallback_to_document=False,
-        _send_mode="blocking",
-        _slave_id="tests.mocks.slave __chat_id__",
-    )
-    processor.bot.send_document.assert_not_called()
-
-
-def test_slave_message_image_sends_placeholder_when_remote_image_url_fails():
-    processor = build_slave_message_processor()
-    processor.bot.send_photo.side_effect = [
-        BadRequest("failed to get HTTP URL content"),
-        "__placeholder_message__",
-    ]
-    msg = build_remote_image_message()
-
-    result = processor.slave_message_image(msg, 100, None, "__template__", "__reactions__")
-
-    assert result == "__placeholder_message__"
-    assert processor.bot.send_photo.call_count == 2
-    first_call, second_call = processor.bot.send_photo.call_args_list
-    assert first_call.args[1] == REMOTE_IMAGE_URL
-    assert first_call.kwargs["_fallback_to_document"] is False
-    assert first_call.kwargs["_slave_id"] == "tests.mocks.slave __chat_id__"
-    assert hasattr(second_call.args[1], "read")
-    assert second_call.kwargs["caption"] == "remote &lt;image&gt;"
-    assert second_call.kwargs["_send_mode"] == "blocking"
-    # Both the failed URL send and the fallback placeholder must carry the
-    # queue DB-log context so the visible message is persisted durably.
-    assert processor._make_send_kwargs.call_count == 2
-    assert processor._make_send_kwargs.call_args.kwargs == {
-        "mode": "blocking",
-        "on_complete": None,
-    }
-    processor.bot.send_document.assert_not_called()
-
-
 def test_dispatch_message_defers_write_when_queue_logged_durably():
     processor = object.__new__(SlaveMessageProcessor)
     processor._collected_parts, processor._collected_parts_lock = {}, threading.RLock()
@@ -594,7 +550,7 @@ def test_dispatch_message_defers_write_when_queue_logged_durably():
     processor.chat_manager = Mock()
     processor.channel = SimpleNamespace(commands=Mock())
     processor.flag = Mock(return_value=False)
-    message = build_remote_image_message()
+    message = build_image_message()
     receipt = SimpleNamespace(durable_db_logged=True)
 
     with patch.object(SlaveMessageProcessor, "slave_message_image", return_value=receipt):
@@ -605,22 +561,6 @@ def test_dispatch_message_defers_write_when_queue_logged_durably():
     # The durable queue already owns the MsgLog write; the lossy post-send
     # write path must not run again.
     processor.bot.write_db_mapping.assert_not_called()
-
-
-def test_slave_message_image_edits_remote_image_url_media():
-    processor = build_slave_message_processor()
-    processor.bot.edit_message_media.return_value = "__edited_message__"
-    msg = build_remote_image_message()
-    msg.text = ""
-    msg.edit_media = True
-
-    result = processor.slave_message_image(msg, 100, None, "", "", old_msg_id=(100, 10))
-
-    assert result == "__edited_message__"
-    media = processor.bot.edit_message_media.call_args.kwargs["media"]
-    assert isinstance(media, InputMediaPhoto)
-    assert media.media == REMOTE_IMAGE_URL
-    processor.bot.edit_message_caption.assert_not_called()
 
 
 def build_media_edit_processor() -> SlaveMessageProcessor:
@@ -679,21 +619,18 @@ def test_edits_in_the_current_destination_or_without_media_keep_their_route(edit
     assert not (message.vendor_specific or {}).get("_edit_in_place")
 
 
-@pytest.mark.parametrize("remote", (False, True))
-def test_refused_media_edit_in_place_sends_nothing(remote, tmp_path):
+def test_refused_media_edit_in_place_sends_nothing(tmp_path):
     processor = build_slave_message_processor()
     processor.bot.edit_message_media.side_effect = BadRequest("Message to edit not found")
     processor.process_file_obj = Mock(return_value="__file__")
     processor._cleanup_pending_local_api_files = Mock()
-    msg = build_remote_image_message()
+    msg = build_image_message()
     msg.text = ""
     msg.edit_media = True
     msg.vendor_specific["_edit_in_place"] = True
-    if not remote:
-        path = tmp_path / "image.png"
-        Image.new("RGB", (8, 8)).save(path)
-        msg.vendor_specific.pop(SlaveMessageProcessor.REMOTE_IMAGE_URL_VENDOR_KEY)
-        msg.path, msg.file = str(path), BytesIO(path.read_bytes())
+    path = tmp_path / "image.png"
+    Image.new("RGB", (8, 8)).save(path)
+    msg.path, msg.file = str(path), BytesIO(path.read_bytes())
 
     result = processor.slave_message_image(msg, 123, None, "", "", old_msg_id=(-100999, 5))
 
@@ -711,7 +648,7 @@ def test_picture_over_the_size_limit_of_photos_goes_out_as_a_file(extra_bytes, a
     path = tmp_path / "image.png"
     Image.new("RGB", (8, 8)).save(path)
     os.truncate(path, FileSizeLimit.PHOTOSIZE_UPLOAD + extra_bytes)
-    msg = build_remote_image_message()
+    msg = build_image_message()
     msg.vendor_specific, msg.path, msg.filename = {}, path, "image.png"
 
     msg.file = path.open("rb")
@@ -740,7 +677,7 @@ def test_picture_over_the_size_limit_of_photos_goes_out_as_a_file(extra_bytes, a
 ))
 def test_text_of_a_sent_picture_is_edited_without_its_file(method_name, size, has_file, tmp_path):
     processor = build_slave_message_processor()
-    msg = build_remote_image_message()
+    msg = build_image_message()
     with tempfile.NamedTemporaryFile(suffix=".png", dir=tmp_path) as file:
         Image.new("RGB", (8, 8)).save(file, "PNG")
         file.truncate(size)
@@ -862,11 +799,13 @@ def test_oversize_media_edit_in_place_posts_no_notice(method_name, tmp_path):
     assert "__file_too_large__" in processor.logger.warning.call_args.args
 
 
-def test_slave_message_file_sends_remote_image_url_as_document():
-    remote_image_url = "https://example.com/images/photo;1.jpg"
+def test_slave_message_file_sends_picture_as_document(tmp_path):
     processor = build_slave_message_processor()
     processor.bot.send_document.return_value = "__telegram_message__"
-    msg = build_remote_image_message(remote_image_url)
+    path = tmp_path / "photo;1.jpg"
+    path.write_bytes(b"image-bytes")
+    msg = build_image_message()
+    msg.path, msg.file = str(path), path.open("rb")
 
     result = processor.slave_message_file(
         msg, 100, None, "__template__", "__reactions__",
@@ -876,7 +815,7 @@ def test_slave_message_file_sends_remote_image_url_as_document():
     assert result == "__telegram_message__"
     processor.bot.send_document.assert_called_once_with(
         100,
-        remote_image_url,
+        msg.file,
         prefix="__template__",
         suffix="__reactions__",
         caption="remote &lt;image&gt;",
@@ -889,25 +828,6 @@ def test_slave_message_file_sends_remote_image_url_as_document():
         _send_mode="blocking",
         _slave_id="tests.mocks.slave __chat_id__",
     )
-
-
-def test_slave_message_file_sends_placeholder_when_remote_document_url_fails():
-    processor = build_slave_message_processor()
-    processor.bot.send_document.side_effect = [
-        BadRequest("failed to get HTTP URL content"),
-        "__placeholder_message__",
-    ]
-    msg = build_remote_image_message()
-
-    result = processor.slave_message_file(msg, 100, None, "__template__", "__reactions__")
-
-    assert result == "__placeholder_message__"
-    assert processor.bot.send_document.call_count == 2
-    first_call, second_call = processor.bot.send_document.call_args_list
-    assert first_call.args[1] == REMOTE_IMAGE_URL
-    assert hasattr(second_call.args[1], "read")
-    assert second_call.kwargs["filename"] == "remote-image-placeholder.png"
-    assert second_call.kwargs["_send_mode"] == "blocking"
 
 
 def test_reaction_target_prefers_primary_message_for_slave_origin_text():

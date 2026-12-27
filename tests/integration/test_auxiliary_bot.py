@@ -102,7 +102,7 @@ async def test_a_photo_reply_is_sent_by_the_bot_that_posted_its_target(
     pool.on_bots_joined_chat([aux_id], bot_group)
 
     async def send(*, target=None, last_sender_auxiliary):
-        pool.remove_affinity_for_bot(aux_id)
+        pool.remove_failed_membership_affinity(source, aux_id)
         if last_sender_auxiliary:
             pool.record_successful_auxiliary_send(source, aux_id)
         sent = await asyncio.to_thread(slave.send_file_like_message, MsgType.Image,

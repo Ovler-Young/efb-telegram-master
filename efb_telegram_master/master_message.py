@@ -2,8 +2,9 @@
 
 import copy
 import logging
+from contextlib import suppress
 from pickle import UnpicklingError
-from queue import Queue
+from queue import Empty, Queue
 from threading import Thread
 from typing import Optional, TYPE_CHECKING, Tuple, Any
 
@@ -50,6 +51,9 @@ class MasterMessageProcessor(LocaleMixin):
 
     STICKER_VENDOR_KEY = "blueset.telegram.sticker"
     """Set to ``True`` in ``vendor_specific`` of a moving sticker, which slaves get as an animation like a GIF."""
+
+    STOP_TIMEOUT = 300.0
+    """Seconds a stop waits at most until the messages already taken from Telegram are handed on."""
 
     # Constants
     TYPE_DICT = {
@@ -107,7 +111,10 @@ class MasterMessageProcessor(LocaleMixin):
             self.TYPE_DICT[TGMsgType.AnimatedSticker] = MsgType.Animation
 
         self.message_queue: 'Queue[Optional[QueuedMessage]]' = Queue()
-        self.message_worker_thread = Thread(target=self.message_worker, name="ETM master messages worker thread")
+        self.message_in_hand: Optional[QueuedMessage] = None
+        # A daemon, so that a slave that hangs does not keep the process from ending.
+        self.message_worker_thread = Thread(
+            target=self.message_worker, name="ETM master messages worker thread", daemon=True)
         self.message_worker_thread.start()
 
     def message_worker(self):
@@ -117,6 +124,7 @@ class MasterMessageProcessor(LocaleMixin):
             if content is None:
                 self.message_queue.task_done()
                 return
+            self.message_in_hand = content
             update, context, forum_route = content
             try:
                 self.msg(update, context, forum_route)
@@ -132,28 +140,23 @@ class MasterMessageProcessor(LocaleMixin):
                                "details.\n\n{error!r}").format(error=e),
                     )
             finally:
+                self.message_in_hand = None
                 self.message_queue.task_done()
 
     def stop_worker(self):
-        if not self.message_worker_thread.is_alive():
-            return
-        # Drain any pending messages to allow quick shutdown
-        drained_count = 0
-        while not self.message_queue.empty():
-            try:
-                self.message_queue.get_nowait()
-                self.message_queue.task_done()
-                drained_count += 1
-            except Exception:
-                break
-        if drained_count > 0:
-            self.logger.info("Drained %d pending messages from queue during shutdown", drained_count)
-        # Signal worker to stop
+        """Wait until the messages in the queue are handed on, for ``STOP_TIMEOUT`` at most, and end the worker."""
         self.message_queue.put(None)
-        # Use timeout to avoid hanging indefinitely
-        self.message_worker_thread.join(timeout=5.0)
-        if self.message_worker_thread.is_alive():
-            self.logger.warning("Message worker thread did not stop within timeout, continuing anyway")
+        self.message_worker_thread.join(timeout=self.STOP_TIMEOUT)
+        waiting = []
+        with suppress(Empty):
+            while True:
+                waiting.append(self.message_queue.get_nowait())
+        # A worker that still has a message in hand ends after it.
+        self.message_queue.put(None)
+        left = [utils.message_id_to_str(update=content[0]) for content in (self.message_in_hand, *waiting) if content]
+        if left:
+            self.logger.warning("The stop waits no longer; these messages from Telegram may not have reached "
+                                "their chats: %s", ", ".join(left))
 
     def enqueue_message(self, update: Update, context: CallbackContext):
         assert isinstance(update, Update)
@@ -210,7 +213,7 @@ class MasterMessageProcessor(LocaleMixin):
         if update.edited_message or update.edited_channel_post:
             self.logger.debug('[%s] Message is edited: %s', mid, message.edit_date)
             msg_log = self.db.get_msg_log(master_msg_id=utils.message_id_to_str(update=update), include_managed_alt=True)
-            if not msg_log or msg_log.aggregate or msg_log.slave_message_id == self.db.FAIL_FLAG:
+            if not msg_log or msg_log.aggregate or msg_log.slave_message_id.startswith(self.db.FAIL_FLAG):
                 sync_reply_text(self.bot, message,
                                 self._("Error: This message cannot be edited, and thus is not sent. (ME01)"),
                                 quote=True)
@@ -245,30 +248,11 @@ class MasterMessageProcessor(LocaleMixin):
                         quote = False
                         return
 
-        if destination is None:
-            if message.chat.is_forum:
-                topic_destinations = self.db.get_topic_slaves(topic_chat_id=TelegramChatID(message.chat.id))
-                thread_id = message.message_thread_id
-                if thread_id and topic_destinations:
-                    for (dest, topic_id) in topic_destinations:
-                         if topic_id == thread_id:
-                             self.logger.debug("[%s] Chat %s is singly-linked to %s in topic %s", mid, message.chat, dest, topic_id)
-                             destination = dest
-                             reply_to_message = message.reply_to_message
-                             quote = (
-                                 reply_to_message is not None
-                                 and reply_to_message.message_id != reply_to_message.message_thread_id
-                             )
-                             break
-                    if destination is None:
-                        self.logger.debug("[%s] Ignored message as it's a topic which wasn't created by this bot", mid)
-                        return
-                else:
-                    self.logger.debug("[%s] Chat %s is a forum, but no thread ID is found.", mid, message.chat)
-                    destinations = get_linked_slave_chats()
-                    if topic_destinations is not None and len(destinations) == len(topic_destinations):
-                        self.logger.debug("[%s] Chat %s is a forum, and all destinations are in topics. The new message is not in any topic, so ignore it.", mid, message.chat)
-                        return
+        if destination is None and message.chat.is_forum:
+            topic_destinations = self.db.get_topic_slaves(topic_chat_id=TelegramChatID(message.chat.id))
+            if topic_destinations is not None and len(get_linked_slave_chats()) == len(topic_destinations):
+                self.logger.debug("[%s] Chat %s is a forum, and all destinations are in topics. The new message is not in any topic, so ignore it.", mid, message.chat)
+                return
 
         if destination is None:  # not singly linked
             quote = False
@@ -369,6 +353,7 @@ class MasterMessageProcessor(LocaleMixin):
 
         m = ETMMsg()
         log_message = True
+        slave_msg = None
         try:
             m.uid = MessageID(message_id)
             # Store Telegram message type
@@ -554,6 +539,8 @@ class MasterMessageProcessor(LocaleMixin):
             self.logger.exception("Message is not sent. (update: %s, exception: %s)", update, e)
         finally:
             if log_message:
+                if slave_msg is None and not edited:
+                    m.uid = None  # It was not delivered: its record gets the failure mark.
                 self.db.add_or_update_message_log(m, update.effective_message)
                 if m.file:
                     m.file.close()
@@ -665,7 +652,7 @@ class MasterMessageProcessor(LocaleMixin):
             master_msg_id=utils.message_id_to_str(
                 chat_id=TelegramChatID(reply.chat_id),
                 message_id=TelegramMessageID(reply.message_id)), include_managed_alt=True)
-        if not msg_log or msg_log.slave_member_uid == self.db.FAIL_FLAG:
+        if not msg_log or msg_log.slave_message_id.startswith(self.db.FAIL_FLAG):
             return self.bot.reply_error(update, self._(
                 "This message is not found in ETM database. You cannot remove it from its remote chat."
             ))

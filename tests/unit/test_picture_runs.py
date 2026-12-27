@@ -3,7 +3,9 @@
 import contextlib
 import datetime
 import os
+import pickle
 import re
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -351,19 +353,6 @@ def test_a_change_during_the_replacement_is_kept(runtime, make_queue, chat, mean
     assert not list(runtime._outbound_queue.media_dir.iterdir())
 
 
-@pytest.mark.parametrize("change_picture", [
-    lambda slave_messages: remove(slave_messages, "b"),
-    lambda slave_messages: change(slave_messages, "b", "x.png"),
-], ids=["recalled", "changed"])
-def test_a_waiting_picture_that_changed_leaves_no_file(runtime, chat, change_picture):
-    slave_messages = processor(runtime)
-    for uid, at in zip("abc", (0, 1, 2)):
-        post(slave_messages, uid, at)
-    change_picture(slave_messages)
-    drain(runtime)
-    assert not list(runtime._outbound_queue.media_dir.iterdir())
-
-
 def test_a_waiting_picture_that_becomes_one_gif_too_many_keeps_its_place(runtime, chat):
     slave_messages, names = processor(runtime), [f"{number}.gif" for number in range(ANIMATION_LIMIT)]
     for at, name in enumerate(["a.png", *names]):
@@ -435,27 +424,6 @@ def test_a_refused_deletion_is_not_repeated(runtime, chat):
 
 
 @pytest.mark.parametrize("next_bot, expected", [
-    (None, ["<tg-collage>[a.png][b.png][c.png]</tg-collage>"]),
-    ("700", ["photo a.png: Alice:\n🖼️", "<tg-collage>[b.png][c.png]</tg-collage>"]),
-])
-def test_the_pictures_after_a_flood_wait_go_out_as_one_message(runtime, chat, next_bot, expected):
-    slave_messages, send_request = processor(runtime), runtime.transport.do_api_request
-    post(slave_messages, "a", 0)
-    drain(runtime)
-
-    def flood_wait(*_, **__):
-        raise RetryAfter(0)
-
-    runtime.transport.do_api_request = flood_wait
-    post(slave_messages, "b", 1)
-    with during_the_next_call(runtime):
-        runtime.transport.do_api_request, runtime.sender_id = send_request, next_bot  # Only this bot can send now.
-    post(slave_messages, "c", 2)
-    drain(runtime)
-    assert visible(chat) == expected and len(chat) == 2
-
-
-@pytest.mark.parametrize("next_bot, expected", [
     (None, ["HEADER [message removed][x.png]<br/>HEADER [z.png]"]),
     ("700", ["photo x.png: HEADER [message removed]", "photo z.png: HEADER "]),
 ])
@@ -498,21 +466,6 @@ def test_a_picture_that_changes_after_a_flood_wait_on_its_replacement_is_kept(ru
     messages = visible(chat)
     assert len(messages) == 3 and messages[0] == "photo a.png: Alice:\n🖼️"
     assert messages[1].startswith("photo c.png: ") and messages[2] == "photo x.png: Alice:\n🖼️"
-
-
-def test_pictures_that_come_during_an_edit_share_the_next_one(runtime, chat):
-    slave_messages, send_request, requests = processor(runtime), runtime.transport.do_api_request, []
-    runtime.transport.do_api_request = lambda method, **request: requests.append(method) or send_request(method, **request)
-    for uid, at in zip("abc", (0, 1, 2)):
-        post(slave_messages, uid, at)
-        if uid != "c":
-            drain(runtime)
-    with during_the_next_call(runtime):
-        for uid, at in zip("defg", (3, 4, 5, 6)):
-            post(slave_messages, uid, at)
-    drain(runtime)
-    assert visible(chat) == ["<tg-collage>[a.png][b.png][c.png][d.png][e.png][f.png][g.png]</tg-collage>"]
-    assert requests == ["sendRichMessage", "editMessageText", "editMessageText"]
 
 
 def test_a_photo_that_telegram_leaves_out_of_the_new_message_stays(runtime, chat):
@@ -571,6 +524,33 @@ def test_new_private_pictures_with_the_ids_of_old_ones_are_sent(runtime, chat):
         drain(runtime)
     recalled = message_of("m", "")
     from_the_user(recalled)
+    slave_messages.send_status(MessageRemoval(Mock(spec=Channel), Mock(spec=Channel), recalled))
+    drain(runtime)
+    assert [re.sub("Alice: <code>.*?</code>(?:<br/>)?", "HEADER ", message) for message in visible(chat)] == [
+        "<tg-collage>[a.png][b.png]</tg-collage>", "[message removed][c.png]<br/>HEADER [d.png]"]
+
+
+def test_a_picture_with_the_id_of_one_in_a_much_older_message_is_sent_once(runtime, chat):
+    def from_a_friend(message):
+        message.chat = PrivateChat(module_id="tests.source", uid="alice", name="Alice")
+        message.author = message.chat.other
+
+    slave_messages = processor(runtime)
+    for uid, at in (("a", 0), ("b", 1)):
+        post(slave_messages, uid, at, adapt=from_a_friend)
+        drain(runtime)
+    row = MsgLog.get()
+    saved = row._misc()
+    for child in saved["aggregate"]["children"]:
+        child["received_time"] -= datetime.timedelta(days=250)
+    row.pickle = pickle.dumps(saved)
+    row.save(only=[MsgLog.pickle])
+    now = int(time.time()) - 1000
+    for uid, at, content in (("b", now, "c.png"), ("b", now, "c.png"), ("n", now + 1, "d.png")):
+        post(slave_messages, uid, at, content, adapt=from_a_friend)
+        drain(runtime)
+    recalled = message_of("b", "")
+    from_a_friend(recalled)
     slave_messages.send_status(MessageRemoval(Mock(spec=Channel), Mock(spec=Channel), recalled))
     drain(runtime)
     assert [re.sub("Alice: <code>.*?</code>(?:<br/>)?", "HEADER ", message) for message in visible(chat)] == [

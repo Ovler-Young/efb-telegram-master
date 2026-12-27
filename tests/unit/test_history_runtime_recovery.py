@@ -109,11 +109,6 @@ def test_redirect_confirmed_during_history_read_keeps_one_frozen_source_view(his
 @pytest.mark.parametrize('boundary', ['format', 'stage', 'publish', 'cleanup'])
 def test_replacement_publication_is_atomic_at_every_boundary(history, monkeypatch, boundary):
     populate(history, ['old'])
-    if boundary == 'stage':
-        with connection_scope(history.db._managed_database):
-            HistoryMigrationTarget.delete().execute()
-            HistoryMigrationEntry.delete().execute()
-            HistoryMigrationEntry.create(**staging('old'))
     original_insert = HistoryMigrationEntry.insert_many
     original_delete = HistoryMigrationEntry.delete
     calls = 0
@@ -349,8 +344,6 @@ def test_interrupted_generation_is_reclaimed_on_reopen_without_hidden_history_sc
                                       message_thread_id='42', generation=generation)
         current = HistoryMigrationEntry.create(**staging('published', 100001), generation=generation)
     check_visibility(['published'])
-    with connection_scope(managed):
-        legacy = HistoryMigrationEntry.create(**dict(staging('legacy'), target_chat_id='-1003'))
     history.db.stop_worker()
 
     create_database = db_module.sqlite_database
@@ -378,7 +371,7 @@ def test_interrupted_generation_is_reclaimed_on_reopen_without_hidden_history_sc
     try:
         assert delete_sizes and max(delete_sizes) <= 256
         with connection_scope(reopened._managed_database):
-            assert {row.id for row in HistoryMigrationEntry.select()} == {current.id, legacy.id}
+            assert {row.id for row in HistoryMigrationEntry.select()} == {current.id}
             assert HistoryMigrationEntry.get_by_id(current.id).generation == generation
             assert MsgLog.select().count() == 1
         check_visibility(['published'])

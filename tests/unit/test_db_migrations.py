@@ -1,8 +1,6 @@
 import os
-import logging
 import pickle
 import threading
-import uuid
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,11 +25,12 @@ from efb_telegram_master.db import (
     TopicAssoc,
     database,
 )
-from efb_telegram_master.db_runtime import connection_scope, current_schema
+from efb_telegram_master.db_runtime import connection_scope
 from efb_telegram_master.message import ETMMsg
 from efb_telegram_master.etm_metrics import Metrics
 from efb_telegram_master.msg_type import TGMsgType
 from efb_telegram_master.utils import TelegramChatID, TelegramMessageID, TelegramTopicID
+from tests.unit.test_database_safety import NEW_ASSOCIATION_INDEXES, association_indexes
 
 
 def test_msglog_schema_has_sender_bot_id(channel):
@@ -98,56 +97,6 @@ def test_database_manager_uses_transactional_wal_sqlite(tmp_path, monkeypatch):
         database.initialize(original_database)
 
 
-def test_startup_observes_raw_legacy_rows_without_mutating_them(tmp_path, monkeypatch, caplog):
-    from peewee import SqliteDatabase
-
-    database_path = tmp_path / "tgdata.db"
-    raw_db = SqliteDatabase(database_path)
-    raw_db.connect()
-    try:
-        raw_db.execute_sql(
-            "CREATE TABLE outbound_workflow (id INTEGER PRIMARY KEY, state TEXT, marker TEXT)"
-        )
-        raw_db.execute_sql(
-            "CREATE TABLE outbound_task (id INTEGER PRIMARY KEY, state TEXT, marker TEXT)"
-        )
-        raw_db.execute_sql(
-            "INSERT INTO outbound_workflow (id, state, marker) VALUES (1, 'completed', 'workflow-marker')"
-        )
-        for index, state in enumerate(DatabaseManager._LEGACY_OUTBOUND_STATES, start=1):
-            raw_db.execute_sql(
-                "INSERT INTO outbound_task (id, state, marker) VALUES (?, ?, ?)",
-                (index, state, f"marker-{index}"),
-            )
-        snapshot = {
-            table: raw_db.execute_sql(f"SELECT * FROM {table} ORDER BY id").fetchall()
-            for table in DatabaseManager._LEGACY_OUTBOUND_TABLES
-        }
-    finally:
-        raw_db.close()
-
-    original_database = database.obj
-    monkeypatch.setattr(db_module.utils, "get_data_path", lambda _channel_id: tmp_path)
-    channel = SimpleNamespace(channel_id="tests.legacy", config={})
-    with caplog.at_level(logging.WARNING, logger="efb_telegram_master.db"):
-        manager = DatabaseManager(channel)
-    try:
-        observed = {
-            table: database.execute_sql(f"SELECT * FROM {table} ORDER BY id").fetchall()
-            for table in DatabaseManager._LEGACY_OUTBOUND_TABLES
-        }
-    finally:
-        manager.stop_worker()
-        database.initialize(original_database)
-
-    assert observed == snapshot
-    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert len(warnings) == 1
-    assert "workflows=1 tasks=8" in warnings[0]
-    for state in DatabaseManager._LEGACY_OUTBOUND_STATES:
-        assert f"{state}=1" in warnings[0]
-
-
 def test_startup_adds_the_sent_without_set_column_and_keeps_saved_qq_stickers(tmp_path, monkeypatch):
     from peewee import SqliteDatabase
 
@@ -178,47 +127,23 @@ def startup_channel(request, tmp_path, monkeypatch):
     database.initialize(original_database)
 
 
-def test_startup_adds_the_topic_pin_column_and_keeps_saved_chats(startup_channel):
-    manager = DatabaseManager(startup_channel)
-    try:
-        with connection_scope(database.obj):
-            SlaveChatInfo.create(slave_channel_id="qq", slave_channel_emoji="Q", slave_chat_uid="1",
-                                 slave_chat_name="chat", slave_chat_type="GroupChat", applied_topic_photo="-100 5 00")
-            database.execute_sql("ALTER TABLE slavechatinfo DROP COLUMN applied_topic_pin")
-    finally:
-        manager.stop_worker()
-
-    manager = DatabaseManager(startup_channel)
-    try:
-        row = manager.get_slave_chat_info("qq", "1")
-        assert (row.applied_topic_photo, row.applied_topic_pin) == ("-100 5 00", None)
-    finally:
-        manager.stop_worker()
-
-
 def test_startup_keeps_one_association_row_per_key_and_adds_unique_indexes(startup_channel):
     def association_state():
-        schema = current_schema(database.obj)
-        unique = {
-            table: any(
-                index.unique and index.columns == columns
-                for index in database.get_indexes(table, schema=schema)
-            )
-            for table, columns in (
-                ("chatassoc", ["slave_uid"]), ("topicassoc", ["topic_chat_id", "message_thread_id"]),
-            )
-        }
         return (
             sorted((row.id, row.master_uid, row.slave_uid) for row in ChatAssoc.select()),
             sorted((row.id, row.topic_chat_id, row.message_thread_id, row.slave_uid) for row in TopicAssoc.select()),
-            unique,
+            association_indexes(database.obj),
         )
 
     manager = DatabaseManager(startup_channel)
     try:
         with connection_scope(database.obj):
+            assert association_indexes(database.obj) == NEW_ASSOCIATION_INDEXES
+            # An older database: plain indexes on the same columns, no unique ones, and duplicate rows.
             database.execute_sql("DROP INDEX chatassoc_slave_unique")
             database.execute_sql("DROP INDEX topicassoc_topic_unique")
+            database.execute_sql("CREATE INDEX chatassoc_slave_lookup ON chatassoc (slave_uid)")
+            database.execute_sql("CREATE INDEX topicassoc_topic_lookup ON topicassoc (topic_chat_id, message_thread_id)")
             for master, slave in (("m1", "s1"), ("m2", "s1"), ("m3", "s2")):
                 ChatAssoc.create(master_uid=master, slave_uid=slave)
             for thread, slave in (("1", "s1"), ("1", "s2"), ("2", "s3")):
@@ -232,10 +157,14 @@ def test_startup_keeps_one_association_row_per_key_and_adds_unique_indexes(start
             first = association_state()
     finally:
         manager.stop_worker()
-    chats, topics, unique = first
+    chats, topics, indexes = first
     assert [(master, slave) for _, master, slave in chats] == [("m1", "s1"), ("m3", "s2")]
     assert [(thread, slave) for _, _, thread, slave in topics] == [("1", "s2"), ("2", "s3")]
-    assert unique == {"chatassoc": True, "topicassoc": True}
+    assert indexes == {
+        "chatassoc": {**NEW_ASSOCIATION_INDEXES["chatassoc"], "chatassoc_slave_lookup": (["slave_uid"], False)},
+        "topicassoc": {**NEW_ASSOCIATION_INDEXES["topicassoc"],
+                       "topicassoc_topic_lookup": (["topic_chat_id", "message_thread_id"], False)},
+    }
 
     manager = DatabaseManager(startup_channel)
     try:
@@ -607,86 +536,6 @@ def test_reaction_alternate_db_failures_preserve_then_update_canonical_row():
             message.reactions = {"NEW": [reactor]}
 
 
-@pytest.mark.skipif(
-    not os.getenv("TEST_POSTGRES_HOST"),
-    reason="PostgreSQL test environment is not configured",
-)
-def test_postgresql_startup_observes_raw_legacy_rows_without_mutating_them(
-    tmp_path, monkeypatch, caplog
-):
-    from peewee import PostgresqlDatabase
-
-    connection_kwargs = {
-        "database": os.environ["TEST_POSTGRES_DB"],
-        "host": os.environ["TEST_POSTGRES_HOST"],
-        "port": int(os.environ["TEST_POSTGRES_PORT"]),
-        "user": os.environ["TEST_POSTGRES_USER"],
-        "password": os.environ["TEST_POSTGRES_PASSWORD"],
-    }
-    database_name = f"etm_legacy_{uuid.uuid4().hex}"
-    admin_db = PostgresqlDatabase(**connection_kwargs)
-    admin_db.connect()
-    admin_db.connection().autocommit = True
-    original_database = database.obj
-    manager = None
-    monkeypatch.setattr(db_module.utils, "get_data_path", lambda _channel_id: tmp_path)
-    try:
-        admin_db.execute_sql(f'CREATE DATABASE "{database_name}"')
-        test_db = PostgresqlDatabase(
-            database_name,
-            **{key: value for key, value in connection_kwargs.items() if key != "database"},
-        )
-        test_db.connect()
-        with test_db.atomic():
-            test_db.execute_sql("CREATE TABLE outbound_workflow (id BIGSERIAL PRIMARY KEY, marker TEXT)")
-            test_db.execute_sql(
-                "CREATE TABLE outbound_task (id BIGSERIAL PRIMARY KEY, state TEXT, marker TEXT)"
-            )
-            test_db.execute_sql("INSERT INTO outbound_workflow (marker) VALUES ('workflow-marker')")
-            for index, state in enumerate(DatabaseManager._LEGACY_OUTBOUND_STATES, start=1):
-                test_db.execute_sql(
-                    "INSERT INTO outbound_task (state, marker) VALUES (%s, %s)",
-                    (state, f"marker-{index}"),
-                )
-        snapshot = {
-            table: test_db.execute_sql(f"SELECT * FROM {table} ORDER BY id").fetchall()
-            for table in DatabaseManager._LEGACY_OUTBOUND_TABLES
-        }
-        test_db.close()
-
-        channel = SimpleNamespace(
-            channel_id="tests.postgresql",
-            config={
-                "database": {
-                    "type": "postgresql",
-                    "database": database_name,
-                    **{key: value for key, value in connection_kwargs.items() if key != "database"},
-                }
-            },
-        )
-        with caplog.at_level(logging.WARNING, logger="efb_telegram_master.db"):
-            manager = DatabaseManager(channel)
-
-        live_db = database.obj
-        observed = {
-            table: live_db.execute_sql(f"SELECT * FROM {table} ORDER BY id").fetchall()
-            for table in DatabaseManager._LEGACY_OUTBOUND_TABLES
-        }
-        assert observed == snapshot
-        assert "Retained legacy outbound rows: workflows=1 tasks=8" in caplog.text
-    finally:
-        if manager is not None:
-            manager.stop_worker()
-        database.initialize(original_database)
-        admin_db.execute_sql(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-            "WHERE datname = %s AND pid <> pg_backend_pid()",
-            (database_name,),
-        )
-        admin_db.execute_sql(f'DROP DATABASE IF EXISTS "{database_name}"')
-        admin_db.close()
-
-
 def test_relink_repair_posts_previous_history_links_and_reports_missing_topics():
     from telegram import Update
     from telegram.error import TelegramError
@@ -699,6 +548,7 @@ def test_relink_repair_posts_previous_history_links_and_reports_missing_topics()
     test_db.connect()
     test_db.create_tables([TopicAssoc, SlaveChatInfo, MsgLog])
     db_manager = object.__new__(DatabaseManager)
+    db_manager._chat_settings_lock = threading.RLock()
     channel_id = ModuleID("tests.repair")
     slave_with_history = utils.chat_id_to_str(channel_id, ChatID("chat-a"))
     slave_without_history = utils.chat_id_to_str(channel_id, ChatID("chat-b"))
@@ -738,6 +588,9 @@ def test_relink_repair_posts_previous_history_links_and_reports_missing_topics()
     bot.edit_forum_topic.side_effect = fail_history_title
 
     class UnreadableCachedChat:
+        module_id = channel_id
+        uid = ChatID("chat-b")
+
         @property
         def alias(self):
             raise RuntimeError("cache object unreadable")

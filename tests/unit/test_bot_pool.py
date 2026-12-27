@@ -46,21 +46,6 @@ def test_successful_main_and_null_slave_do_not_change_affinity() -> None:
     assert pool.preferred_sender(None) is None
 
 
-def test_disabling_bot_removes_every_affinity_to_that_bot() -> None:
-    first = _bot(10)
-    second = _bot(20)
-    pool = _pool(first, second)
-    pool.record_successful_auxiliary_send("slave-a", 10)
-    pool.record_successful_auxiliary_send("slave-b", 10)
-    pool.record_successful_auxiliary_send("slave-c", 20)
-
-    pool.disable_bot(10)
-
-    assert pool.preferred_sender("slave-a") is None
-    assert pool.preferred_sender("slave-b") is None
-    assert pool.preferred_sender("slave-c") is second
-
-
 def test_confirmed_membership_failure_removes_only_matching_task_affinity() -> None:
     first = _bot(10)
     second = _bot(20)

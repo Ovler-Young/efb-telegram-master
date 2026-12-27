@@ -5,21 +5,13 @@ import pytest
 from ehforwarderbot import Message
 
 from efb_telegram_master.custom_emoji import BODY_EMOJI_VENDOR_KEY
-from efb_telegram_master.outbound import QueuedDeliveryResult, SenderSelection
 from efb_telegram_master.slave_message import SlaveMessageProcessor
 from tests.unit.test_author_emoji_header import (
     INCAPABLE_AUXILIARY,
-    MAIN,
     TAG,
-    FakeSender,
     author,  # noqa: F401  (fixture)
-    enqueue,
-    make_manager,
-    make_store,
-    sent_text,
     slave,  # noqa: F401  (fixture)
 )
-from tests.unit.test_custom_emoji import profile  # noqa: F401  (fixture)
 from tests.unit.test_live_aggregate import source
 from tests.unit.test_live_aggregate_runtime import complete, runtime  # noqa: F401  (fixture)
 from tests.unit.test_live_aggregate_source import processor as aggregation_processor
@@ -44,29 +36,6 @@ def test_listed_emoji_are_tagged_beside_mentions_and_bad_entries_stay_text(autho
 
     assert body_html(message) == (f"hi {TAG.format('5001', '😀')} &lt;b&gt; <code>@Bob</code> "
                                   f"{TAG.format('5002', '🐱')}")
-
-
-def test_single_send_falls_back_for_an_incapable_bot_and_when_cut(profile, tmp_path, author, make_queue):  # noqa: F811
-    manager = make_manager(tmp_path, make_store(profile), make_queue=make_queue)
-    message = Message(chat=author.chat, author=author, text="hi 🐱",
-                      vendor_specific={BODY_EMOJI_VENDOR_KEY: [(3, 4, "5001")]})
-    row, args, kwargs = enqueue(manager, body_html(message), "")
-    assert args[1] == f"hi {TAG.format('5001', '🐱')}"
-
-    for sender_bot_id, expected in ((MAIN.sender_bot_id, args[1]), (INCAPABLE_AUXILIARY, "hi 🐱")):
-        sender = FakeSender()
-        manager.execute_queued_call(row, args, kwargs, SenderSelection(sender, sender_bot_id))
-        assert sent_text(sender) == expected
-
-    long_message = Message(chat=author.chat, author=author, text="🐱" + "x" * 4096,
-                           vendor_specific={BODY_EMOJI_VENDOR_KEY: [(0, 1, "5001")]})
-    row, args, kwargs = enqueue(manager, body_html(long_message), "")
-    sender = FakeSender()
-    result = manager.execute_queued_call(row, args, kwargs, SenderSelection(sender, None))
-    assert isinstance(result, QueuedDeliveryResult)
-    assert "tg-emoji" not in sent_text(sender) and sent_text(sender).startswith("🐱x")
-    attachment = result.supplement.kwargs["document"].decode("utf-8")
-    assert "tg-emoji" not in attachment and "🐱x" in attachment
 
 
 def emoji_source(uid, text, name, emoji):
