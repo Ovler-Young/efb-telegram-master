@@ -311,34 +311,11 @@ class SlaveMessageProcessor(LocaleMixin):
 
     def _edit_media(self, msg: Message, old_msg_id: OldMsgID, get_media: Callable[..., InputMedia],
                     reply_markup: ReplyMarkup | None, edit_kwargs: dict, caption: str = ""):
-        """Replace the media of a sent message, with the caption if this fills in a missing picture.
-
-        A log row without a sender stands for the main bot, but some old rows lack the auxiliary bot
-        that sent the message. If the main bot cannot reach a message edited in place, the auxiliary
-        bots are tried; the one that can stays in ``edit_kwargs``.
-        """
-        def edit():
-            if self._is_picture_fill(msg):
-                return self._edit_fill(*old_msg_id, get_media, caption, reply_markup, edit_kwargs.get('_sender_bot_id'))
-            return self.bot.edit_message_media(chat_id=old_msg_id[0], message_id=old_msg_id[1], media=get_media(),
-                                               reply_markup=reply_markup, **edit_kwargs)
-
-        try:
-            return edit()
-        except telegram.error.BadRequest as e:
-            if (edit_kwargs or not (msg.vendor_specific or {}).get('_edit_in_place')
-                    or e.message not in self.NOT_OWN_MEDIA_ERRORS):
-                raise
-            for auxiliary in self.bot.bot_pool.bots if self.bot.bot_pool else ():
-                edit_kwargs['_sender_bot_id'] = str(auxiliary.bot_id)
-                try:
-                    return edit()
-                except RequiredSenderUnavailableError:
-                    continue
-                except telegram.error.BadRequest as refusal:
-                    if refusal.message not in self.NOT_OWN_MEDIA_ERRORS:
-                        raise
-            raise
+        """Replace the media of a sent message, with the caption if this fills in a missing picture."""
+        if self._is_picture_fill(msg):
+            return self._edit_fill(*old_msg_id, get_media, caption, reply_markup, edit_kwargs.get('_sender_bot_id'))
+        return self.bot.edit_message_media(chat_id=old_msg_id[0], message_id=old_msg_id[1], media=get_media(),
+                                           reply_markup=reply_markup, **edit_kwargs)
 
     def is_silent(self, msg: Message) -> Optional[bool]:
         """Determine if a message shall be sent silently.
