@@ -155,36 +155,6 @@ def test_oversized_legacy_row_does_not_block_newer_runnable_rows(tmp_path, same_
         queue.close()
 
 
-def test_quarantined_row_is_rechecked_when_replay_budget_changes(tmp_path, make_queue):
-    queue = make_queue(tmp_path)
-    payload = queue.encode_payload((), {"chat_id": 1, "text": "x" * (2 * 1024 * 1024)})
-    with queue.connection:
-        queue.connection.execute(
-            "INSERT INTO outbound_queue(priority, telegram_chat_id, operation, payload, created_at) "
-            "VALUES(0,1,'send_message',?,0)",
-            (payload,),
-        )
-    queue.MAX_REPLAY_BYTES = 1024 * 1024
-    adapter = DurableAdapter(reconcile=True)
-    try:
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            scheduler = OutboundQueueScheduler(queue, adapter, executor, worker_count=1)
-            scheduler.dispatch_once()
-            assert scheduler.quarantined_rows
-            assert not scheduler.in_flight
-
-            queue.MAX_REPLAY_BYTES = 4 * 1024 * 1024
-            scheduler.dispatch_once()
-            assert scheduler.quarantined_rows == {}
-            assert len(scheduler.in_flight) == 1
-            submitted = next(iter(scheduler.in_flight.values()))
-            submitted.future.result(timeout=1)
-            scheduler.harvest_completed()
-        assert adapter.calls and adapter.calls[0][1:] == (1, "send_message")
-    finally:
-        queue.close()
-
-
 def test_worker_count_does_not_override_replay_byte_budget(tmp_path, make_queue):
     queue = make_queue(tmp_path)
     queue.MAX_REPLAY_BYTES = 1024

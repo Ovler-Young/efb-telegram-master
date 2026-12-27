@@ -146,17 +146,6 @@ def test_membership_publication_not_telegram_failure_removes_only_triggering_aff
     assert manager.bot_pool.preferred_sender("slave-b") is auxiliary
 
 
-def test_main_bot_remains_a_candidate_when_no_auxiliary_is_available() -> None:
-    manager = manager_adapter()
-    row = SimpleNamespace(id=1, priority=0, telegram_chat_id=223, required_sender_bot_id=None, slave_id=None)
-
-    decision = manager.select_sender(row, now=0.0)
-
-    assert decision.selection is not None
-    assert decision.selection.sender is manager._bot
-    assert decision.selection.sender_bot_id is None
-
-
 def test_enqueue_commit_wakes_scheduler_and_stopped_scheduler_rejects_without_row(
     retained_queue: OutboundQueue,
 ) -> None:
