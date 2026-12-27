@@ -26,7 +26,7 @@ from efb_telegram_master.db import MsgLog
 from efb_telegram_master.live_aggregate import LiveTextAggregation
 from efb_telegram_master.msg_type import TGMsgType
 from efb_telegram_master.outbound import (
-    MissingQueuedExternalMediaError, OutboundQueueScheduler, QueueRequest, RequiredSenderUnavailableError,
+    MissingQueuedExternalMediaError, OutboundQueueScheduler, QueueRequest,
 )
 from efb_telegram_master.qq_sticker import VENDOR_KEY
 from efb_telegram_master.queued_log import decode_aggregation
@@ -1128,59 +1128,43 @@ def test_fill_with_a_gif_of_one_frame_makes_the_text_a_photo(runtime, tmp_path, 
     assert MsgLog.get().media_type == shown
 
 
-@pytest.mark.parametrize("posted, caption", [
-    ("Alice: 01:00:00\na < b\n\nAlice: 01:00:01\n[message removed]",
-     "Alice: <code>01:00:00</code>\na &lt; b\n\nAlice: <code>01:00:01</code>\n[message removed]"),
-    ("Alice 1970-01-01 05:00:00:\na < b\n\nAlice 1970-01-01 05:00:01:\n[message removed]",
-     "Alice 1970-01-01 05:00:00:\na &lt; b\n\nAlice 1970-01-01 05:00:01:\n[message removed]"),
-])
-def test_fill_keeps_the_time_layout_a_merged_text_was_posted_with(runtime, posted, caption):
+def test_fill_keeps_what_a_merged_text_said_when_it_would_be_rendered_differently_now(runtime):
     manager = runtime
-    append(manager, "one", 5 * 3600, "a < b")
-    append(manager, "two", 5 * 3600 + 1, "recalled")
+    append(manager, "one", 1, "a < b")
     complete(manager)
-    assert manager.transport.calls[-1][2].startswith("Alice: <code>13:00:00</code>\na &lt; b")
     row = MsgLog.get()
     aggregate = row.aggregate
-    aggregate["confirmed_text"] = posted
-    aggregate["children"][1]["status"] = MemberStatus.REMOVED
-    aggregate["confirmed_ranges"][1].update(start=posted.index("\n\n") + 2, end=len(posted))
+    aggregate["confirmed_text"] = "Alice 08:00 AM:\na < b"
     row.pickle = pickle.dumps({"aggregate": aggregate})
     row.save()
     accept_media_edits(manager)
     fill(processor(manager), "one")
-    assert manager.transport.calls[-1][:3] == ("edit_message_media", -100, caption)
+    assert manager.transport.calls[-1][:3] == ("edit_message_media", -100, "Alice 08:00 AM:\na &lt; b")
 
 
-def test_fill_of_a_single_text_finds_its_bot_and_keeps_text_and_buttons(runtime):
+def test_fill_of_a_single_text_keeps_its_header_text_and_buttons(runtime):
     manager = runtime
     handler = processor(manager)
-    # The header the author has now; the text was posted without the emoji.
     header = AuthorEmojiHeader("👥 😀 Alice [Group]:", UserEmoji("5", "😀"), 2)
     handler.get_slave_msg_dest = lambda msg: (header, (-100, None))
     original = source("single", "saved <body>")
     original.commands = MessageCommands([MessageCommand("Retry", "retry")])
     receipt = Message(88, datetime.datetime.now(datetime.timezone.utc), Chat(-100, "supergroup"), text="saved")
-    manager.channel.db.add_or_update_message_log(original, receipt)
-    manager.bot_pool = SimpleNamespace(bots=[SimpleNamespace(bot_id=1), SimpleNamespace(bot_id=2)])
-    attempts = []
+    manager.channel.db.add_or_update_message_log(original, receipt, sender_bot_id="2")
+    edits = []
+    gif = Path(__file__).parent.parent / "mocks" / "animation_0.gif"
 
     def edit_message_media(media, _sender_bot_id=None, **kwargs):
         # Telegram shows a GIF as an animation only if its name says so.
-        assert media.media.filename == "picture.gif"
-        attempts.append((_sender_bot_id, media.caption, kwargs["reply_markup"].inline_keyboard[0][0].text))
-        if _sender_bot_id == "1":
-            raise RequiredSenderUnavailableError("required_sender_unavailable")
-        if _sender_bot_id is None:
-            raise BadRequest("Message to edit not found")
+        assert (media.media.filename, media.media.input_file_content) == ("picture.gif", gif.read_bytes())
+        edits.append((_sender_bot_id, media.caption, kwargs["reply_markup"].inline_keyboard[0][0].text))
         animation = Animation("gif-file", "gif-unique", 10, 10, 1, mime_type="video/mp4")
-        return SendReceipt(Message(88, receipt.date, receipt.chat, animation=animation), sender_bot_id="2")
+        return SendReceipt(Message(88, receipt.date, receipt.chat, animation=animation), sender_bot_id=_sender_bot_id)
 
     manager.edit_message_media = edit_message_media
-    gif = Path(__file__).parent.parent / "mocks" / "animation_0.gif"
     fill(handler, "single", MsgType.Animation, gif)
     fill(handler, "single", MsgType.Animation, gif)
-    assert attempts == [(sender, "👥 Alice [Group]:\nsaved &lt;body&gt;", "Retry") for sender in (None, "1", "2")]
+    assert edits == [("2", "👥 😀 Alice [Group]:\nsaved &lt;body&gt;", "Retry")]
     row = MsgLog.get()
     assert (row.msg_type, row.media_type, row.file_id, row.sender_bot_id, row.text) == (
         "Animation", "Animation", "gif-file", "2", "saved <body>")
@@ -1189,7 +1173,7 @@ def test_fill_of_a_single_text_finds_its_bot_and_keeps_text_and_buttons(runtime)
 
 
 def post(manager, uid, kind):
-    """Log a message that waits for its picture: a text, or a grey picture in its place."""
+    """Log a text that waits for its picture, or a picture that another one will replace."""
     message = source(uid, "[picture missing]" if kind == MsgType.Text else "")
     content = {"text": message.text}
     if kind == MsgType.Image:
@@ -1261,29 +1245,12 @@ def test_login_picture_refused_for_a_moment_changes_in_place(runtime):
     assert MsgLog.select().count() == 1 and not manager._outbound_queue.has_queued_calls()
 
 
-@pytest.mark.parametrize("kind, as_file, shown", [
-    (MsgType.Image, False, "Photo"), (MsgType.Image, True, "Document"), (MsgType.Animation, False, "Animation"),
-])
-def test_fill_of_a_picture_edits_its_file_and_its_header_in_one_call(runtime, kind, as_file, shown):
-    manager = runtime
-    handler = processor(manager)
-    manager.channel.flag.config["send_image_as_file"] = as_file
-    manager.send_chat_action = Mock(side_effect=TimedOut())  # must not cost the picture
-    post(manager, "one", MsgType.Image)
-    with queue_worker(manager, None):
-        fill(handler, "one", kind)
-    (call,) = manager.transport.calls
-    assert call[:2] == ("edit_message_media", -100) and call[2].startswith("Alice:\n")
-    row = MsgLog.get()
-    assert (row.msg_type, row.media_type, row.file_id) == (kind.name, shown, "new-file")
-
-
-@pytest.mark.parametrize("posted, error", [(MsgType.Text, RetryAfter(1000)), (MsgType.Image, TimedOut())])
-def test_fill_that_telegram_does_not_take_in_time_is_an_error_and_is_not_sent_later(runtime, posted, error):
+@pytest.mark.parametrize("error", [RetryAfter(1000), TimedOut()])
+def test_fill_that_telegram_does_not_take_in_time_is_an_error_and_is_not_sent_later(runtime, error):
     manager = runtime
     handler = processor(manager)
     manager.BLOCKING_SEND_TIMEOUT, manager.TRANSPORT_RETRY_SECONDS = 2, 1000
-    post(manager, "one", posted)
+    post(manager, "one", MsgType.Text)
     before = MsgLog.get()
     with queue_worker(manager, error), pytest.raises(PictureFillError):
         fill(handler, "one")
@@ -1296,7 +1263,7 @@ def test_fill_whose_wait_ends_while_it_is_sent_does_not_stop_other_messages(runt
     manager = runtime
     handler = processor(manager)
     manager.BLOCKING_SEND_TIMEOUT = 2
-    post(manager, "one", MsgType.Image)
+    post(manager, "one", MsgType.Text)
     wait_ended = threading.Event()
     with queue_worker(manager, None, BadRequest("Message is not modified: specified new message content")):
         edit = manager.transport.edit_message_media
@@ -1316,13 +1283,12 @@ def test_fill_whose_wait_ends_while_it_is_sent_does_not_stop_other_messages(runt
     assert MsgLog.get().media_type == "Photo"
 
 
-@pytest.mark.parametrize("posted", [MsgType.Text, MsgType.Image])
 @pytest.mark.parametrize("kind, shown", [(MsgType.Image, "Photo"), (MsgType.Animation, "Animation")])
-def test_fill_that_the_message_has_already_is_recorded_and_sends_nothing(runtime, posted, kind, shown):
+def test_fill_that_the_message_has_already_is_recorded_and_sends_nothing(runtime, kind, shown):
     manager = runtime
     handler = processor(manager)
     manager.TRANSPORT_RETRY_SECONDS = 0
-    post(manager, "one", posted)
+    post(manager, "one", MsgType.Text)
     gif = Path(__file__).parent.parent / "mocks" / "animation_0.gif"
     with queue_worker(manager, TimedOut(), BadRequest("Message is not modified: specified new message content")):
         fill(handler, "one", kind, gif)
@@ -1332,11 +1298,10 @@ def test_fill_that_the_message_has_already_is_recorded_and_sends_nothing(runtime
     assert MsgLog.select().count() == 1
 
 
-@pytest.mark.parametrize("posted", [MsgType.Text, MsgType.Image])
-def test_fill_goes_after_a_message_that_waits_for_the_chat(runtime, posted):
+def test_fill_goes_after_a_message_that_waits_for_the_chat(runtime):
     manager = runtime
     handler = processor(manager)
-    post(manager, "one", posted)
+    post(manager, "one", MsgType.Text)
     manager._enqueue_requests([QueueRequest("send_message", (), {"chat_id": -100, "text": "live"})])
     with queue_worker(manager, None, rows=2):
         fill(handler, "one")

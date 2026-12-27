@@ -7,7 +7,6 @@ import html
 import itertools
 import logging
 import os
-import re
 import threading
 import tempfile
 import time
@@ -97,9 +96,6 @@ class SlaveMessageProcessor(LocaleMixin):
     LOW_FILE_BYTES = 100_000_000
     """Files and videos from this size on are sent beside the other messages."""
     FORUM_CHAT_CACHE_TTL = 3600
-    NOT_OWN_MEDIA_ERRORS = ("Message to edit not found", "Message media can't be edited")
-    """Telegram's answers to a bot that edits the media of another bot's message: the second one is
-    given when the bot has seen the message, for example in a reply to it."""
     _NO_DB_CALLBACK = object()
     _database_log_target: ContextVar[Optional[OldMsgID]] = ContextVar("etm_database_log_target", default=None)
 
@@ -277,9 +273,6 @@ class SlaveMessageProcessor(LocaleMixin):
             return {'_sender_bot_id': _sender_bot_id}
         return {}
 
-    def _is_picture_fill(self, msg: Message) -> bool:
-        return bool(msg.edit_media and (msg.vendor_specific or {}).get(self.PICTURE_FILL_VENDOR_KEY))
-
     def _edit_fill(self, chat_id: int, message_id: int, get_media: Callable[..., InputMedia], caption: str,
                    reply_markup: ReplyMarkup | None, sender: str | None):
         """Put a missing picture and an HTML caption into a message with one edit.
@@ -308,14 +301,6 @@ class SlaveMessageProcessor(LocaleMixin):
                                                 telegram.Chat(chat_id, "supergroup"), **shown), sender)
         except Exception as e:
             raise PictureFillError(f"The picture is not in message {chat_id}.{message_id} yet: {e!r}") from e
-
-    def _edit_media(self, msg: Message, old_msg_id: OldMsgID, get_media: Callable[..., InputMedia],
-                    reply_markup: ReplyMarkup | None, edit_kwargs: dict, caption: str = ""):
-        """Replace the media of a sent message, with the caption if this fills in a missing picture."""
-        if self._is_picture_fill(msg):
-            return self._edit_fill(*old_msg_id, get_media, caption, reply_markup, edit_kwargs.get('_sender_bot_id'))
-        return self.bot.edit_message_media(chat_id=old_msg_id[0], message_id=old_msg_id[1], media=get_media(),
-                                           reply_markup=reply_markup, **edit_kwargs)
 
     def is_silent(self, msg: Message) -> Optional[bool]:
         """Determine if a message shall be sent silently.
@@ -700,11 +685,9 @@ class SlaveMessageProcessor(LocaleMixin):
         if aggregate:
             member = next(child for child in aggregate["children"] if member_identity(child) == identity)
             source = member_message(member)
-            if (source.type != MsgType.Text or message_part(source)
-                    or log.msg_type != MsgType.Text.name and not aggregate.get("caption")):
+            if source.type == MsgType.Text and (
+                    message_part(source) or log.msg_type != MsgType.Text.name and not aggregate.get("caption")):
                 return False
-        elif log.msg_type != MsgType.Text.name and not log.filled:
-            return False
 
         assert msg.file is not None and msg.path is not None
         try:
@@ -715,20 +698,13 @@ class SlaveMessageProcessor(LocaleMixin):
             reply_markup = None
             if aggregate:
                 live = self.bot.live_aggregation
-                # A message in the oldest layout, which had no formatting, matches neither time format.
-                caption = html.escape(aggregate["confirmed_text"])
-                for hour12 in (False, True):
-                    rendered = render_members(aggregate["children"], admin_id=live.admin_id,
-                                              display_timezone=live.display_timezone, confirmed=aggregate,
-                                              author_emoji=self.channel.custom_emoji.lookup, hour12=hour12)
-                    if rendered.text == aggregate["confirmed_text"]:
-                        # The renderer leaves the time beside an old removal marker without its monospace.
-                        caption = re.sub(r"(\d\d:\d\d:\d\d)(?=\n\[message removed])", r"<code>\1</code>", rendered.html)
-                        break
+                rendered = render_members(aggregate["children"], admin_id=live.admin_id,
+                                          display_timezone=live.display_timezone, confirmed=aggregate,
+                                          author_emoji=self.channel.custom_emoji.lookup)
+                # A message rendered by an earlier version may read differently now: keep what it says.
+                caption = (rendered.html if rendered.text == aggregate["confirmed_text"]
+                           else html.escape(aggregate["confirmed_text"]))
             else:
-                if isinstance(msg_template, AuthorEmojiHeader):
-                    # The texts to fill were posted before headers showed the author's emoji.
-                    msg_template = msg_template.replace(f"{msg_template.emoji.fallback} ", "", 1)
                 source = log.build_etm_msg(self.chat_manager, recur=False)
                 caption = self.bot._affix_queued_content(
                     self.html_substitutions(source, wechat_quote=self.flag("wechat_quote_reply")),
@@ -740,20 +716,10 @@ class SlaveMessageProcessor(LocaleMixin):
                 utils.TgChatMsgIDStr(log.master_msg_id_alt or log.master_msg_id))
             media_type = (InputMediaAnimation if self._is_moving(msg)
                           else InputMediaDocument if self._too_large_for_photo(msg) else InputMediaPhoto)
-            pool = self.bot.bot_pool
-            # The saved sender may be missing or wrong, and only the bot that sent a message can edit it.
-            senders = list(dict.fromkeys([log.sender_bot_id, None, *(str(bot.bot_id) for bot in (pool.bots if pool else ()))]))
-            for sender in senders:
-                msg.file.seek(0)
-                get_media = partial(media_type, self.process_file_obj(msg.file, msg.path, msg.filename),
-                                    filename=msg.filename)
-                try:
-                    sent = self._edit_fill(chat_id, message_id, get_media, caption, reply_markup, sender)
-                    break
-                except (RequiredSenderUnavailableError, telegram.error.BadRequest) as e:
-                    if sender == senders[-1] or (isinstance(e, telegram.error.BadRequest)
-                                                 and e.message not in self.NOT_OWN_MEDIA_ERRORS):
-                        raise
+            msg.file.seek(0)
+            get_media = partial(media_type, self.process_file_obj(msg.file, msg.path, msg.filename),
+                                filename=msg.filename)
+            sent = self._edit_fill(chat_id, message_id, get_media, caption, reply_markup, log.sender_bot_id)
         except (RequiredSenderUnavailableError, TelegramError) as e:
             self.logger.warning("[%s] Text message %s was not turned into its picture and stays as it is: %s",
                                 msg.uid, log.master_msg_id, e)
@@ -1359,8 +1325,7 @@ class SlaveMessageProcessor(LocaleMixin):
                             silent: bool = False,
                             on_db_complete: Optional[Callable[[], None]] = None) -> telegram.Message | None:
         assert msg.file or (old_msg_id and not msg.edit_media)  # An edit of the text alone needs no file.
-        if not self._is_picture_fill(msg):
-            self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_PHOTO, message_thread_id=thread_id)
+        self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_PHOTO, message_thread_id=thread_id)
         self.logger.debug("[%s] Message is of %s type; Path: %s; MIME: %s", msg.uid, msg.type, msg.path, msg.mime)
         if msg.path:
             self.logger.debug("[%s] Size of %s is %s.", msg.uid, msg.path, media_size(msg.path))
@@ -1400,15 +1365,13 @@ class SlaveMessageProcessor(LocaleMixin):
                 try:
                     edit_kwargs = self._get_edit_kwargs(msg)
                     if edit_media:
-                        def get_media(**caption) -> InputMedia:
-                            assert msg_file and msg.path
-                            msg_file.seek(0)
-                            file = self.process_file_obj(msg_file, msg.path, msg.filename)
-                            return InputMediaDocument(file, **caption) if send_as_file else InputMediaPhoto(file, **caption)
-
-                        res = self._edit_media(msg, old_msg_id, get_media, reply_markup, edit_kwargs,
-                                               self.bot._affix_queued_content(text, msg_template, reactions, "HTML"))
-                        if not text or self._is_picture_fill(msg):
+                        assert msg_file and msg.path
+                        msg_file.seek(0)
+                        file = self.process_file_obj(msg_file, msg.path, msg.filename)
+                        media = InputMediaDocument(file) if send_as_file else InputMediaPhoto(file)
+                        res = self.bot.edit_message_media(chat_id=old_msg_id[0], message_id=old_msg_id[1], media=media,
+                                                          reply_markup=reply_markup, **edit_kwargs)
+                        if not text:
                             return res
                     return self.bot.edit_message_caption(chat_id=old_msg_id[0], message_id=old_msg_id[1],
                                                          reply_markup=reply_markup,
@@ -1473,8 +1436,7 @@ class SlaveMessageProcessor(LocaleMixin):
                                 reply_markup: Optional[ReplyMarkup] = None,
                                 silent: Optional[bool] = None,
                                 on_db_complete: Optional[Callable[[], None]] = None) -> telegram.Message | None:
-        if not self._is_picture_fill(msg):
-            self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_PHOTO, message_thread_id=thread_id)
+        self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_PHOTO, message_thread_id=thread_id)
 
         self.logger.debug("[%s] Message is an Animation; Path: %s; MIME: %s", msg.uid, msg.path, msg.mime)
         if msg.path:
@@ -1512,14 +1474,12 @@ class SlaveMessageProcessor(LocaleMixin):
                 edit_kwargs = self._get_edit_kwargs(msg)
                 try:
                     if edit_media:
-                        def get_media(**caption) -> InputMedia:
-                            assert msg.file and msg.path
-                            msg.file.seek(0)
-                            return InputMediaAnimation(self.process_file_obj(msg.file, msg.path, msg.filename), **caption)
-
-                        res = self._edit_media(msg, old_msg_id, get_media, reply_markup, edit_kwargs,
-                                               self.bot._affix_queued_content(text, msg_template, reactions, "HTML"))
-                        if not (text or msg_template or reactions) or self._is_picture_fill(msg):
+                        assert msg.file and msg.path
+                        msg.file.seek(0)
+                        media = InputMediaAnimation(self.process_file_obj(msg.file, msg.path, msg.filename))
+                        res = self.bot.edit_message_media(chat_id=old_msg_id[0], message_id=old_msg_id[1], media=media,
+                                                          reply_markup=reply_markup, **edit_kwargs)
+                        if not (text or msg_template or reactions):
                             return res
                     return self.bot.edit_message_caption(chat_id=old_msg_id[0], message_id=old_msg_id[1],
                                                          prefix=msg_template, suffix=reactions,
@@ -1664,8 +1624,7 @@ class SlaveMessageProcessor(LocaleMixin):
                            reply_markup: Optional[ReplyMarkup] = None,
                            silent: bool = False,
                            on_db_complete: Optional[Callable[[], None]] = None) -> telegram.Message:
-        if not self._is_picture_fill(msg):
-            self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_DOCUMENT, message_thread_id=thread_id)
+        self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_DOCUMENT, message_thread_id=thread_id)
 
         if msg.filename is None and msg.path is not None:
             file_name = os.path.basename(msg.path)
@@ -1710,10 +1669,6 @@ class SlaveMessageProcessor(LocaleMixin):
                 if edit_media:
                     assert msg.file is not None and msg.path is not None
                     file = self.process_file_obj(msg.file, msg.path, msg.filename)
-                    if self._is_picture_fill(msg):
-                        return self._edit_fill(*old_msg_id, partial(InputMediaDocument, file),
-                                               self.bot._affix_queued_content(text, msg_template, reactions, "HTML"),
-                                               reply_markup, edit_kwargs.get('_sender_bot_id'))
                     res = self.bot.edit_message_media(chat_id=old_msg_id[0], message_id=old_msg_id[1],
                                                       media=InputMediaDocument(file), **edit_kwargs)
                     if not text:

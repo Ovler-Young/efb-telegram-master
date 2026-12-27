@@ -385,6 +385,25 @@ def test_a_name_that_came_twice_is_still_edited_and_gets_its_picture(stickers, a
     assert finish(stickers) == ["send_message", "edit_message_text", "edit_message_media"]
 
 
+@pytest.mark.parametrize("aggregation", [True, False])
+@pytest.mark.parametrize("as_sticker", [True, False])
+def test_a_shown_sticker_that_came_again_as_a_name_stays_as_it_is_when_its_picture_is_found(
+        stickers, as_sticker, aggregation):  # noqa: F811
+    manager = stickers.manager
+    manager.channel.flag.config["text_aggregation"] = aggregation
+    manager.channel.shop_sticker_packs = SimpleNamespace(request=lambda series: None)
+    accept_media_edits(manager)
+    send_picture(manager, stickers.handler, "sticker", vendor_specific={
+        qq_sticker.VENDOR_KEY: as_sticker, VENDOR_KEY: {"series": "12", "sticker": "12b"}})
+    send_text(stickers, "after")  # joins the caption if the sticker is shown as a photo
+    calls = finish(stickers)
+    shown = [row.__data__ for row in MsgLog.select()]
+    assert len(shown) == (1 if aggregation and not as_sticker else 2)
+    send_name(stickers, "sticker", qq_image_url="https://example.com/raw300.gif")
+    fill(stickers.handler, "sticker")
+    assert finish(stickers) == calls and [row.__data__ for row in MsgLog.select()] == shown
+
+
 @pytest.mark.parametrize("author", ["self", "other"])
 def test_a_sticker_with_the_id_of_an_older_private_message_is_sent(stickers, author):  # noqa: F811
     def private(message):
