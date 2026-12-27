@@ -21,7 +21,7 @@ When a slave channel sets `msg.vendor_specific["blueset.telegram.source_time"]`
 to the Unix time a message was first sent, the chat shows that date and time
 (`2026-12-16 17:37:51`) instead of the arrival time, also in the header of media
 and on a button of its own under a sticker, while `msglog.time` stays the
-delivery time.
+delivery time. Telegram delivers such a message without a sound.
 
 `source_revision` starts at 1 and grows with every new version of the source.
 A newer revision always wins over an older one; an older snapshot confirmed
