@@ -12,7 +12,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 import telegram.error
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, User
+from telegram.ext import _jobqueue
 from prometheus_client import generate_latest
 
 from efb_telegram_master.bot_manager import (
@@ -28,6 +29,7 @@ from efb_telegram_master.outbound import (
 
 
 from efb_telegram_master.message import ETMMsg
+from efb_telegram_master.utils import ExperimentalFlagsManager
 from tests.unit.test_live_aggregate import bare_manager
 from tests.unit.test_restart_memory import message_with_group
 
@@ -253,6 +255,32 @@ def test_queued_document_filename_precedence(tmp_path, kind, expected_filename, 
         actual_filename = delivered.filename if isinstance(delivered, InputFile) else delivered.name
         assert actual_filename == expected_filename
         assert decoded_kwargs.get("filename") == ("explicit.bin" if kind == "explicit" else None)
+
+
+def test_start_with_an_old_apscheduler_after_a_channel_that_ran_a_loop(tmp_path, monkeypatch):
+    """PTB makes a job queue wherever APScheduler is installed, which fails with a version older than PTB asks for."""
+    def scheduler_3_6_3(**_config):
+        asyncio.get_event_loop()
+        raise TypeError("Only timezones from the pytz library are supported")
+
+    async def get_me(_bot):
+        return User(1, "bot", is_bot=True, username="bot")
+
+    monkeypatch.setattr(_jobqueue, "APS_AVAILABLE", True)
+    if not hasattr(_jobqueue, "AsyncIOScheduler"):  # APScheduler is not installed.
+        monkeypatch.setattr(_jobqueue, "AsyncIOExecutor", Mock(), raising=False)
+        monkeypatch.setattr(_jobqueue, "AsyncIOScheduler", scheduler_3_6_3, raising=False)
+    monkeypatch.setattr(telegram.Bot, "get_me", get_me)
+    monkeypatch.setattr(AsyncTelegramRuntime, "call", lambda _runtime, coroutine: asyncio.run(coroutine))
+    channel = SimpleNamespace(config={"token": "1:token", "admins": [1]}, update_locale=Mock(),
+                              db=SimpleNamespace(_base_path=tmp_path, set_metrics=Mock()))
+    channel.flag = ExperimentalFlagsManager(channel)
+
+    asyncio.run(asyncio.sleep(0))  # It leaves the main thread without an event loop.
+    manager = TelegramBotManager(channel)
+
+    manager._outbound_queue.close()
+    assert manager.me.username == "bot"
 
 
 def test_build_bot_passes_local_mode_when_enabled():
