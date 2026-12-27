@@ -87,6 +87,7 @@ class TelegramChannel(MasterChannel):
     timeout_count = 0
     last_poll_confliction_time = 0.0
     CONFLICTION_TIMEOUT = 60  # seconds since last confliction warnings received
+    START_WAIT = 30  # seconds that a slave's message waits at most for the bot manager to start
 
     # Constants
     config: dict
@@ -753,12 +754,14 @@ class TelegramChannel(MasterChannel):
         )
 
     def send_message(self, msg: EFBMessage) -> EFBMessage:
+        self.bot_manager.started.wait(self.START_WAIT)
         if self._is_stopping():
             self.logger.debug("Dropping slave message during Telegram Master shutdown: %s", msg)
             return msg
         return self.slave_messages.send_message(msg)
 
     def send_status(self, status: Status):
+        self.bot_manager.started.wait(self.START_WAIT)
         if self._is_stopping():
             self.logger.debug("Dropping slave status during Telegram Master shutdown: %s", status)
             return None

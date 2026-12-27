@@ -1,3 +1,4 @@
+import asyncio
 from io import BytesIO
 import os
 import tempfile
@@ -18,11 +19,12 @@ from ehforwarderbot.constants import MsgType
 from ehforwarderbot.chat import ChatMember
 from ehforwarderbot.types import MessageID, ReactionName
 from efb_telegram_master import TelegramChannel
+from efb_telegram_master.bot_manager import AsyncTelegramRuntime
 from efb_telegram_master.constants import Emoji
 from efb_telegram_master.outbound import RequiredSenderUnavailableError
 from efb_telegram_master.qq_sticker import VENDOR_KEY
 from efb_telegram_master.slave_message import SlaveMessageProcessor
-from tests.unit.test_live_aggregate import idle_live_aggregation
+from tests.unit.test_live_aggregate import bare_manager, idle_live_aggregation
 
 
 def test_slave_message_reaction_footer(slave):
@@ -169,7 +171,8 @@ def build_stopping_channel() -> TelegramChannel:
     channel = TelegramChannel.__new__(TelegramChannel)
     channel.logger = Mock()
     channel.slave_messages = Mock()
-    channel.bot_manager = SimpleNamespace(_stopping=False)
+    channel.bot_manager = SimpleNamespace(_stopping=False, started=threading.Event())
+    channel.bot_manager.started.set()
     channel._stop_polling_called = True
     return channel
 
@@ -204,6 +207,40 @@ def test_channel_drops_slave_message_after_bot_manager_shutdown_starts():
 
     assert result is message
     channel.slave_messages.send_message.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["send_message", "send_status"])
+async def test_what_a_slave_sends_before_the_start_survives_the_change_of_loop(method):
+    channel = build_stopping_channel()
+    channel._stop_polling_called = False
+    channel.bot_manager = manager = bare_manager()
+    manager.started = threading.Event()
+    manager.bot_pool = None
+    manager._shutdown_complete_event = threading.Event()
+    manager._send_worker_stop = threading.Event()
+    manager._send_worker_stop.set()  # no send worker is needed here
+    manager._runtime = AsyncTelegramRuntime(Mock())
+    manager._runtime._ensure_background_loop()
+    # Like the typing action, the first request that a message makes.
+    setattr(channel.slave_messages, method, lambda _: manager._runtime.call(asyncio.sleep(0.3, "sent")))
+
+    sending = asyncio.create_task(asyncio.to_thread(getattr(channel, method), SimpleNamespace()))
+    await asyncio.sleep(0.1)
+    await manager._post_init(SimpleNamespace())
+
+    assert await sending == "sent"
+
+
+def test_slave_message_goes_on_when_the_start_outlasts_the_limit(monkeypatch):
+    monkeypatch.setattr(TelegramChannel, "START_WAIT", 0.01)
+    channel = build_stopping_channel()
+    channel._stop_polling_called = False
+    channel.bot_manager.started.clear()
+    message = SimpleNamespace()
+
+    channel.send_message(message)
+
+    channel.slave_messages.send_message.assert_called_once_with(message)
 
 
 def test_make_send_kwargs_use_slave_target_for_new_message():

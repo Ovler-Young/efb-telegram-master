@@ -485,6 +485,8 @@ class TelegramBotManager(LocaleMixin):
         config = self.channel.config
         self._transfer_min_mbps = parse_transfer_min_mbps(config.get("transfer_min_mbps"))
         self._stopping = threading.Event()
+        # Set by _post_init: the change to the final loop there cancels the calls that run on the first one.
+        self.started = threading.Event()
 
         req_kwargs = {
             'read_timeout': 15.0,
@@ -701,6 +703,7 @@ class TelegramBotManager(LocaleMixin):
             )
             self._send_worker_thread.start()
         self._shutdown_complete_event.clear()
+        self.started.set()
 
 
     async def _post_shutdown(self, application: Application):
