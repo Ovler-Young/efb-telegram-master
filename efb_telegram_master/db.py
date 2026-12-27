@@ -229,11 +229,6 @@ class MsgLog(BaseModel):
     def source_member(self) -> Optional[SourceMember]:
         return self._misc().get("source_member")
 
-    @property
-    def filled(self) -> bool:
-        """Whether this was a text message until its missing picture was put into it."""
-        return self._misc().get("filled", False)
-
     def build_source_member(self, member: SourceMember, chat_manager: ChatObjectCacheManager) -> ETMMsg:
         """Restore a selected real source without treating the container as a source."""
         def restore_chat(identity):
@@ -1216,7 +1211,7 @@ class DatabaseManager:
         with database.atomic(*(() if isinstance(database.obj, PostgresqlDatabase) else ("IMMEDIATE",))):
             row = self._locked_message_log(master_msg_id)
             assert row is not None
-            misc = {**row._misc(), "filled": True}
+            misc = dict(row._misc())
             misc.pop("file_bot_id", None)
             if row.aggregate:
                 misc["aggregate"] = {**row.aggregate, "caption": True, "revision": row.aggregate["revision"] + 1}
