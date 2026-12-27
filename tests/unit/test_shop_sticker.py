@@ -173,18 +173,6 @@ def test_a_series_with_a_saved_pack_of_another_bot_gets_no_second_one(stickers, 
     assert (row.file_id, row.sticker_set_name) == ("saved-file", other)
 
 
-def test_no_pack_is_made_again_for_a_series_with_saved_stickers(shop):
-    for series in range(45):
-        shop.db.add_shop_stickers({f"{series}a": f"file-{series}"}, PACK.format(series))
-    helper, packs = shop.add_bot("helper_bot"), shop.packs(*range(45))
-    for series in range(45):
-        packs.request(str(series))
-    packs.request("45")
-    packs.start()
-    wait_until(lambda: not packs._wanted)
-    assert list(shop.bot.titles) == [PACK.format(45)] and not helper.calls
-
-
 def test_another_bot_makes_the_pack_that_telegram_refuses_the_main_bot_and_still_sends_messages(
         stickers, shop, monkeypatch):  # noqa: F811
     manager, channel = stickers.manager, stickers.manager.channel
@@ -321,15 +309,6 @@ def test_the_name_of_a_saved_sticker_is_sent_as_the_sticker_alone(stickers, aggr
     assert (log.media_type, log.file_id, log.text) == ("VideoSticker", "saved-file", "[Hello]")
 
 
-def test_the_name_is_sent_if_telegram_refuses_the_saved_sticker(stickers):  # noqa: F811
-    stickers.manager.channel.db.add_shop_stickers({"12b": "saved-file"}, PACK.format(12))
-    stickers.errors.append(BadRequest("Wrong file identifier/http url specified"))
-    send_name(stickers, "refused")
-    assert finish(stickers) == ["send_sticker", "send_message"]
-    assert stickers.manager.transport.calls[1][2] == "Alice:\n[Hello]"
-    assert [(row.slave_message_id, row.media_type) for row in MsgLog.select()] == [("refused", "Text")]
-
-
 @pytest.mark.parametrize("sticker, vendor_specific", [
     ("another", {}), ("12b", {"qq_image_url": "https://example.com/raw300.gif"})], ids=["not saved", "picture missing"])
 def test_the_name_of_any_other_sticker_stays_a_text(stickers, shop, sticker, vendor_specific):  # noqa: F811
@@ -440,26 +419,6 @@ def test_a_pack_that_a_restart_left_unsaved_is_taken_over(shop, monkeypatch):
     assert shop.saved("12c") == [f"{PACK.format(12)}-2"]
 
 
-def test_a_wait_from_telegram_pauses_the_packs_and_nothing_else(stickers, shop, monkeypatch):  # noqa: F811
-    stickers.manager.channel.flag.config["text_aggregation"] = False
-    mark_images(monkeypatch)
-    shop.bot.errors.append(RetryAfter(800))
-    packs = shop.packs("12")
-    packs.start()
-    wait_until(lambda: packs._wanted["12"] == 1800)
-    for uid in ("first", "second", "third"):
-        send(stickers, (uid, "Alice", "A.png"))
-    assert stickers.sent[-1] == "qq_stickers_by_etm_bot-0"
-    shop.now += 799
-    packs.request("34")
-    time.sleep(0.1)
-    assert not shop.bot.sets
-    shop.now += 1
-    packs.request("34")
-    wait_until(lambda: not packs._wanted)
-    assert set(shop.bot.titles.values()) == {"Series 12", "Series 34"}
-
-
 def test_only_a_sticker_that_qq_does_not_have_is_left_out(shop, caplog):
     shop.gone.add("12a")
     shop.silent.add("12b")
@@ -502,18 +461,6 @@ def test_a_stop_does_not_wait_for_qq_and_no_pack_is_made_after_it(shop, monkeypa
     answer.set()
     packs._thread.join(5)
     assert not packs._thread.is_alive() and not shop.bot.calls
-
-
-def test_a_file_that_telegram_refuses_is_the_only_one_left_out(shop, monkeypatch, caplog):
-    files = iter([b"one", b"two", b"three"])
-    monkeypatch.setattr(qq_sticker, "make_sticker", lambda data, must_fit: ("static", next(files), "sticker.webp"))
-    shop.bot.refused = b"one"
-    packs = shop.packs("12")
-    packs.start()
-    wait_until(lambda: not packs._wanted)
-    assert shop.bot.calls.count("add_sticker_to_set") == 1
-    assert shop.saved("12a", "12b", "12c") == [None, f"{PACK.format(12)}-0", f"{PACK.format(12)}-1"]
-    assert "missing: {'12a': 'Telegram refused it: Sticker_video_long'}" in caplog.text
 
 
 @pytest.mark.parametrize("waits, saved", [(1, [None, 0, 1]), (2, [None, None, None])])

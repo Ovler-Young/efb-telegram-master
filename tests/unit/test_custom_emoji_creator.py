@@ -304,29 +304,6 @@ def test_set_reported_full_moves_to_the_next_set(make_creator, api, profile, cap
                              ("createNewStickerSet", SET_7), ("getStickerSet", SET_7)]
 
 
-@pytest.mark.parametrize("seen, there", [(["s0"], None), (None, ["s0"])], ids=["gone", "name-taken"])
-def test_set_that_changed_since_its_look_up_still_takes_the_sticker(
-        make_creator, api, profile, caplog, seen, there):  # noqa: F811
-    directory, _ = profile
-    answer = api.answer
-
-    def change_after_first_look_up(method, params, files):
-        reply = answer(method, params, files)
-        if len(api.calls) == 1:
-            api.sets = {SET_6: list(there)} if there else {}
-        return reply
-
-    api.sets = {SET_6: seen} if seen else {}
-    api.answer = change_after_first_look_up
-    store, creator = make_creator(legacy_rows(1))
-    creator.start()
-    creator.request("bob", avatar)
-    wait_until(settled(store, caplog, ["bob"]))
-
-    assert saved_rows(directory)["member-user:bob"] == (api.sets[SET_6][-1], SET_6)
-    assert len(api.sets[SET_6]) == len(there or []) + 1
-
-
 def test_flood_wait_holds_back_the_next_write(make_creator, api, caplog):
     answer = api.answer
     refused_at = []

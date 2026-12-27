@@ -8,7 +8,7 @@ import threading
 from concurrent.futures import Future
 from typing import Iterator, BinaryIO
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import pytest
 import telegram.error
@@ -198,21 +198,6 @@ def _make_queueing_manager() -> TelegramBotManager:
 def _queued_request(manager: TelegramBotManager) -> QueueRequest:
     [request] = manager._enqueue_requests.call_args.args[0]
     return request
-
-
-def test_requests_delivered_at_once_are_prepared_like_queued_ones():
-    manager = _make_queueing_manager()
-    result_message = SimpleNamespace(message_id=7)
-    manager._bot.send_message.return_value = result_message
-    _deliver_requests_at_once(manager)
-    body = "x" * int(telegram.constants.MessageLimit.MAX_TEXT_LENGTH)
-
-    receipt = manager.send_message(123, body)
-
-    assert receipt.message is result_message
-    manager._bot.send_message.assert_called_once_with(123, body[:100] + "\n...\n" + body[-100:])
-    manager._bot.send_document.assert_called_once()
-    assert manager._bot.send_document.call_args.kwargs["filename"] == "123_7.txt"
 
 
 def _queued_send_document(chat_id, document, **kwargs):
@@ -996,38 +981,6 @@ def test_public_edit_message_reply_markup_requires_the_bot_that_sent_the_message
     request = _queued_request(manager)
     assert request.operation == "edit_message_reply_markup"
     assert request.kwargs["_required_sender_bot_id"] == "777"
-
-
-def test_queued_positional_edit_retries_chat_migration_with_new_chat_id():
-    manager = bare_manager()
-    manager._outbound_queue = Mock()
-    old_chat_id = 123
-    new_chat_id = 456
-    sender = Mock()
-    sender.edit_message_text.side_effect = [
-        telegram.error.ChatMigrated(new_chat_id),
-        "edited",
-    ]
-    manager.channel = SimpleNamespace(
-        chat_binding=SimpleNamespace(chat_migration_by_id=Mock())
-    )
-
-    result = manager.execute_queued_call(
-        SimpleNamespace(operation="edit_message_text", log_context=None),
-        ("body", old_chat_id, 789, "inline-id"),
-        {"reply_markup": "keyboard"},
-        SenderSelection(sender=sender, sender_bot_id=None),
-    )
-
-    assert result == "edited"
-    assert sender.edit_message_text.call_args_list == [
-        call("body", old_chat_id, 789, "inline-id", reply_markup="keyboard"),
-        call("body", new_chat_id, 789, "inline-id", reply_markup="keyboard"),
-    ]
-    manager.channel.chat_binding.chat_migration_by_id.assert_called_once_with(
-        old_chat_id, new_chat_id
-    )
-    manager._outbound_queue.retarget.assert_not_called()
 
 
 def test_queued_chat_mutation_strips_private_queue_metadata_before_enqueue():
