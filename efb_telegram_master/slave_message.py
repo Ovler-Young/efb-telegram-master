@@ -363,7 +363,7 @@ class SlaveMessageProcessor(LocaleMixin):
             elif muted_on_slave == 'mute':
                 self.logger.debug("[%s] Message is muted due to slave channel settings.", xid)
                 return None
-        return False
+        return self._source_time(msg) is not None  # A message delivered late makes no sound.
 
     def send_message(self, msg: Message) -> Message:
         """

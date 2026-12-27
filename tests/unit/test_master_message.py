@@ -3,6 +3,7 @@ import datetime
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
 import pytest
@@ -17,6 +18,7 @@ from efb_telegram_master.bot_manager import AsyncTelegramRuntime
 from efb_telegram_master.master_message import MasterMessageProcessor
 from efb_telegram_master.message import ETMMsg
 from efb_telegram_master.msg_type import TGMsgType
+from efb_telegram_master.outbound import QueueRequest, WorkerSlots
 from efb_telegram_master.utils import chat_id_to_str
 from tests.unit.test_live_aggregate_members import handler  # noqa: F401
 from tests.unit.test_live_aggregate_runtime import runtime  # noqa: F401
@@ -140,6 +142,44 @@ def test_stop_hands_waiting_messages_on_while_replies_still_go_out(polling, monk
     (operation, chat, text, _), = manager.transport.calls
     assert (operation, chat) == ("send_message", -100) and "refused" in text
     assert polling._is_stopping()
+
+
+def test_stop_lets_a_large_file_finish_while_messages_still_go_out(polling, monkeypatch, make_queue, tmp_path):
+    manager, uploading, uploaded = polling.bot_manager, threading.Event(), threading.Event()
+    scheduler = manager._outbound_scheduler
+    manager._send_executor = scheduler.executor = ThreadPoolExecutor(2)
+    scheduler.slots = WorkerSlots(2)
+    monkeypatch.setattr(manager, "SHUTDOWN_DRAIN_TIMEOUT", 0.1)
+
+    def send_document(chat_id, document):
+        uploading.set()
+        assert uploaded.wait(10)
+        return Message(1, datetime.datetime.now().astimezone(), Chat(chat_id, "supergroup"))
+
+    def enqueue(operation, chat, content):
+        manager._outbound_queue.enqueue_many(
+            [QueueRequest(operation, (chat, content), {})], lambda name: getattr(manager.transport, name))
+        scheduler.wake_event.set()
+
+    monkeypatch.setattr(manager.transport, "send_document", send_document, raising=False)
+    enqueue("send_document", -1, b"large file")
+    polling.poll()
+    assert uploading.wait(10)
+    stop = threading.Thread(target=polling.stop_polling)
+    stop.start()
+    while not scheduler.finishing:
+        time.sleep(0.01)
+    enqueue("send_document", -2, b"another large file")
+    enqueue("send_message", -3, "text")
+    stop.join(0.5)  # longer than the drain at the end of the stop
+    assert not polling._is_stopping(), "a message from a slave would be dropped"
+    assert [call[:3] for call in manager.transport.calls] == [("send_message", -3, "text")]
+    uploaded.set()
+    stop.join(10)
+
+    assert polling._is_stopping()
+    assert make_queue(tmp_path).connection.execute(
+        "SELECT telegram_chat_id, delivery_hold FROM outbound_queue").fetchall() == [(-2, None)]
 
 
 def test_stop_does_not_wait_for_a_slave_that_hangs(polling, monkeypatch, caplog):

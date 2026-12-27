@@ -3,11 +3,15 @@
 import datetime
 import re
 
+import pytest
+from ehforwarderbot.chat import ChatNotificationState
+
 from efb_telegram_master.custom_emoji import AuthorEmojiHeader, UserEmoji
 from efb_telegram_master.db import MsgLog
 from tests.unit.test_live_aggregate import source
 from tests.unit.test_live_aggregate_runtime import complete, runtime  # noqa: F401
-from tests.unit.test_live_aggregate_source import processor, send_images
+from tests.unit.test_live_aggregate_source import drain, processor, send_images
+from tests.unit.test_message_parts import send as send_parts
 from tests.unit.test_qq_sticker import mark_images, stickers  # noqa: F401
 
 SENT = 1797413871  # 2026-12-16 17:37:51 in the default display time zone
@@ -30,8 +34,9 @@ def dated_processor(manager, times):
     return handler
 
 
-def send_text(handler, uid):
+def send_text(handler, uid, notification=ChatNotificationState.ALL):
     message = source(uid, f"text {uid}")
+    message.chat.notification = notification
     message.chat.members.append(message.author)
     handler.send_message(message)
 
@@ -88,3 +93,22 @@ def test_a_dated_header_keeps_the_author_custom_emoji(runtime):  # noqa: F811
     complete(runtime)
     assert runtime.transport.calls[0][2] == (
         f'<tg-emoji emoji-id="5001">🙂</tg-emoji> Alice: {FIRST}\ntext one')
+
+
+@pytest.mark.parametrize("late", [True, False])
+def test_only_a_late_message_makes_no_sound_and_a_muted_chat_gets_neither(runtime, late):  # noqa: F811
+    uids = ("alone", "one", "two", "parts", "parts_1", "photo", "muted")
+    handler = dated_processor(runtime, dict.fromkeys(uids, SENT) if late else {})
+    del handler.is_silent  # The helper's stand-in for the real one.
+    send_text(handler, "alone")
+    runtime.channel.flag.config.update(text_aggregation=True, message_muted_on_slave="mute")
+    send_text(handler, "one")
+    send_text(handler, "two")
+    send_parts(handler, "parts", "first", "second")
+    send_text(handler, "muted", ChatNotificationState.NONE)
+    drain(runtime)
+    send_images(runtime, handler, ("photo", "Alice", "A.png"))
+    assert [(operation, re.findall("text \\w+|first|second", text), request["disable_notification"])
+            for operation, _, text, request in runtime.transport.calls] == [
+        ("send_message", ["text alone"], late), ("send_message", ["text one", "text two"], late),
+        ("send_message", ["first", "second"], late), ("send_photo", [], late)]

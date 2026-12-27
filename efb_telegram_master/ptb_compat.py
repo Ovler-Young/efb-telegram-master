@@ -1,6 +1,9 @@
-from collections.abc import Collection, Mapping
-from typing import Any, Protocol, TypeAlias
+import asyncio
+from collections.abc import AsyncIterator, Callable, Collection, Mapping
+from contextvars import ContextVar
+from typing import Any, Protocol, TypeAlias, cast
 
+import httpx
 from telegram import Chat, Message, MessageOriginChannel
 from telegram.ext import filters
 from telegram.request import HTTPXRequest
@@ -17,14 +20,44 @@ class SupportsSendMessage(Protocol):
         ...
 
 
+# Takes note of how far the uploads made in this context are: False when one starts, True before its last piece leaves.
+UPLOAD_NOTE: ContextVar[Callable[[bool], None] | None] = ContextVar("upload_note", default=None)
+
+
+class _NotedUpload(httpx.AsyncByteStream):
+    """The body of an upload. The server does nothing with a request before it has its last piece."""
+
+    def __init__(self, body: httpx.AsyncByteStream, note: Callable[[bool], None]):
+        self._body = body
+        self._note = note
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        # In a thread, because the note waits for the database, and other requests share this loop.
+        await asyncio.to_thread(self._note, False)
+        last = b""
+        async for chunk in self._body:
+            if last:
+                yield last
+            last = chunk
+        await asyncio.to_thread(self._note, True)
+        yield last
+
+
+async def _note_upload(request: httpx.Request) -> None:
+    note = UPLOAD_NOTE.get()
+    if note is not None and request.headers.get("Content-Type", "").startswith("multipart/"):
+        request.stream = _NotedUpload(cast(httpx.AsyncByteStream, request.stream), note)
+
+
 def build_request(options: Mapping[str, Any], connection_pool_size: int | None = None) -> HTTPXRequest:
     """The HTTP client of a bot; a timeout that is not configured is no timeout."""
     return HTTPXRequest(
         connection_pool_size=connection_pool_size or options.get("connection_pool_size", 1),
         http_version=options.get("http_version") or "1.1",
+        httpx_kwargs={**(options.get("httpx_kwargs") or {}), "event_hooks": {"request": [_note_upload]}},
         **{name: options.get(name) for name in (
             "read_timeout", "write_timeout", "connect_timeout", "pool_timeout", "media_write_timeout",
-            "socket_options", "proxy", "httpx_kwargs")},
+            "socket_options", "proxy")},
     )
 
 
