@@ -34,7 +34,7 @@ from telegram import (
     InputMediaDocument, InputMediaVideo, ReplyParameters, Update, User,
 )
 from telegram import Message as TelegramMessage
-from telegram.ext import Application, CallbackContext, MessageHandler, TypeHandler
+from telegram.ext import Application, CallbackContext, MessageHandler, TypeHandler, _jobqueue
 from telegram.request import HTTPXRequest
 
 from .aggregate import utf16_length
@@ -509,6 +509,9 @@ class TelegramBotManager(LocaleMixin):
         self._runtime = AsyncTelegramRuntime(self.logger)
         self._async_bot = self._build_bot(request=request, get_updates_request=get_updates_request)
         self._bot = SyncBotFacade(self._async_bot, self._runtime)
+        # If APScheduler is installed, the builder makes a JobQueue before it reads `.job_queue(None)` below,
+        # and that fails with a version older than PTB asks for. So PTB is told that it is not installed.
+        _jobqueue.APS_AVAILABLE = False
         self.application = (
             Application.builder()
             .bot(self._async_bot)
