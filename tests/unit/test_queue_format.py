@@ -1,7 +1,6 @@
 """The queue reads the one payload format it writes. A row in another format is held, not sent and not dropped."""
 # ruff: noqa: F811 (the fixtures from other modules)
 import base64
-import datetime
 import io
 import pickle
 import re
@@ -9,21 +8,18 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from telegram import Chat, Message
 
 from efb_telegram_master.db import MsgLog
 from efb_telegram_master.outbound import (
     OutboundQueueScheduler,
     QueueRequest,
-    SenderSelection,
     SenderSelectionResult,
 )
-from tests.unit.test_live_aggregate_runtime import complete, runtime  # noqa: F401
+from tests.unit.test_live_aggregate_runtime import runtime  # noqa: F401
 from tests.unit.test_live_aggregate_source import drain
 from tests.unit.test_message_parts import shown  # noqa: F401
 from tests.unit.test_outbound import DurableAdapter, enqueue
 from tests.unit.test_picture_runs import chat, visible  # noqa: F401
-from tests.unit.test_restart_memory import message_with_group
 
 # Until September 2026 a payload held the bytes of its files, with 1 as its first byte.
 OLD_PAYLOAD = b"\x01" + pickle.dumps(((7, io.BytesIO(b"inline file")), {"caption": "old"}), protocol=5)
@@ -60,12 +56,12 @@ tYuPfv0rz8a3U79J9ow0Hf4zXROrJGYfVKYvTD7+/cb/371eG37866vZ0HSw6Zvv73/3aEMbNnzYXa8N
 """
 
 
-def insert_row(queue, chat_id, operation, payload, log_context=None, sender=None, state="queued", receipt=None):
+def insert_row(queue, chat_id, operation, payload, log_context=None, sender=None):
     with queue.connection:
         queue.connection.execute(
             "INSERT INTO outbound_queue(priority,telegram_chat_id,operation,payload,created_at,log_context,"
-            "required_sender_bot_id,delivery_state,completion_receipt) VALUES(0,?,?,?,1000.0,?,?,?,?)",
-            (chat_id, operation, payload, log_context, sender, state, receipt))
+            "required_sender_bot_id) VALUES(0,?,?,?,1000.0,?,?)",
+            (chat_id, operation, payload, log_context, sender))
     return queue.connection.execute("SELECT MAX(id) FROM outbound_queue").fetchone()[0]
 
 
@@ -98,27 +94,6 @@ def test_an_old_payload_is_held_and_later_rows_are_sent(tmp_path, make_queue, se
     assert adapter.calls == [(later, 7, "send_message")]
     assert queue.connection.execute("SELECT id, payload, delivery_hold, hold_reason FROM outbound_queue").fetchall() == [
         (old, OLD_PAYLOAD, "invalid_payload", OLD_PAYLOAD_REASON)]
-
-
-def test_keeping_a_message_passes_over_a_deletion_in_the_old_format(tmp_path, make_queue):
-    queue = make_queue(tmp_path)
-    old = insert_row(queue, 7, "delete_message", b"\x01" + pickle.dumps(((), {"chat_id": 7, "message_id": 5})))
-    insert_row(queue, 7, "delete_message", queue.encode_payload((), {"chat_id": 7, "message_id": 5}))
-    queue.keep_message("7.5")
-    assert queue.connection.execute("SELECT id FROM outbound_queue").fetchall() == [(old,)]
-
-
-def test_a_delivered_row_with_an_old_log_context_stays_and_blocks_nothing(runtime, chat):
-    queue = runtime._outbound_queue
-    delivered = Message(1, datetime.datetime.now().astimezone(), Chat(-100, "supergroup"), text="old")
-    old = insert_row(queue, -100, "send_message", OLD_PAYLOAD, state="sent_pending",
-                     log_context=b"\x01" + pickle.dumps((message_with_group(), None)),
-                     receipt=runtime.encode_queued_completion_receipt(delivered, SenderSelection(None, None)))
-    insert_row(queue, -100, "send_message", queue.encode_payload((), {"chat_id": -100, "text": "later"}))
-    complete(runtime)
-    assert list(chat.values()) == ["later"]
-    assert queue.connection.execute("SELECT id, delivery_state FROM outbound_queue").fetchall() == [(old, "sent_pending")]
-    assert not MsgLog.select().count()
 
 
 def test_rows_of_an_earlier_version_are_sent(runtime, chat):

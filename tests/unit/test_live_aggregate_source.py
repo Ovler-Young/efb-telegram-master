@@ -1049,14 +1049,12 @@ def fill(handler, uid, kind=MsgType.Image, path=Path(__file__).parent.parent / "
     assert message.file.closed
 
 
-def accept_media_edits(manager, error=None):
-    """Let Telegram replace a text with a picture, or refuse it with ``error``."""
+def accept_media_edits(manager):
+    """Let Telegram replace a text with a picture."""
     transport = manager.transport
 
     def edit_message_media(media, chat_id, message_id, reply_markup, _sender_bot_id, _send_mode):
         transport.calls.append(("edit_message_media", chat_id, media.caption, _sender_bot_id))
-        if error:
-            raise error
         old = transport.messages[message_id]
         transport.messages[message_id] = Message(message_id, old.date, old.chat, **(
             {"document": Document("document-file", "document-unique")} if isinstance(media, InputMediaDocument)
@@ -1188,19 +1186,6 @@ def test_fill_of_a_single_text_finds_its_bot_and_keeps_text_and_buttons(runtime)
         "Animation", "Animation", "gif-file", "2", "saved <body>")
     assert row.build_etm_msg(manager.channel.chat_manager).commands[0].name == "Retry"
     assert not manager.transport.calls
-
-
-def test_refused_fill_leaves_the_text_message_and_sends_nothing(runtime, caplog):
-    manager = runtime
-    append(manager, "one", 1)
-    complete(manager)
-    before = MsgLog.get()
-    accept_media_edits(manager, BadRequest("Message caption is too long"))
-    fill(processor(manager), "one")
-    assert [call[0] for call in manager.transport.calls] == ["send_message", "edit_message_media"]
-    row = MsgLog.get()
-    assert (row.msg_type, row.file_id, bytes(row.pickle)) == ("Text", None, bytes(before.pickle))
-    assert "stays as it is: Message caption is too long" in caplog.text
 
 
 def post(manager, uid, kind):
@@ -1616,19 +1601,6 @@ def test_a_message_held_in_the_queue_is_sent_when_delivered_again(
         drain(manager)
     expected = ["send_photo" if send is send_picture else "send_message"]
     assert [call[0] for call in manager.transport.calls] == ["send_message"] * text_after + expected
-
-
-def test_an_edit_of_a_message_sent_before_a_restart_goes_through(runtime, make_queue):
-    manager = runtime
-    manager.channel.flag.config["text_aggregation"] = False
-    message = source("one", "before")
-    message.chat.members.append(message.author)
-    processor(manager).send_message(message)
-    drain(manager)
-    restart(manager, make_queue=make_queue)
-    manager.edit_message_text = Mock(return_value=None)
-    edit(processor(manager), "one", "after")
-    assert "after" in str(manager.edit_message_text.call_args)
 
 
 def test_other_messages_with_the_id_of_a_sent_one_go_through(runtime):

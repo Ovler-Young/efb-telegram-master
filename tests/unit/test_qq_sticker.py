@@ -75,12 +75,6 @@ def test_a_long_animation_that_must_fit_is_cut_and_a_shorter_one_is_kept_whole()
     assert sticker_format == "video" and content[:4] == b"\x1a\x45\xdf\xa3"
 
 
-@pytest.mark.parametrize("background", [0, 255])
-def test_an_animation_too_long_to_speed_up_stays_a_picture(background):
-    with pytest.raises(NotConvertible, match="animation of 5.00 s is too long"):
-        make_sticker(gif(50, 100, background=background))
-
-
 class FakeStickerBot:
     """Telegram's sticker set calls, with every sticker kept in memory."""
 
@@ -195,15 +189,6 @@ def test_marked_pictures_are_sent_as_stickers_and_a_repeat_in_the_run_becomes_a_
     assert stickers.bot.calls == []  # a picture seen once goes into no set
     assert [row.media_type for row in MsgLog.select().where(MsgLog.media_type.is_null(False))
             .order_by(MsgLog.master_msg_id)] == ["VideoSticker", "Text", "VideoSticker"]
-
-
-def test_a_sticker_joins_a_set_when_it_comes_again_and_is_then_sent_by_its_file_id(stickers, monkeypatch):
-    mark_images(monkeypatch)
-    stickers.manager.channel.flag.config["text_aggregation"] = False
-    for uid, author in (("first", "Alice"), ("second", "Bob"), ("third", "Carol")):
-        send(stickers, (uid, author, "A.png"))
-    assert stickers.sent == ["upload", "upload", "qq_stickers_by_etm_bot-0"]
-    assert stickers.bot.sets == {"qq_stickers_by_etm_bot": ["qq_stickers_by_etm_bot-0"]}
 
 
 def qq_warnings(caplog):

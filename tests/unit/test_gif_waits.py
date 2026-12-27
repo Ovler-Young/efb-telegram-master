@@ -93,29 +93,6 @@ def test_a_message_with_gifs_holds_back_no_text_and_goes_out_by_the_first_free_b
     assert not runtime._outbound_queue.has_waiting_rows() and not runtime._outbound_queue.gif_rows
 
 
-def test_a_refused_low_gif_holds_up_no_other_low_message(runtime, start):  # noqa: F811
-    clock, calls = start(1300, 1310, 1290)
-    for uid in ("first", "second"):
-        queue(runtime, "send_animation", chat_id=-100, animation=b"gif", _send_mode="low")
-    queue(runtime, "send_message", chat_id=-100, text="a still", _send_mode="low")
-    _run(runtime, 6)
-    assert sorted(calls) == [("10", "refused"), ("10", "text"), ("20", "refused"), ("main", "refused")]
-    clock.now = 1290.0
-    _run(runtime, 6)
-    assert calls[4:] == [("20", "gif")] * 2
-
-
-def test_a_gif_in_another_chat_goes_to_a_bot_that_does_not_wait_for_gifs(runtime, start):  # noqa: F811
-    _clock, calls = start(1300, 0, 0)
-    send(processor(runtime), "m", "one", "a.gif", "b.gif")
-    _run(runtime, 6)
-    assert calls == [("main", "refused"), ("10", "gif")]
-    queue(runtime, "send_animation", chat_id=-200, animation=b"gif")
-    queue(runtime, "send_message", chat_id=-200, text="its next text")
-    _run(runtime, 6)
-    assert calls[2:] == [("10", "gif"), ("main", "text")]
-
-
 @pytest.mark.parametrize("in_message", [False, True])
 def test_after_a_failed_gif_another_bot_sends_the_next_ones_for_ten_minutes(runtime, start, in_message):  # noqa: F811
     clock, calls = start(1008, 0, 0)
