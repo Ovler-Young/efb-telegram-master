@@ -10,18 +10,24 @@ import pytest
 from ehforwarderbot import MsgType, coordinator
 from ehforwarderbot.exceptions import EFBMessageError
 from telegram import Animation, Chat, Message, PhotoSize, Sticker, Update, User
+from telegram.error import RetryAfter
 from telegram.ext import Application, TypeHandler
 from telegram.request import BaseRequest
 
 from efb_telegram_master import TelegramChannel
 from efb_telegram_master.bot_manager import AsyncTelegramRuntime
+from efb_telegram_master.live_aggregate import LiveTextAggregation
 from efb_telegram_master.master_message import MasterMessageProcessor
 from efb_telegram_master.message import ETMMsg
 from efb_telegram_master.msg_type import TGMsgType
-from efb_telegram_master.outbound import QueueRequest, WorkerSlots
+from efb_telegram_master.outbound import (
+    OutboundQueueScheduler,
+    QueueRequest,
+    WorkerSlots,
+)
 from efb_telegram_master.utils import chat_id_to_str
 from tests.unit.test_live_aggregate_members import handler  # noqa: F401
-from tests.unit.test_live_aggregate_runtime import runtime  # noqa: F401
+from tests.unit.test_live_aggregate_runtime import complete, runtime  # noqa: F401
 
 
 def sticker(is_animated=False, is_video=False):
@@ -183,8 +189,9 @@ def test_stop_lets_a_large_file_finish_while_messages_still_go_out(polling, monk
         "SELECT telegram_chat_id, delivery_hold FROM outbound_queue").fetchall() == [(-2, None)]
 
 
-def test_stop_does_not_wait_for_a_slave_that_hangs(polling, monkeypatch, caplog):
-    reached, first, release = [], threading.Event(), threading.Event()
+@pytest.mark.parametrize("flood_wait", [False, True], ids=["answers go out", "answers wait for the next start"])
+def test_stop_does_not_wait_for_a_slave_that_hangs(polling, monkeypatch, caplog, make_queue, tmp_path, flood_wait):
+    manager, reached, first, release = polling.bot_manager, [], threading.Event(), threading.Event()
 
     def slave(message):
         reached.append(message.text)
@@ -193,6 +200,19 @@ def test_stop_does_not_wait_for_a_slave_that_hangs(polling, monkeypatch, caplog)
 
     monkeypatch.setattr(coordinator, "send_message", slave)
     monkeypatch.setattr(MasterMessageProcessor, "STOP_TIMEOUT", 0.2)
+    # A topic that has no remote chat, with a new message and an edit of one that was sent before.
+    parts = polling.master_messages.channel
+    parts.chat_binding._topic_mutex = threading.RLock()
+    parts.db.add_topic_assoc(-100, 50, chat_id_to_str("tests.source", "group"))
+    unlinked = {"date": 0, "chat": {"id": -100, "type": "supergroup", "is_forum": True}, "message_thread_id": 60}
+    monkeypatch.setattr(Telegram, "updates", [
+        *Telegram.updates, {"update_id": 4, "message": {**unlinked, "message_id": 4, "text": "for nobody"}},
+        {"update_id": 5, "edited_message": {**unlinked, "message_id": 5, "edit_date": 1, "text": "changed"}}])
+    if flood_wait:
+        manager.transport.error = RetryAfter(600)
+        monkeypatch.setattr(manager, "SHUTDOWN_DRAIN_TIMEOUT", 0.1)
+    second_signal = iter([polling.stop_polling])
+    monkeypatch.setattr(manager, "finish_sends", lambda: next(second_signal, lambda: None)())
 
     polling.poll()
     assert first.wait(10)
@@ -201,7 +221,21 @@ def test_stop_does_not_wait_for_a_slave_that_hangs(polling, monkeypatch, caplog)
     assert time.monotonic() - started < 10
 
     warning, = (record.getMessage() for record in caplog.records if "waits no longer" in record.msg)
-    assert warning.endswith(": -100.1, -100.2, -100.3")
+    assert warning.endswith(": -100.1, -100.2, -100.3, -100.5")
+    if flood_wait:
+        manager.transport.error = None
+        manager.transport.calls.clear()
+        manager._outbound_queue = make_queue(tmp_path)
+        manager.live_aggregation = LiveTextAggregation(manager)
+        with ThreadPoolExecutor(1) as executor:
+            manager._outbound_scheduler = OutboundQueueScheduler(manager._outbound_queue, manager, executor, 1)
+            while manager._outbound_queue.has_queued_calls():
+                complete(manager)
+    unknown = ("This message or its edit may not have been sent.\n\n"
+               "ETM stopped before this was done. Please check the remote chat before you send it again.")
+    unsent = "Message is not sent.\n\nETM stopped before it came to this message. Please send it again."
+    assert [(chat, text, kwargs["reply_to_message_id"]) for _, chat, text, kwargs in manager.transport.calls] == [
+        (-100, unknown, 1), (-100, unsent, 2), (-100, unsent, 3), (-100, unknown, 5)]
     worker = polling.master_messages.message_worker_thread
     assert worker.daemon  # So the process can end too.
     release.set()
