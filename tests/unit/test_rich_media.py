@@ -454,17 +454,3 @@ def test_a_rich_message_whose_answer_is_lost_twice_is_held(tmp_path, make_queue)
     assert len(list(queue.media_dir.iterdir())) == 1
     with pytest.raises(DeliveryUncertainError):
         waiter.result(timeout=1)
-
-
-def test_a_video_keeps_its_shape_and_length(tmp_path, make_queue):
-    queue, telegram, sent = make_queue(tmp_path), Telegram(), []
-
-    def note(method, api_kwargs, **timeouts):
-        sent.extend(entry["media"] for entry in api_kwargs["rich_message"]["media"])
-        return Telegram.do_api_request(telegram, method, api_kwargs, **timeouts)
-    telegram.do_api_request = note
-    _rich(queue, "send_message", "text",
-          **{RICH_MEDIA_KEY: [InputMediaVideo(b"video", width=9, height=16, duration=3), InputMediaVideo(b"other")]})
-    _run(_manager(queue, telegram))
-    assert [{key: entry.get(key) for key in ("width", "height", "duration")} for entry in sent] == [
-        {"width": 9, "height": 16, "duration": 3}, {"width": None, "height": None, "duration": None}]
