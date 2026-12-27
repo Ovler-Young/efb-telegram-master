@@ -273,6 +273,9 @@ class SlaveMessageProcessor(LocaleMixin):
             return {'_sender_bot_id': _sender_bot_id}
         return {}
 
+    def _is_picture_fill(self, msg: Message) -> bool:
+        return bool(msg.edit_media and (msg.vendor_specific or {}).get(self.PICTURE_FILL_VENDOR_KEY))
+
     def _edit_fill(self, chat_id: int, message_id: int, get_media: Callable[..., InputMedia], caption: str,
                    reply_markup: ReplyMarkup | None, sender: str | None):
         """Put a missing picture and an HTML caption into a message with one edit.
@@ -1325,7 +1328,8 @@ class SlaveMessageProcessor(LocaleMixin):
                             silent: bool = False,
                             on_db_complete: Optional[Callable[[], None]] = None) -> telegram.Message | None:
         assert msg.file or (old_msg_id and not msg.edit_media)  # An edit of the text alone needs no file.
-        self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_PHOTO, message_thread_id=thread_id)
+        if not self._is_picture_fill(msg):
+            self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_PHOTO, message_thread_id=thread_id)
         self.logger.debug("[%s] Message is of %s type; Path: %s; MIME: %s", msg.uid, msg.type, msg.path, msg.mime)
         if msg.path:
             self.logger.debug("[%s] Size of %s is %s.", msg.uid, msg.path, media_size(msg.path))
@@ -1436,7 +1440,8 @@ class SlaveMessageProcessor(LocaleMixin):
                                 reply_markup: Optional[ReplyMarkup] = None,
                                 silent: Optional[bool] = None,
                                 on_db_complete: Optional[Callable[[], None]] = None) -> telegram.Message | None:
-        self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_PHOTO, message_thread_id=thread_id)
+        if not self._is_picture_fill(msg):
+            self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_PHOTO, message_thread_id=thread_id)
 
         self.logger.debug("[%s] Message is an Animation; Path: %s; MIME: %s", msg.uid, msg.path, msg.mime)
         if msg.path:
@@ -1624,7 +1629,8 @@ class SlaveMessageProcessor(LocaleMixin):
                            reply_markup: Optional[ReplyMarkup] = None,
                            silent: bool = False,
                            on_db_complete: Optional[Callable[[], None]] = None) -> telegram.Message:
-        self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_DOCUMENT, message_thread_id=thread_id)
+        if not self._is_picture_fill(msg):
+            self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_DOCUMENT, message_thread_id=thread_id)
 
         if msg.filename is None and msg.path is not None:
             file_name = os.path.basename(msg.path)

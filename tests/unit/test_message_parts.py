@@ -11,8 +11,8 @@ from ehforwarderbot import Channel, MsgType, coordinator
 from ehforwarderbot.chat import PrivateChat
 from ehforwarderbot.status import MessageReactionsUpdate
 from PIL import Image
-from telegram import Chat, Message, PhotoSize, Sticker
-from telegram.error import RetryAfter
+from telegram import Animation, Chat, Document, Message, PhotoSize, Sticker
+from telegram.error import RetryAfter, TimedOut
 
 from efb_telegram_master.aggregate import ANIMATION_LIMIT, member_message
 from efb_telegram_master.db import MsgLog, MsgLogMember
@@ -24,7 +24,7 @@ from efb_telegram_master.slave_message import SlaveMessageProcessor
 from tests.unit.test_live_aggregate import source
 from tests.unit.test_live_aggregate_members import click, handler, incoming  # noqa: F401
 from tests.unit.test_live_aggregate_runtime import complete, runtime  # noqa: F401
-from tests.unit.test_live_aggregate_source import drain, processor, queue_worker, remove, restart
+from tests.unit.test_live_aggregate_source import drain, fill, processor, queue_worker, remove, restart
 
 KINDS = {".png": MsgType.Image, ".gif": MsgType.Animation, ".mp4": MsgType.Video}
 
@@ -334,6 +334,26 @@ def test_a_second_picture_for_a_photo_with_a_caption_is_a_message_of_its_own(run
     drain(runtime)
     assert body(shown[1]) == "photo a.png: [message moved]"
     assert MsgLog.get(MsgLog.master_msg_id == "-100.9").file_id == "b"
+
+
+@pytest.mark.parametrize("kind, as_file, sent", [
+    (MsgType.Image, False, {"photo": [PhotoSize("late", "u", 1, 1)]}),
+    (MsgType.Animation, False, {"animation": Animation("late", "u", 1, 1, 1)}),
+    (MsgType.Image, True, {"document": Document("late", "u")}),
+])
+def test_a_late_picture_that_its_message_cannot_take_arrives_when_the_chat_action_fails(
+        runtime, shown, kind, as_file, sent):  # noqa: F811
+    setattr(runtime.transport, f"send_{next(iter(sent))}", lambda chat_id, *_, **__: Message(
+        9, datetime.datetime.now().astimezone(), Chat(-100, "supergroup"), **sent))
+    slave_messages = processor(runtime)
+    send(slave_messages, "m", "[Hello]", "a.png")
+    drain(runtime)
+    runtime.channel.flag.config["send_image_as_file"] = as_file
+    runtime.send_chat_action = Mock(side_effect=TimedOut())
+    fill(slave_messages, "m", kind)
+    drain(runtime)
+    assert body(shown[1]) == "photo a.png: [message moved]"
+    assert MsgLog.get(MsgLog.master_msg_id == "-100.9").file_id == "late"
 
 
 @pytest.mark.parametrize("contents, first_change, later_changes, expected", [
