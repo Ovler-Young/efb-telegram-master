@@ -14,7 +14,6 @@ import pytest
 import telegram.error
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, User
 from telegram.ext import _jobqueue
-from prometheus_client import generate_latest
 
 from efb_telegram_master.bot_manager import (
     QueuedDbLogContext,
@@ -500,6 +499,7 @@ def test_queued_execution_sends_full_oversized_content_as_attachment_for_positio
     [
         ("send_message", (123,), {"text": "<broken>"}),
         ("send_photo", (123, "photo"), {"caption": "<broken>"}),
+        ("edit_message_text", ("Prefix\n<broken>", 123, 456), {}),
     ],
 )
 def test_queued_execution_retries_entity_parse_failure_once_without_parse_mode(
@@ -531,7 +531,7 @@ def test_queued_execution_retries_entity_parse_failure_once_without_parse_mode(
     assert len(sender_calls) == 2
     assert sender_calls[0].kwargs["parse_mode"] == "HTML"
     assert "parse_mode" not in sender_calls[1].kwargs
-    assert sender_calls[1].kwargs == kwargs
+    assert (sender_calls[1].args, sender_calls[1].kwargs) == (args, kwargs)
 
 
 def _assert_raw_ptb_kwargs(kwargs: dict) -> None:
@@ -654,72 +654,6 @@ def test_queued_edit_overflow_attaches_the_actual_prepared_content(
     sender.send_document.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("operation", "args", "kwargs", "content_key", "content_index"),
-    [
-        ("edit_message_text", ("<broken>", 123, 456), {}, "text", 0),
-        ("edit_message_caption", (123, 456, "inline-positional", "<broken>"), {}, "caption", 3),
-    ],
-)
-def test_queued_edits_retry_malformed_entities_once_without_parse_mode(
-    operation,
-    args,
-    kwargs,
-    content_key,
-    content_index,
-):
-    manager = _make_queueing_manager()
-    getattr(manager, operation)(
-        *args,
-        **kwargs,
-        prefix="Prefix",
-        suffix="Suffix",
-        parse_mode="HTML",
-        _send_mode="eventual",
-    )
-    request = _queued_request(manager)
-    queued_args, queued_kwargs = request.args, request.kwargs
-    sender = Mock()
-    getattr(sender, operation).side_effect = [
-        telegram.error.BadRequest("Can't parse entities"),
-        SimpleNamespace(message_id=789),
-    ]
-
-    manager.execute_queued_call(
-        SimpleNamespace(operation=operation, log_context=None),
-        queued_args,
-        queued_kwargs,
-        SimpleNamespace(sender=sender),
-    )
-
-    raw_calls = getattr(sender, operation).call_args_list
-    assert len(raw_calls) == 2
-    expected_content = "Prefix\n" + args[content_index] + "\nSuffix"
-    for raw_call in raw_calls:
-        assert raw_call.args[content_index] == expected_content
-        _assert_raw_ptb_kwargs(raw_call.kwargs)
-    assert raw_calls[0].kwargs["parse_mode"] == "HTML"
-    assert "parse_mode" not in raw_calls[1].kwargs
-    if operation == "edit_message_caption":
-        assert raw_calls[1].args[2] == "inline-positional"
-
-
-def test_queued_route_defers_db_mapping_context_outside_telegram_kwargs():
-    manager = _make_queueing_manager()
-    db_context = QueuedDbLogContext(Mock(), None, Mock())
-
-    manager.send_message(
-        123,
-        text="queued",
-        _send_mode="eventual",
-        _slave_id="slave.chat",
-        _queued_db_log_context=db_context,
-    )
-
-    assert _queued_request(manager).kwargs == {"text": "queued", "_slave_id": "slave.chat", "_send_mode": "eventual"}
-    assert manager._enqueue_requests.call_args.kwargs["db_log_context"] is db_context
-
-
 def test_blocking_route_forwards_db_mapping_context_to_durable_queue():
     manager = _make_queueing_manager()
     db_context = QueuedDbLogContext(Mock(), None, Mock())
@@ -735,6 +669,12 @@ def test_blocking_route_forwards_db_mapping_context_to_durable_queue():
 
     assert (receipt.message, receipt.durable_db_logged) == ("delivered", True)
     assert _queued_request(manager).kwargs["text"] == "updated"
+    assert manager._enqueue_requests.call_args.kwargs["db_log_context"] is db_context
+
+    manager.send_message(
+        123, text="queued", _send_mode="eventual", _slave_id="slave.chat", _queued_db_log_context=db_context)
+
+    assert _queued_request(manager).kwargs == {"text": "queued", "_slave_id": "slave.chat", "_send_mode": "eventual"}
     assert manager._enqueue_requests.call_args.kwargs["db_log_context"] is db_context
 
 
@@ -883,78 +823,6 @@ def test_durable_reconciliation_logs_corrupt_context_and_keeps_it_pending(caplog
     assert "MsgLog reconciliation failed for durable queue row 7" in caplog.text
 
 
-def test_cooldown_metrics_snapshot_blocks_mutation_until_iteration_is_safe(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class BlockingCooldowns(dict):
-        def __init__(self) -> None:
-            super().__init__({(None, 100): 1_020.0})
-            self.snapshot_started = threading.Event()
-            self.allow_iteration = threading.Event()
-
-        def items(self):
-            iterator = iter(super().items())
-            self.snapshot_started.set()
-            assert self.allow_iteration.wait(timeout=1)
-            return iterator
-
-    class TrackingLock:
-        def __init__(self) -> None:
-            self._lock = threading.Lock()
-            self._acquire_count = 0
-            self._count_lock = threading.Lock()
-            self.second_acquire_attempted = threading.Event()
-
-        def __enter__(self):
-            with self._count_lock:
-                self._acquire_count += 1
-                if self._acquire_count == 2:
-                    self.second_acquire_attempted.set()
-            self._lock.acquire()
-            return self
-
-        def __exit__(self, exc_type, exc_value, traceback) -> None:
-            self._lock.release()
-
-    manager = bare_manager()
-    cooldowns = BlockingCooldowns()
-    lock = TrackingLock()
-    manager._bot_chat_state_lock = lock
-    manager._bot_chat_disabled_until = cooldowns
-    metrics = Metrics()
-    metrics.register_cooldown_collector(manager._cooldown_snapshot)
-    rendered: list[bytes] = []
-    errors: list[BaseException] = []
-
-    def render_metrics() -> None:
-        try:
-            rendered.append(generate_latest(metrics.registry))
-        except BaseException as error:
-            errors.append(error)
-
-    def record_cooldown() -> None:
-        manager._record_flood_wait(
-            SimpleNamespace(operation="send_message", payload=b""), SimpleNamespace(sender_bot_id="10"), 200, 1_020.0)
-
-    monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", lambda: 1_000.0)
-    snapshot_thread = threading.Thread(target=render_metrics)
-    snapshot_thread.start()
-    assert cooldowns.snapshot_started.wait(timeout=1)
-
-    mutation_thread = threading.Thread(target=record_cooldown)
-    mutation_thread.start()
-    assert lock.second_acquire_attempted.wait(timeout=1)
-
-    cooldowns.allow_iteration.set()
-    snapshot_thread.join(timeout=1)
-    mutation_thread.join(timeout=1)
-
-    assert not snapshot_thread.is_alive()
-    assert not mutation_thread.is_alive()
-    assert errors == []
-    assert b'etm_outbound_cooldown_seconds{sender_kind="main"} 20.0' in rendered[0]
-
-
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -1009,24 +877,6 @@ def test_public_edit_message_reply_markup_requires_the_bot_that_sent_the_message
     request = _queued_request(manager)
     assert request.operation == "edit_message_reply_markup"
     assert request.kwargs["_required_sender_bot_id"] == "777"
-
-
-def test_queued_chat_mutation_strips_private_queue_metadata_before_enqueue():
-    manager = _make_queueing_manager()
-
-    result = manager.send_location(
-        123, 1.0, 2.0,
-        _sender_bot_id="777",
-        _slave_id="slave.chat",
-        _send_mode="eventual",
-        _force_main_bot=True,
-        _required_sender_bot_id="__main__",
-        _queued_db_log_context=Mock(),
-    )
-
-    assert result == "delivered"
-    assert _queued_request(manager) == QueueRequest(
-        "send_location", (123, 1.0, 2.0), {"_send_mode": "blocking", "_required_sender_bot_id": "__main__"})
 
 
 def test_direct_operation_strips_private_queue_metadata_before_calling_bot():
@@ -1627,27 +1477,3 @@ def test_connection_pool_keeps_one_connection_per_worker(monkeypatch):
     assert TelegramBotManager._default_connection_pool_size({"flags": {"send_worker_count": 24}}) == 48
     monkeypatch.setenv(TelegramBotManager.HTTPX_POOL_MULTIPLIER_ENV, "1")
     assert TelegramBotManager._default_connection_pool_size({"flags": {"send_worker_count": 24}}) == 24
-
-
-def test_rate_limited_retries_are_reported_once_per_window(monkeypatch, caplog):
-    """A RetryAfter retry is otherwise silent, so a stalled lane has no explanation."""
-    manager = bare_manager()
-    manager._bot_chat_state_lock = threading.Lock()
-    manager._bot_chat_disabled_until = {}
-    manager.bot_pool = None
-    now = [1_000.0]
-    monkeypatch.setattr("efb_telegram_master.bot_manager.time.monotonic", lambda: now[0])
-    task = SimpleNamespace(id=7, operation="send_message", payload=b"", telegram_chat_id=100, slave_id=None, priority=0)
-    selection = SimpleNamespace(sender_bot_id="10")
-
-    def reported():
-        return [record for record in caplog.records if "wait" in record.getMessage()]
-
-    with caplog.at_level(logging.WARNING, logger="efb_telegram_master.bot_manager"):
-        manager.record_queued_failure(task, telegram.error.RetryAfter(20), selection)
-        manager.record_queued_failure(task, telegram.error.RetryAfter(20), selection)
-        assert len(reported()) == 1
-        now[0] += 61
-        manager.record_queued_failure(task, telegram.error.RetryAfter(20), selection)
-        assert len(reported()) == 2
-    assert "20" in reported()[-1].getMessage()

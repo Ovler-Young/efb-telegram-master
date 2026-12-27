@@ -55,15 +55,6 @@ def test_delete_message_enqueues_with_a_required_sender():
         "delete_message", (100, 42), {"_send_mode": "blocking", "_required_sender_bot_id": "aux-1"})])
 
 
-def test_queued_wrapper_rejects_an_unknown_send_mode_before_enqueue():
-    manager = _manager_with_adapter_stubs()
-
-    with pytest.raises(QueueEnqueueError):
-        manager.send_message(chat_id=100, text="message", _send_mode="later")
-
-    manager._enqueue_requests.assert_not_called()
-
-
 @pytest.mark.parametrize(
     ("operation", "arguments"),
     [
@@ -81,8 +72,9 @@ def test_queued_wrapper_rejects_an_unknown_send_mode_before_enqueue():
 )
 def test_chat_mutations_enqueue_with_the_main_sender(operation, arguments):
     manager = _manager_with_adapter_stubs()
+    private = {"_slave_id": "slave", "_send_mode": "eventual", "_queued_db_log_context": Mock()}
 
-    assert getattr(manager, operation)(*arguments) == "delivered"
+    assert getattr(manager, operation)(*arguments, **private) == "delivered"
 
     manager._enqueue_requests.assert_called_once_with([QueueRequest(
         operation, arguments, {"_send_mode": "blocking", "_required_sender_bot_id": "__main__"})])

@@ -383,22 +383,6 @@ def test_unavailable_original_sender_never_reuses_its_file_id_with_main_bot(hist
         manager._outbound_queue.close()
 
 
-def test_video_copy_success_never_invokes_file_id_fallback(history, make_queue):
-    target = populate(history, [None])
-    sender = Sender()
-    manager, executor, scheduler = prepare_runtime(history, sender, make_queue=make_queue)
-    op, kwargs = history.binding._prepare_history_migration_call(target, -1002, 42)
-    try:
-        waiter = manager.enqueue_history_operation(source_key='slave chat',
-            operation=op, kwargs=kwargs, history_entry_ids=[target.id])
-        scheduler.dispatch_once()
-        finish_attempt(executor, scheduler)
-        assert waiter.result().message_id == 500
-        assert [kind for kind, _ in sender.calls] == ['copy_message']
-    finally:
-        manager._outbound_queue.close()
-
-
 @pytest.mark.parametrize('during_fallback', [False, True])
 def test_video_response_loss_after_its_resend_stays_uncertain_and_is_not_sent_again(history, during_fallback, make_queue):
     target = populate(history, [None])

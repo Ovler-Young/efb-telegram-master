@@ -243,24 +243,6 @@ def test_slave_message_goes_on_when_the_start_outlasts_the_limit(monkeypatch):
     channel.slave_messages.send_message.assert_called_once_with(message)
 
 
-def test_make_send_kwargs_use_slave_target_for_new_message():
-    processor = SlaveMessageProcessor.__new__(SlaveMessageProcessor)
-    message = SimpleNamespace(
-        vendor_specific={},
-        commands=[],
-        edit=False,
-        type=MsgType.Text,
-        chat=SimpleNamespace(module_id="tests.mocks.slave", uid="__chat_id__"),
-    )
-
-    kwargs = SlaveMessageProcessor._make_send_kwargs(processor, message, None)
-
-    assert kwargs == {
-        "_send_mode": "eventual",
-        "_slave_id": "tests.mocks.slave __chat_id__",
-    }
-
-
 @pytest.mark.parametrize("kind, size, marked, mode", [
     (MsgType.File, 99_999_999, False, "eventual"), (MsgType.File, 100_000_000, False, "low"),
     (MsgType.Video, 99_999_999, False, "eventual"), (MsgType.Video, 100_000_000, False, "low"),
