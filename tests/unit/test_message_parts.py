@@ -143,6 +143,22 @@ def test_the_parts_arrive_once_as_one_message(runtime, make_queue, shown, conten
     assert len(shown) == 1
 
 
+@pytest.mark.parametrize("file", ["a.png", "a.mp4"])
+def test_a_message_marked_as_rich_is_one_with_a_single_file_too_and_stays_one(runtime, shown, file):  # noqa: F811
+    runtime.channel.flag.config["text_aggregation"] = True
+    slave_messages = processor(runtime)
+    send(slave_messages, "m", "one\nhttps://example.com/?a=1&b=2", file,
+         adapt=lambda message: message.vendor_specific[MESSAGE_PART_VENDOR_KEY].update(rich=True))
+    drain(runtime)
+    text = "one<br/>https://example.com/?a=1&amp;b=2"
+    assert body(shown[1]) == f"{text}[{file}]"
+    change(slave_messages, "m_1", "b.png")
+    slave_messages.send_message(message_of("next", "two"))
+    drain(runtime)
+    assert [re.sub("<code>.*?</code>", "TIME", message) for message in shown.values()] == [
+        f"Alice: TIME<br/>{text}[b.png]<br/>Alice: TIME<br/>two"]
+
+
 @pytest.mark.parametrize("size, kind", [
     (10 * 1024 * 1024, TGMsgType.Animation), (10 * 1024 * 1024 + 1, TGMsgType.Document)])
 def test_a_gif_too_large_for_telegram_to_show_inside_a_text_is_a_file_there(runtime, size, kind):  # noqa: F811
