@@ -145,6 +145,9 @@ part is a member under one shared header.
 - A message with a single file goes out as a normal photo, GIF or video with the
   text as its caption. If the text is longer than a caption, it is a message of
   its own.
+- With `"rich": True` in the mark of every part, a message with a single file goes
+  out like one with several, with the file in its text. Telegram can add files to
+  such a message later, but not to a photo.
 - Parts that exceed Telegram's limits (50 files or 32,768 characters) go out as
   several messages in order. The cut is between two senders of a forwarded
   record where possible.

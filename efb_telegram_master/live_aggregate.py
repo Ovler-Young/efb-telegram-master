@@ -26,7 +26,7 @@ from .outbound import (
     RICH_MEDIA_KEY, RICH_MEDIA_LIMIT, RICH_MEDIA_SLOT, IllegalAggregationTransitionError, InputMediaVoiceNote,
     QueueRequest, SchedulerStoppedError, _StoredMediaSnapshot, check_receipt,
 )
-from .queued_log import decode_aggregation, encode, encode_aggregation
+from .queued_log import decode_aggregation, encode, encode_aggregation, message_part
 from .utils import removal_edit
 
 
@@ -670,6 +670,8 @@ class LiveTextAggregation:
             kwargs["message_thread_id"] = int(context["key"][2])
         if rendered.media and operation != "edit_message_caption":
             kwargs[RICH_MEDIA_KEY] = [_INPUT_MEDIA[kind](file) for kind, file in rendered.media]
+            if any((message_part(member_message(child)) or {}).get("rich") for child in children):
+                del kwargs["parse_mode"]  # With it, a single file goes out as a normal photo or video.
         frozen = dict(format_version=1, kind=ContextKind.AGGREGATE, key=context["key"], aggregate=aggregate,
                       generation=context["generation"], recent=context["recent"], last_new=context["last_new"],
                       retry_context=copy.deepcopy(context) if context["kind"] == ContextKind.LOGICAL else None,
