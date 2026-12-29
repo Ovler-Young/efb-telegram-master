@@ -42,6 +42,7 @@ from ehforwarderbot.types import MessageID
 from . import qq_sticker, shop_sticker, utils
 from .aggregate import (
     MemberEvent, SourceMember, apply_member_event, make_source_member, member_identity, member_message, shown_media,
+    whole_message,
 )
 from .aggregation_states import AggregationKey, ContextKind
 from .bot_manager import QueuedDbLogContext, SendReceipt
@@ -56,7 +57,8 @@ from .message import ETMMsg
 from .msg_type import TGMsgType, get_msg_type
 from .outbound import RequiredSenderUnavailableError, SenderSelection
 from .ptb_compat import sync_reply_text
-from .queued_log import MESSAGE_PART_VENDOR_KEY, REPLY_TO_VENDOR_KEY, message_part, reply_to
+from .queued_log import MESSAGE_PART_VENDOR_KEY, QUOTE_VENDOR_KEY, REPLY_TO_VENDOR_KEY, message_part, \
+    put_quote_in_front, quote_of, reply_to
 from .transfer_timeout import media_size
 from .utils import TelegramChatID, TelegramTopicID, TelegramMessageID, OldMsgID, link_text, removal_edit
 
@@ -75,6 +77,7 @@ class _CollectedParts:
     parts: List[Tuple[Message, str, SourceMember]]
     silent: bool = True
     digest: Optional[bytes] = None
+    reply_to: Optional[TelegramMessageID] = None
 
 
 class PictureFillError(Exception):
@@ -167,6 +170,43 @@ class SlaveMessageProcessor(LocaleMixin):
             aggregation.drop_file(member, {})
         return joined
 
+    def _reply_for_quote(self, msg: Message, tg_dest: TelegramChatID,
+                         thread_id: TelegramTopicID | None) -> TelegramMessageID | None:
+        """The Telegram message to reply to, for a reply whose slave quotes the answered message by hand.
+
+        The quote goes in front of the text, unless the reply alone shows what it answers: that message is
+        in this chat, in a Telegram message of its own, and the bot that posted it can send the reply.
+        """
+        quote = (msg.vendor_specific or {}).get(QUOTE_VENDOR_KEY)
+        if not quote:
+            return None
+        target, alone = None, False
+        answered = reply_to(msg)
+        if answered:
+            origin_uid = str(utils.chat_id_to_str(chat=msg.chat))
+            topic = str(thread_id) if thread_id is not None else None
+            try:
+                resolved = self.db.resolve_source_member(origin_uid, answered, str(tg_dest), topic)
+            except ValueError:
+                self.logger.debug("[%s] Answered message %s has several effective outputs, not replying.",
+                                  msg.uid, answered)
+                resolved = None
+            if resolved and self.bot.can_reply_as(resolved[0].sender_bot_id, int(tg_dest)):
+                log = resolved[0]
+                key = origin_uid, int(tg_dest), topic
+                # A photo that is replied to stays, as one that is reacted to does.
+                self.bot.live_aggregation.keep_photo(key, (origin_uid, answered))
+                target = TelegramMessageID(utils.message_id_str_to_id(utils.TgChatMsgIDStr(log.master_msg_id))[1])
+                aggregate = log.aggregate
+                alone = not (aggregate and len({
+                    whole_message(child, member_message(child)) or member_identity(child)
+                    for child in aggregate["children"]}) > 1) and not self.bot.live_aggregation.will_share(key, target)
+        if alone:
+            del msg.vendor_specific[QUOTE_VENDOR_KEY]
+        else:
+            put_quote_in_front(msg, quote)
+        return target
+
     def _claim_pending_slave_message(self, key: Tuple[str, str]) -> bool:
         with self._pending_slave_messages_lock:
             if key in self._pending_slave_messages:
@@ -186,7 +226,7 @@ class SlaveMessageProcessor(LocaleMixin):
             return None
         return slave_origin_uid, str(msg.uid)
 
-    def _already_delivered(self, msg: Message, key: tuple[str, str]) -> bool:
+    def _already_delivered(self, msg: Message, key: tuple[str, str], quote: str) -> bool:
         """Whether the log has this message, delivered to Telegram before.
 
         Its ID alone does not tell: the articles of one WeChat push share an ID, QQ reuses the IDs
@@ -195,9 +235,10 @@ class SlaveMessageProcessor(LocaleMixin):
         A message with buttons is always new: the requests to join a QQ group share an ID, and two
         of them can have the same text.
         Outside private chats, a shop sticker is known by its ID: it can come as a picture first and as its name later.
+        Whether ``quote``, that of a reply, is in the text depends on what was there at its delivery.
         """
         def content(msg_type: str, text: str | None, attributes: MessageAttribute | None) -> tuple[str, str, object]:
-            return msg_type, text or "", getattr(attributes, "url", None)
+            return msg_type, (text or "").removeprefix(quote), getattr(attributes, "url", None)
 
         own_part = ((message_part(msg) or self._run_time(msg) is not None)
                     and isinstance(msg.chat, PrivateChat) and isinstance(msg.author, SelfChatMember))
@@ -211,7 +252,8 @@ class SlaveMessageProcessor(LocaleMixin):
             assert row.aggregate is not None  # asked for only rows that have one
             return any(
                 member_identity(child) == key and child["received_time"] >= oldest and (not own_part or (
-                    member_message(child).text == msg.text and child.get("digest") == digest))
+                    (member_message(child).text or "").removeprefix(quote) == (msg.text or "").removeprefix(quote)
+                    and child.get("digest") == digest))
                 for child in row.aggregate["children"])
 
         def source_type(row: 'MsgLog') -> str:
@@ -386,16 +428,19 @@ class SlaveMessageProcessor(LocaleMixin):
                 if msg.file:
                     msg.file.close()
                 return msg
+            quote = quote_of(msg)  # Read here, as a reply that stands alone loses it.
+            target = None if msg.edit else self._reply_for_quote(msg, tg_dest, thread_id)
             shop = (msg.vendor_specific or {}).get(shop_sticker.VENDOR_KEY)
             # The name of a shop sticker stands for the saved one, unless it has the address of a missing picture.
             saved = (self.db.get_qq_sticker(shop["sticker"]) if shop and msg.type == MsgType.Text and not msg.edit
-                     and "qq_image_url" not in msg.vendor_specific else None)
+                     and "qq_image_url" not in msg.vendor_specific and not quote_of(msg) else None)
             # A part may be of a forward; the pictures there do not ask for a pack either.
             if shop and msg.type == MsgType.Text and not saved and not msg.edit and not part:
                 self.channel.shop_sticker_packs.request(shop["series"])
             sticker: str | InputFile | None = saved.file_id if saved else None
+            # A reply is a message of its own: in one with others, what it answers would not show.
             aggregated = (self.flag("text_aggregation") and not msg.edit and not msg.commands and not part
-                          and not sticker and self.flag.allows_text_aggregation(
+                          and target is None and not sticker and self.flag.allows_text_aggregation(
                               msg.chat, slave_origin_uid,
                               self.db.get_text_aggregation_override(msg.chat.module_id, msg.chat.uid)))
             digest = None
@@ -417,7 +462,7 @@ class SlaveMessageProcessor(LocaleMixin):
                 return msg
 
             if dedupe_key is not None and (aggregation.is_queued(dedupe_key)
-                                           or self._already_delivered(msg, dedupe_key)):
+                                           or self._already_delivered(msg, dedupe_key, quote)):
                 self.logger.info("[%s] Slave message was delivered before; skipping.", xid)
                 self._release_pending_slave_message(dedupe_key)
                 return msg
@@ -471,12 +516,13 @@ class SlaveMessageProcessor(LocaleMixin):
             if part:
                 whole = slave_origin_uid, part["id"]
                 if not sticker and not msg.commands and (msg.type == MsgType.Text or (
-                        msg.type in (MsgType.Image, MsgType.Animation, MsgType.Video) and msg.file and not msg.text)):
-                    self._collect_part(whole, key, msg, msg_template, silent)
+                        msg.type in (MsgType.Image, MsgType.Animation, MsgType.Video) and msg.file
+                        and msg.text in ("", quote_of(msg)))):
+                    self._collect_part(whole, key, msg, msg_template, silent, reply_to=target)
                     return msg
                 # It cannot be in a message with others, so it follows those before it.
                 self._send_parts(whole)
-            elif not sticker and self._join_run(aggregation, key, msg, msg_template, digest, silent):
+            elif not sticker and target is None and self._join_run(aggregation, key, msg, msg_template, digest, silent):
                 assert msg.file is not None
                 msg.file.close()
                 self._release_pending_slave_message(dedupe_key)
@@ -489,7 +535,7 @@ class SlaveMessageProcessor(LocaleMixin):
                                       or sent_time is not None)):
                     with aggregation.independent(key):
                         aggregation.close_source_routes(key)
-                        if msg.type in (MsgType.Image, MsgType.Animation) and not msg.commands:
+                        if msg.type in (MsgType.Image, MsgType.Animation) and not msg.commands and target is None:
                             member = make_source_member(
                                 ETMMsg.from_efbmsg(msg, self.chat_manager), source_time=self._source_time(msg),
                                 display_prefix=msg_template.removesuffix(":"))
@@ -498,10 +544,10 @@ class SlaveMessageProcessor(LocaleMixin):
                             aggregation.follow_image(key, member, digest, lead=not sticker and (
                                 msg.type == MsgType.Image or sent_time is not None))
                         self.dispatch_message(msg, msg_template, old_msg_id, tg_dest, thread_id, silent,
-                                              dedupe_key=dedupe_key)
+                                              dedupe_key=dedupe_key, target_msg_id_override=target)
                 else:
                     self.dispatch_message(msg, msg_template, old_msg_id, tg_dest, thread_id, silent,
-                                          dedupe_key=dedupe_key)
+                                          dedupe_key=dedupe_key, target_msg_id_override=target)
         except PictureFillError:
             raise  # The middleware keeps the picture and sends it again.
         except Exception as e:
@@ -539,7 +585,7 @@ class SlaveMessageProcessor(LocaleMixin):
         return msg
 
     def _collect_part(self, whole: tuple[str, object], key: tuple[str, int, str | None], msg: Message,
-                      msg_template: str, silent: bool) -> None:
+                      msg_template: str, silent: bool, reply_to: TelegramMessageID | None = None) -> None:
         """Keep a part until the last one of its source message comes, to send them as one Telegram message."""
         member = self._new_part(key, msg, msg_template)
         if msg.file:
@@ -549,7 +595,7 @@ class SlaveMessageProcessor(LocaleMixin):
             if collected is None:
                 timer = threading.Timer(self.PARTS_WAIT_SECONDS, self._send_parts, (whole,))
                 timer.daemon = True
-                collected = self._collected_parts[whole] = _CollectedParts(key, timer, [])
+                collected = self._collected_parts[whole] = _CollectedParts(key, timer, [], reply_to=reply_to)
                 timer.start()
             collected.parts.append((msg, msg_template, member))
             collected.silent = collected.silent and silent
@@ -628,6 +674,7 @@ class SlaveMessageProcessor(LocaleMixin):
         before = member_message(previous)
         msg.vendor_specific = {**(msg.vendor_specific or {}),
                                MESSAGE_PART_VENDOR_KEY: message_part(before), REPLY_TO_VENDOR_KEY: reply_to(before)}
+        put_quote_in_front(msg, quote_of(before))
         return apply_member_event(previous, MemberEvent.NEW_REVISION, self._part_member(
             msg, msg_template, source_revision=previous["source_revision"] + 1,
             received_time=previous["received_time"], source_time=previous["source_time"])).member
@@ -650,12 +697,15 @@ class SlaveMessageProcessor(LocaleMixin):
             return
         collected.timer.cancel()
         aggregation, key, parts = self.bot.live_aggregation, collected.key, collected.parts
+        answered = collected.reply_to
         while parts:
             size = len(parts)
             try:
                 members = [member for _, _, member in parts]
-                if not aggregation.join_run(key, members, silent=collected.silent, digest=collected.digest):
-                    size = aggregation.send_parts(key, members, silent=collected.silent, digest=collected.digest)
+                if answered is not None or not aggregation.join_run(
+                        key, members, silent=collected.silent, digest=collected.digest):
+                    size = aggregation.send_parts(key, members, silent=collected.silent, digest=collected.digest,
+                                                  reply_to=answered)
                 if not size:
                     size = 1
                     msg, msg_template, member = parts[0]
@@ -663,14 +713,17 @@ class SlaveMessageProcessor(LocaleMixin):
                         aggregation.close_source_routes(key)
                         self.dispatch_message(msg, msg_template, None, TelegramChatID(key[1]),
                                               TelegramTopicID(int(key[2])) if key[2] is not None else None,
-                                              collected.silent, dedupe_key=member_identity(member))
+                                              collected.silent, dedupe_key=member_identity(member),
+                                              target_msg_id_override=answered)
                     del parts[0]
+                    answered = None
                     continue
             except Exception:
                 self.logger.exception("[%s] %d parts of the message were not queued.", parts[0][0].uid, size)
             for _, _, member in parts[:size]:
                 self._release_pending_slave_message(member_identity(member))
             del parts[:size]
+            answered = None
 
     def send_all_parts(self) -> None:
         """Queue the parts of every message whose last part did not come yet."""

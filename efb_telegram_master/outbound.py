@@ -199,7 +199,10 @@ REQUIRED_SENDER_OPERATIONS = frozenset({
     "delete_message",
 })
 # A send that quotes a message names the bot that posted it; another bot can still send it without the quote.
-REPLY_SENDER_OPERATIONS = frozenset({"send_photo", "send_animation", "send_document", "send_sticker"})
+REPLY_SENDER_OPERATIONS = frozenset({
+    "send_message", "send_photo", "send_animation", "send_document", "send_sticker", "send_video", "send_voice",
+    "send_audio", "send_location", "send_venue",
+})
 _DIRECT_MEDIA_ARGUMENTS = {
     "send_animation": _DirectMediaArgument(1, "animation", Animation),
     "send_audio": _DirectMediaArgument(1, "audio", Audio),
@@ -2538,9 +2541,9 @@ class OutboundQueue:
                 logical = context["retry_context"]
                 self.connection.execute(
                     "UPDATE outbound_queue SET operation='send_message', payload=?, log_context=?, "
-                    "required_sender_bot_id=NULL WHERE id=?",
+                    "required_sender_bot_id=? WHERE id=?",
                     (self.encode_payload((), {"chat_id": logical["key"][1], "text": ""}),
-                     encode_aggregation(logical), row_id),
+                     encode_aggregation(logical), logical.get("required_sender"), row_id),
                 )
             self.connection.execute(
                 "UPDATE outbound_queue SET delivery_hold=NULL WHERE id=? AND delivery_state=? AND delivery_hold=?",

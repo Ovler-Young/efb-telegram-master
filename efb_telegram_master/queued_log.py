@@ -22,9 +22,13 @@ MESSAGE_PART_VENDOR_KEY = "blueset.telegram.message_part"
 
 Part 1 has the message's own uid, part n this uid with ``_<n-1>`` added."""
 REPLY_TO_VENDOR_KEY = "blueset.telegram.reply_to"
-"""Set by a slave on a reply whose text quotes the answered message already: the uid of that message, in the same chat.
+"""Set by a slave on a reply that it quotes by hand: the uid of the answered message, in the same chat.
 
-It is only kept in the message log; with a ``target``, Telegram would show the reply a second time."""
+It is kept in the message log. The slave sets no ``target``: with one, Telegram would show the reply a second time."""
+QUOTE_VENDOR_KEY = "blueset.telegram.quote"
+"""Set by such a slave on the first message of a reply: the quote of the answered message, which is not in its text.
+
+The quote goes in front of the text where a Telegram reply alone would not show what is answered."""
 
 
 class MessagePart(TypedDict):
@@ -83,6 +87,29 @@ def message_part(message: Message) -> MessagePart | None:
     return (getattr(message, "vendor_specific", None) or {}).get(MESSAGE_PART_VENDOR_KEY)
 
 
+def quote_of(message: Message) -> str:
+    return (getattr(message, "vendor_specific", None) or {}).get(QUOTE_VENDOR_KEY) or ""
+
+
+def put_quote_in_front(message: Message, quote: str) -> None:
+    """Start the text with the quote of the answered message, and move what points into the text along."""
+    text = message.text or ""
+    if not quote or text.startswith(quote):
+        return
+    length = len(quote)
+    emoji = body_custom_emoji(message)
+    mentions = list(message.substitutions.items()) if message.substitutions else []
+    message.substitutions = None
+    message.text = quote + text
+    message.vendor_specific = {**(message.vendor_specific or {}), QUOTE_VENDOR_KEY: quote}
+    if emoji:
+        message.vendor_specific[BODY_EMOJI_VENDOR_KEY] = [
+            (start + length, end + length, emoji_id) for (start, end), emoji_id in emoji.items()]
+    if mentions:
+        message.substitutions = Substitutions(
+            {(start + length, end + length): chat for (start, end), chat in mentions})
+
+
 def reply_to(message: Message) -> str | None:
     return (getattr(message, "vendor_specific", None) or {}).get(REPLY_TO_VENDOR_KEY)
 
@@ -121,6 +148,8 @@ def snapshot(message: ETMMsg) -> LogMessage:
     answered = reply_to(message)
     if answered:
         result.vendor_specific = {**(result.vendor_specific or {}), REPLY_TO_VENDOR_KEY: answered}
+    if quote_of(message):
+        result.vendor_specific = {**(result.vendor_specific or {}), QUOTE_VENDOR_KEY: quote_of(message)}
     return result
 
 
