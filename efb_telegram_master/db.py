@@ -1,5 +1,7 @@
 # coding=utf-8
 
+from __future__ import annotations
+
 import datetime
 import logging
 import pickle
@@ -56,6 +58,7 @@ from .utils import TelegramChatID, EFBChannelChatIDStr, TgChatMsgIDStr, message_
     chat_id_to_str, OldMsgID, chat_id_str_to_id, TelegramMessageID, TelegramTopicID, message_id_str_to_id, quote_text_key
 
 if TYPE_CHECKING:
+    from peewee import Expression, ModelCompoundSelectQuery, ModelSelect
     from . import TelegramChannel
     from .chat import ETMChatMember, ETMChatType
 
@@ -432,7 +435,7 @@ class DatabaseManager:
     _assoc_lock = threading.Lock()
     _assoc_cache: tuple[dict[str, list[str]], dict[str, list[str]], dict[tuple[str, str | None], str]] | None = None
 
-    def __init__(self, channel: 'TelegramChannel'):
+    def __init__(self, channel: 'TelegramChannel') -> None:
         self._metrics: Optional[DatabaseMetrics] = None
         self._chat_settings_lock = threading.RLock()
         self._text_aggregation_overrides: Dict[Tuple[str, str], bool] = {}
@@ -520,7 +523,7 @@ class DatabaseManager:
         self._metrics = metrics
 
     @observe_database_method("stop_worker")
-    def stop_worker(self):
+    def stop_worker(self) -> None:
         current_db = getattr(self, "_managed_database", database.obj)
         try:
             close_all = getattr(current_db, "close_all", None)
@@ -534,14 +537,14 @@ class DatabaseManager:
                 data_lock.close()
 
     @staticmethod
-    def _create_missing_tables():
+    def _create_missing_tables() -> None:
         """Create tables introduced after the original schema without touching existing data."""
         database.create_tables([
             ChatAssoc, MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, HistoryMigrationEntry, HistoryMigrationTarget,
             UserEmojiCache, QQStickerCache,
         ], safe=True)
 
-    def _check_and_run_migrations(self):
+    def _check_and_run_migrations(self) -> None:
         """Upgrade missing nullable columns independently, then add lookup indexes.
 
         The caller holds the schema transaction. Unlike a version cascade, this
@@ -557,7 +560,7 @@ class DatabaseManager:
         self._create_lookup_indexes(database.obj)
         self._create_unique_association_indexes()
 
-    def _create_unique_association_indexes(self):
+    def _create_unique_association_indexes(self) -> None:
         """Keep one row per chat and per topic, then enforce it with unique indexes.
 
         Duplicates are removed first: the oldest row wins for a chat link
@@ -579,7 +582,7 @@ class DatabaseManager:
                 f"CREATE UNIQUE INDEX IF NOT EXISTS {index} ON {model._meta.table_name} ({columns})")
 
     @staticmethod
-    def _create_lookup_indexes(db):
+    def _create_lookup_indexes(db) -> None:
         time_order = "time DESC NULLS LAST" if isinstance(db, PostgresqlDatabase) else "time DESC"
         for name, table, columns in (
             ("msglog_slave_lookup", "msglog", f"slave_origin_uid, slave_message_id, {time_order}"),
@@ -693,7 +696,7 @@ class DatabaseManager:
     @observe_database_method("add_chat_assoc")
     def add_chat_assoc(self, master_uid: EFBChannelChatIDStr,
                        slave_uid: EFBChannelChatIDStr,
-                       multiple_slave: bool = False):
+                       multiple_slave: bool = False) -> ChatAssoc:
         """
         Add chat associations (chat links).
         One Master channel with many Slave channel.
@@ -714,7 +717,7 @@ class DatabaseManager:
     @observe_database_method("relink_forum_binding")
     def relink_forum_binding(self, master_uid: EFBChannelChatIDStr,
                               topic_chat_id: TelegramChatID, message_thread_id: TelegramTopicID,
-                              slave_uid: EFBChannelChatIDStr):
+                              slave_uid: EFBChannelChatIDStr) -> None:
         """Atomically move one remote chat into a newly-created forum topic."""
         try:
             with database.atomic():
@@ -771,7 +774,7 @@ class DatabaseManager:
             return TgChatMsgIDStr(log.master_msg_id)
         return None
 
-    def pickle_misc_msg(self, message: EFBMessage, target_chat_id=None, topic=None) -> Optional[bytes]:
+    def pickle_misc_msg(self, message: EFBMessage, target_chat_id: int | None = None, topic: int | None = None) -> Optional[bytes]:
         """Pickle miscellaneous information of a message.
 
         Since 2.0.0b34, this would be a dict that reflects the following
@@ -850,7 +853,7 @@ class DatabaseManager:
     @observe_database_method("add_topic_assoc")
     def add_topic_assoc(self, topic_chat_id: TelegramChatID,
                        message_thread_id: TelegramTopicID,
-                       slave_uid: EFBChannelChatIDStr, ):
+                       slave_uid: EFBChannelChatIDStr, ) -> TopicAssoc:
         """
         Add topic associations (topic links).
         One Master channel with many Slave channel.
@@ -970,7 +973,7 @@ class DatabaseManager:
                                   msg: ETMMsg,
                                   master_message: Message,
                                   old_message_id: Optional[OldMsgID] = None,
-                                  sender_bot_id: Union[str, None, _SenderDefault] = _SenderDefault.INHERIT):
+                                  sender_bot_id: Union[str, None, _SenderDefault] = _SenderDefault.INHERIT) -> None:
         """Inherit an omitted sender from msg; explicit None identifies main."""
         if sender_bot_id is _SenderDefault.INHERIT:
             sender_bot_id = msg.sender_bot_id
@@ -1249,7 +1252,7 @@ class DatabaseManager:
             .order_by(MsgLog.time.desc(nulls="LAST")))
 
     @staticmethod
-    def _source_message_ids(origin_uid: str, source_id: str):
+    def _source_message_ids(origin_uid: str, source_id: str) -> ModelCompoundSelectQuery:
         """Ids of the logs for one source message, found through the source indexes only.
 
         Matching both sources in one OR condition forces PostgreSQL to scan every log row,
@@ -1450,7 +1453,7 @@ class DatabaseManager:
             ).execute()
 
     @observe_database_method("get_recent_slave_chats")
-    def get_recent_slave_chats(self, master_chat_id: TelegramChatID, limit=5) -> List[EFBChannelChatIDStr]:
+    def get_recent_slave_chats(self, master_chat_id: TelegramChatID, limit: int = 5) -> List[EFBChannelChatIDStr]:
         query = MsgLog \
             .select(MsgLog.slave_origin_uid, fn.MAX(MsgLog.time)) \
             .where(MsgLog.master_msg_id.startswith("{}.".format(master_chat_id))) \
@@ -1563,7 +1566,7 @@ class DatabaseManager:
         slave_chat_id: EFBChannelChatIDStr,
         target_chat_id: int,
         message_thread_id: Optional[TelegramTopicID] = None,
-    ):
+    ) -> Expression:
         thread_value = str(message_thread_id) if message_thread_id is not None else None
         base_filter = (
             (HistoryMigrationEntry.slave_chat_id == str(slave_chat_id)) &
@@ -1668,14 +1671,14 @@ class DatabaseManager:
         return count
 
     @staticmethod
-    def _history_entry_target():
+    def _history_entry_target() -> ModelSelect[HistoryMigrationTarget]:
         return HistoryMigrationTarget.select(HistoryMigrationTarget.generation).where(
             (HistoryMigrationTarget.slave_chat_id == HistoryMigrationEntry.slave_chat_id) &
             (HistoryMigrationTarget.target_chat_id == HistoryMigrationEntry.target_chat_id) &
             (HistoryMigrationTarget.message_thread_id == fn.COALESCE(HistoryMigrationEntry.message_thread_id, ""))
         )
 
-    def _reclaim_inactive_history_at_startup(self):
+    def _reclaim_inactive_history_at_startup(self) -> None:
         # The data-directory lock is held and this manager has not been exposed
         # to preparation workers yet. Never run this sweep during preparation.
         after_id = 0

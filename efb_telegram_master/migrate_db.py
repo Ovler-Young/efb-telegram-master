@@ -5,6 +5,8 @@ writers must be stopped. The outbound queue moves too; its SQLite file and media
 place.
 """
 
+from __future__ import annotations
+
 import argparse
 import datetime
 import hashlib
@@ -26,7 +28,7 @@ from typing import Iterator, Optional
 
 from peewee import (
     AutoField, BigIntegerField, BlobField, BooleanField, CharField, CompositeKey, DateTimeField, DoubleField, FloatField,
-    IntegerField, Model, TextField, chunked,
+    Database, IntegerField, Model, TextField, chunked,
 )
 from ruamel.yaml import YAML
 
@@ -103,7 +105,7 @@ def _fingerprint(path: Path) -> dict:
     return result
 
 
-def _read_import(db) -> Optional[dict]:
+def _read_import(db: Database) -> Optional[dict]:
     tables = set(db.get_tables(schema=current_schema(db)))
     if IMPORT_TABLE not in tables:
         return None
@@ -352,7 +354,7 @@ def _fields(model, columns=None):
     return fields if columns is None else [model._meta.columns[name] for name in columns]
 
 
-def _order(model, fields, *, postgres=False):
+def _order(model, fields, *, postgres=False) -> str:
     primary = model._meta.primary_key
     if isinstance(primary, CompositeKey):
         ordered = [model._meta.fields[name] for name in primary.field_names]
@@ -396,7 +398,7 @@ def _source_rows(source: sqlite3.Connection, model, columns=None, replaced=None)
         cursor.close()
 
 
-def _hash_row(digest, row) -> None:
+def _hash_row(digest: hashlib._Hash, row) -> None:
     # Length-prefixed fields make boundaries unambiguous without hex/JSON copies
     # of media BLOBs. Memory is bounded by a batch, or one queue row, not a table.
     for value in row:
@@ -678,7 +680,7 @@ def _recovery_columns(models, manifest):
     return columns
 
 
-def _validate_recovery_extras(source, db, columns):
+def _validate_recovery_extras(source: sqlite3.Connection, db, columns) -> None:
     """Old projections may omit only empty tables and NULL added fields, on both sides."""
     for label, tables, execute, actual_columns in (
         ("Source", _source_tables(source), source.execute,
@@ -820,7 +822,7 @@ def _queue_target_digest(db, table: str, batch_size: int) -> dict:
                        for row in cursor)
 
 
-def _import_queue(db, directory: Path, archive: Path, expected: dict, batch_size: int) -> dict:
+def _import_queue(db: Database, directory: Path, archive: Path, expected: dict, batch_size: int) -> dict:
     """Move the SQLite outbound queue into PostgreSQL, or verify an earlier move.
 
     Reads the live queue under the caller's write fence: its rows keep naming the
@@ -892,7 +894,7 @@ def _import_queue(db, directory: Path, archive: Path, expected: dict, batch_size
     return record
 
 
-def _import_tables(db, directory: Path, archive: Path, queue_summary: dict | None, batch_size: int) -> dict:
+def _import_tables(db: Database, directory: Path, archive: Path, queue_summary: dict | None, batch_size: int) -> dict:
     source_path = directory / "tgdata.db"
     queue_path = directory / QUEUE_FILE
     with (
