@@ -768,7 +768,8 @@ class LiveTextAggregation:
         args, kwargs = self.queue.decode_payload_raw(row.payload)
         quoted = kwargs.get("reply_to_message_id")
         log = self.manager.channel.db.get_msg_log(
-            master_msg_id=TgChatMsgIDStr(f"{row.telegram_chat_id}.{quoted}"), include_managed_alt=True) if quoted else None
+            master_msg_id=TgChatMsgIDStr(f"{row.telegram_chat_id}.{quoted}"),
+            include_managed_alt=True) if quoted else None
         if log is None or not log.aggregate or log.master_msg_id.endswith(f".{quoted}"):
             return row
         kwargs["reply_to_message_id"] = int(log.master_msg_id.rsplit(".", 1)[1])
