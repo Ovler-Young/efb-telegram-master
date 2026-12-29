@@ -109,7 +109,7 @@ class QueuedCompletionDecision:
 class QueuedChatMigrationRetry(Exception):
     """Retry a retained call after handling Telegram chat migration."""
 
-    def __init__(self, message: str, retry_delay: float = 0.0):
+    def __init__(self, message: str, retry_delay: float = 0.0) -> None:
         super().__init__(message)
         self.retry_delay = retry_delay
 
@@ -127,6 +127,7 @@ class QueuedDbLogContext(NamedTuple):
 
 if TYPE_CHECKING:
     from . import TelegramChannel
+    from .etm_metrics import MetricsServer
     from .message import ETMMsg
     from .utils import OldMsgID
 
@@ -196,7 +197,7 @@ class ReplyTarget(Protocol):
 class AsyncTelegramRuntime:
     """Thread-safe bridge into the PTB 22 event loop."""
 
-    def __init__(self, logger: logging.Logger):
+    def __init__(self, logger: logging.Logger) -> None:
         self.logger = logger
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._ready = threading.Event()
@@ -205,7 +206,7 @@ class AsyncTelegramRuntime:
         self._owns_loop_thread = False
         self._lock = threading.Lock()
 
-    def bind_loop(self, loop: asyncio.AbstractEventLoop, *, owns_thread: bool = False):
+    def bind_loop(self, loop: asyncio.AbstractEventLoop, *, owns_thread: bool = False) -> None:
         old_loop = None
         old_thread = None
         with self._lock:
@@ -227,7 +228,7 @@ class AsyncTelegramRuntime:
             old_loop.call_soon_threadsafe(old_loop.stop)
             old_thread.join(timeout=5)
 
-    def clear_loop(self, expected_loop: Optional[asyncio.AbstractEventLoop] = None):
+    def clear_loop(self, expected_loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
         with self._lock:
             if expected_loop is not None and self._loop is not expected_loop:
                 self.logger.debug(
@@ -242,7 +243,7 @@ class AsyncTelegramRuntime:
             self._owns_loop_thread = False
             self._ready.clear()
 
-    def _ensure_background_loop(self):
+    def _ensure_background_loop(self) -> None:
         with self._lock:
             if self._ready.is_set() and self._loop is not None:
                 return
@@ -251,7 +252,7 @@ class AsyncTelegramRuntime:
 
             started = threading.Event()
 
-            def runner():
+            def runner() -> None:
                 loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
                 self.bind_loop(loop, owns_thread=True)
@@ -277,7 +278,7 @@ class AsyncTelegramRuntime:
         if not started.wait(timeout=30):
             raise RuntimeError("Failed to start Telegram runtime loop thread.")
 
-    def shutdown(self):
+    def shutdown(self) -> None:
         loop = None
         thread = None
         with self._lock:
@@ -330,7 +331,7 @@ class AsyncTelegramRuntime:
 class SyncBotFacade:
     """Expose PTB 22 async Bot methods through synchronous wrappers."""
 
-    def __init__(self, bot: telegram.Bot, runtime: AsyncTelegramRuntime):
+    def __init__(self, bot: telegram.Bot, runtime: AsyncTelegramRuntime) -> None:
         self._bot = bot
         self._runtime = runtime
 
@@ -356,7 +357,7 @@ class QueuedSendPlaceholder:
     _queued_execution_pending: bool = True
     sender_bot_id: Optional[str] = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.chat = SimpleNamespace(id=self.chat_id)
 
 
@@ -371,7 +372,7 @@ class SendReceipt:
     def __getattr__(self, item: str):
         return getattr(self.message, item)
 
-    def __bool__(self):
+    def __bool__(self) -> bool:
         return self.message is not None
 
     @property
@@ -494,7 +495,7 @@ class TelegramBotManager(LocaleMixin):
         # than the worker count turns extra workers into waiting threads.
         return max(1, int(round(cls._parse_send_worker_count(config) * multiplier)))
 
-    def __init__(self, channel: 'TelegramChannel'):
+    def __init__(self, channel: 'TelegramChannel') -> None:
         self.channel: 'TelegramChannel' = channel
         config = self.channel.config
         self._transfer_min_mbps = parse_transfer_min_mbps(config.get("transfer_min_mbps"))
@@ -815,7 +816,7 @@ class TelegramBotManager(LocaleMixin):
 
         return wrapper
 
-    def _add_base_dispatchers(self):
+    def _add_base_dispatchers(self) -> None:
         whitelist_filter = ~Filters.user(user_id=self.admins)
         self.dispatcher.add_handler(
             MessageHandler(whitelist_filter, self.as_async_callback(lambda update, context: None))
@@ -1001,7 +1002,7 @@ class TelegramBotManager(LocaleMixin):
             *args, **self._upload_timeout_kwargs(args, self._strip_private_queue_metadata(kwargs)))
 
     @staticmethod
-    def _parse_metrics_config(metrics_cfg: object, logger) -> tuple[int, Optional[tuple[str, int]]]:
+    def _parse_metrics_config(metrics_cfg: object, logger: logging.Logger) -> tuple[int, Optional[tuple[str, int]]]:
         top_n = 20
         if metrics_cfg is None:
             return top_n, None
@@ -1032,7 +1033,7 @@ class TelegramBotManager(LocaleMixin):
 
         return top_n, (host, port)
 
-    def _start_metrics_endpoint(self, host: str, port: int):
+    def _start_metrics_endpoint(self, host: str, port: int) -> MetricsServer | None:
         from .etm_metrics import start_metrics_server
 
         try:
@@ -1105,7 +1106,7 @@ class TelegramBotManager(LocaleMixin):
                 occupancy[scope] = max(occupancy[scope], value)
         return occupancy
 
-    def _init_bot_pool(self, aux_configs: list, config: dict, channel: 'TelegramChannel'):
+    def _init_bot_pool(self, aux_configs: list, config: dict, channel: 'TelegramChannel') -> None:
         """Initialize the auxiliary bot pool from config."""
         main_token = config['token']
         seen_tokens = {main_token}
@@ -1140,7 +1141,7 @@ class TelegramBotManager(LocaleMixin):
             self.bot_pool = BotPool(aux_bots, self)
             self.logger.info("Initialized bot pool with %d auxiliary bot(s)", len(aux_bots))
 
-    def _create_queued_message_placeholder(self, chat_id: int, task_id: str):
+    def _create_queued_message_placeholder(self, chat_id: int, task_id: str) -> QueuedSendPlaceholder:
         """Create a placeholder message object for queued execution."""
         placeholder = QueuedSendPlaceholder(
             chat_id=chat_id,
@@ -1478,7 +1479,7 @@ class TelegramBotManager(LocaleMixin):
         return content_key, content_index, content, positional
 
     def _queued_completion_result(
-        self, row, args: tuple, kwargs: dict, result: object, selection: SenderSelection,
+        self, row: QueuedCall, args: tuple, kwargs: dict, result: object, selection: SenderSelection,
     ) -> object:
         uncut = kwargs.get("_live_aggregate") or RICH_MEDIA_KEY in kwargs
         content = None if uncut else self._queued_full_content(row.operation, args, kwargs)
@@ -1932,7 +1933,7 @@ class TelegramBotManager(LocaleMixin):
         finally:
             file.seek(0)  # the picture may still be sent
 
-    def _queued_message(self, row) -> ETMMsg:
+    def _queued_message(self, row: QueuedCall) -> ETMMsg:
         """The slave message that a row delivers on its own."""
         from .queued_log import decode_aggregation
         assert row.log_context is not None
@@ -2305,10 +2306,10 @@ class TelegramBotManager(LocaleMixin):
         )
         return QueuedCompletionDecision(QueuedCompletionKind.TERMINAL_FAILURE)
 
-    def reopen_aggregation(self, row) -> None:
+    def reopen_aggregation(self, row: QueuedCall) -> None:
         self.live_aggregation.reopen(row)
 
-    def finish_discarded_delivery(self, row) -> None:
+    def finish_discarded_delivery(self, row: QueuedCall) -> None:
         """Finish the source delivery of a row that was discarded or held instead of sent."""
         self._run_database_update_callback(self._pop_queued_completion_callback(row.id))
 
@@ -2322,7 +2323,7 @@ class TelegramBotManager(LocaleMixin):
             for slave_id in slave_ids:
                 self.bot_pool.remove_failed_membership_affinity(slave_id, sender_bot_id)
 
-    def _queued_send_worker(self):
+    def _queued_send_worker(self) -> None:
         self.logger.debug("Outbound queue worker started")
         try:
             while not self._send_worker_stop.is_set() and not self._outbound_scheduler.stopping:
@@ -2401,7 +2402,7 @@ class TelegramBotManager(LocaleMixin):
                 return cls.TELEGRAM_RATE_LIMIT_FALLBACK_SECONDS
         return None
 
-    def _run_database_update_callback(self, on_complete: Optional[Callable[[], None]]):
+    def _run_database_update_callback(self, on_complete: Optional[Callable[[], None]]) -> None:
         if on_complete is None:
             return
         try:
@@ -2417,7 +2418,7 @@ class TelegramBotManager(LocaleMixin):
         *,
         sender_bot_id: Optional[str] = None,
         on_complete: Optional[Callable[[], None]] = None,
-    ):
+    ) -> None:
         """Write a sent Telegram message to the database once."""
         try:
             etm_msg.type_telegram = get_msg_type(real_tg_msg)
@@ -2447,7 +2448,7 @@ class TelegramBotManager(LocaleMixin):
         *,
         sender_bot_id: Optional[str] = None,
         on_complete: Optional[Callable[[], None]] = None,
-    ):
+    ) -> None:
         """Write database mapping after a blocking send has succeeded."""
         self._write_database_update(
             etm_msg,
@@ -2457,7 +2458,7 @@ class TelegramBotManager(LocaleMixin):
             on_complete=on_complete,
         )
 
-    def stop_queued_worker(self):
+    def stop_queued_worker(self) -> None:
         """Set the queue stop boundary, then wait for its bounded drain."""
         self.logger.debug("Stopping outbound queue worker...")
         if hasattr(self, '_outbound_scheduler'):
@@ -2703,7 +2704,7 @@ class TelegramBotManager(LocaleMixin):
     def get_me(self, *args, **kwargs) -> User:
         return cast(User, self._call_direct_operation("get_me", args, kwargs))
 
-    def session_expired(self, update: Update, context: CallbackContext):
+    def session_expired(self, update: Update, context: CallbackContext) -> None:
         assert isinstance(update, Update)
         assert update.effective_message
         assert update.effective_chat
@@ -2837,7 +2838,7 @@ class TelegramBotManager(LocaleMixin):
     def set_chat_description(self, *args, **kwargs) -> bool:
         return cast(bool, self._enqueue_blocking_api_operation("set_chat_description", args, kwargs))
 
-    def polling(self, drop_pending_updates: bool = False, timeout: int | timedelta = 10):
+    def polling(self, drop_pending_updates: bool = False, timeout: int | timedelta = 10) -> None:
         """
         Poll message from Telegram Bot API.
         This method is blocking and is expected to run inside EFB's master poll thread.
@@ -2902,7 +2903,7 @@ class TelegramBotManager(LocaleMixin):
         """Let the sends in flight finish, for ``FINISH_SENDS_TIMEOUT`` at most, while messages are still taken."""
         self._outbound_scheduler.finish_running(self.FINISH_SENDS_TIMEOUT)
 
-    def graceful_stop(self):
+    def graceful_stop(self) -> None:
         """Gracefully stop the bot"""
         graceful_stop_lock = getattr(self, '_graceful_stop_lock', None)
         if graceful_stop_lock is None:
@@ -3007,7 +3008,7 @@ class TelegramBotManager(LocaleMixin):
         if thread is not None and thread.is_alive() and thread.ident != threading.get_ident():
             thread.join(timeout=self.SHUTDOWN_JOIN_GRACE)
 
-    def __del__(self):
+    def __del__(self) -> None:
         """Ensure cleanup on object destruction"""
         try:
             if hasattr(self, '_send_worker_stop') and hasattr(self, '_send_worker_thread'):

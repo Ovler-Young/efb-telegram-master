@@ -52,7 +52,7 @@ class AuxiliaryBot:
                  request_kwargs: Optional[dict] = None,
                  base_url: Optional[str] = None,
                  base_file_url: Optional[str] = None,
-                 local_mode: bool = False):
+                 local_mode: bool = False) -> None:
         self._token = token
         self._request_kwargs = dict(request_kwargs or {})
         self._base_kwargs: Dict[str, Any] = {}
