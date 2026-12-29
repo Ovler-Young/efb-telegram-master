@@ -22,9 +22,13 @@ MESSAGE_PART_VENDOR_KEY = "blueset.telegram.message_part"
 
 Part 1 has the message's own uid, part n this uid with ``_<n-1>`` added."""
 REPLY_TO_VENDOR_KEY = "blueset.telegram.reply_to"
-"""Set by a slave on a reply whose text quotes the answered message already: the uid of that message, in the same chat.
+"""Set by a slave on a reply whose text quotes the answered message: the uid of that message, in the same chat.
 
-It is only kept in the message log; with a ``target``, Telegram would show the reply a second time."""
+It is kept in the message log. The slave sets no ``target``: with one, Telegram would show the reply a second time."""
+QUOTED_HEAD_VENDOR_KEY = "blueset.telegram.quoted_head"
+"""Set by such a slave on the message whose text starts with the quote: the number of characters the quote takes.
+
+Where the answered message is shown in the same Telegram chat, the message goes out as a reply to it."""
 
 
 class MessagePart(TypedDict):

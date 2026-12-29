@@ -70,6 +70,7 @@ class AggregationContext(TypedDict):
     silent: NotRequired[bool | None]
     lead: NotRequired[SourceMember | None]  # A photo sent just before, which the batch may replace.
     incoming_boundary: NotRequired[bool]
+    reply_to: NotRequired[int | None]
     appendable: NotRequired[bool]
     container_id: NotRequired[str | None]
     routing_hint: NotRequired[bool]

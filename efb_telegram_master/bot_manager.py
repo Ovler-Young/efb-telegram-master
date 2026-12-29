@@ -938,12 +938,14 @@ class TelegramBotManager(LocaleMixin):
             raise QueueEnqueueError("_send_mode must be 'blocking', 'eventual' or 'low'.")
         quoted = None
         reply_to = queued_kwargs.get("reply_to_message_id")
+        if reply_to is not None:
+            # A reply target deleted in Telegram must not lose the message.
+            queued_kwargs["allow_sending_without_reply"] = True
         if operation in REPLY_SENDER_OPERATIONS and reply_to is not None:
             # Telegram lets a bot quote its own message but not another bot's, so the bot that posted the
-            # message sends the reply. If it cannot, or the message was deleted, the media goes out unquoted.
+            # message sends the reply. If it cannot, the media goes out unquoted.
             quoted = self.channel.db.get_msg_log(master_msg_id=TgChatMsgIDStr(
                 f"{self._queued_chat_id_argument(operation, args, queued_kwargs)}.{reply_to}"))
-            queued_kwargs["allow_sending_without_reply"] = True
         sticker = queued_kwargs.pop(STICKER_KEY, None)
         if sticker is not None:
             # Queue the sticker instead of the picture; its row keeps the picture in case Telegram refuses the sticker.

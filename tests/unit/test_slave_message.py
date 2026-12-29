@@ -401,6 +401,7 @@ def test_new_slave_message_claims_pending_before_dispatch():
     processor.db.get_msg_log.assert_not_called()
     processor.dispatch_message.assert_called_once_with(
         message, "__template__", None, 123, None, False, dedupe_key=key,
+        target_msg_id_override=None,
     )
 
 
@@ -596,6 +597,7 @@ def test_media_edit_lands_where_the_source_was_sent_when_the_chat_moved():
     processor.db.get_source_message_logs.assert_called_once_with("tests.mocks.slave __chat_id__", "__msg_id__")
     processor.dispatch_message.assert_called_once_with(
         message, "__template__", (-100999, 5), 123, None, False, dedupe_key=None,
+        target_msg_id_override=None,
     )
     assert message.vendor_specific == {"_edit_in_place": True, "_sender_bot_id": "777"}
 
@@ -614,6 +616,7 @@ def test_edits_in_the_current_destination_or_without_media_keep_their_route(edit
     processor.db.get_source_message_logs.assert_not_called()
     processor.dispatch_message.assert_called_once_with(
         message, "__template__", old_msg_id, 123, None, False, dedupe_key=None,
+        target_msg_id_override=None,
     )
     assert not (message.vendor_specific or {}).get("_edit_in_place")
 

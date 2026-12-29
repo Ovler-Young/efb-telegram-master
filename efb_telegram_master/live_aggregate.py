@@ -418,11 +418,12 @@ class LiveTextAggregation:
         self.scheduler.wake_event.set()
 
     def send_parts(self, key: AggregationKey, parts: list[SourceMember], *, silent: bool = False,
-                   digest: bytes | None = None) -> int:
+                   digest: bytes | None = None, reply_to: int | None = None) -> int:
         """Queue the first parts of a source message as one Telegram message, as many as it can hold.
 
         Returns how many these are, 0 if the first part needs independent delivery. ``digest`` is the
-        hash of the last part's picture, which an identical picture joins as "(+1)".
+        hash of the last part's picture, which an identical picture joins as "(+1)". A message that
+        replies to ``reply_to`` takes no later messages.
         """
         size = self._fitting_parts(parts)
         if not size:
@@ -436,11 +437,15 @@ class LiveTextAggregation:
             stream = self.streams.setdefault(key, _Stream())
             self.close(key, CloseReason.INDEPENDENT_DELIVERY)
             stream.recent, stream.last_new = [now], now
-            self._enqueue_batch(stream, AggregationContext(
+            context = AggregationContext(
                 format_version=1, kind=ContextKind.LOGICAL, key=key, members=parts[:size], base=None, inherit=False,
                 generation=stream.generation, recent=stream.recent, last_new=now, waiting=False, due=now,
-                silent=silent, lead=None), self._existing_tail(stream) or prior_tail)
-            if size == len(parts):
+                silent=silent, lead=None)
+            if reply_to is not None:
+                # What came after would read as part of the reply.
+                context.update(reply_to=reply_to, appendable=False, incoming_boundary=True)
+            self._enqueue_batch(stream, context, self._existing_tail(stream) or prior_tail)
+            if size == len(parts) and reply_to is None:
                 stream.digest, stream.image_row = digest, stream.tail
                 if any("media" in part for part in parts):
                     self._start_run(stream, parts[0])
@@ -711,6 +716,8 @@ class LiveTextAggregation:
                 kwargs["caption"] = str(kwargs.pop("text")).replace(RICH_MEDIA_SLOT, "")
         elif context["key"][2] is not None:
             kwargs["message_thread_id"] = int(context["key"][2])
+        if context.get("reply_to") is not None and operation == "send_message":
+            kwargs.update(reply_to_message_id=context["reply_to"], allow_sending_without_reply=True)
         if rendered.media and operation != "edit_message_caption":
             kwargs[RICH_MEDIA_KEY] = [_INPUT_MEDIA[kind](file) for kind, file in rendered.media]
             if rendered.rich:
@@ -781,7 +788,7 @@ class LiveTextAggregation:
         if not size:
             return
         rest = AggregationContext({**context, "members": context["members"][size:], "base": None, "inherit": False,
-                                   "lead": None})
+                                   "lead": None, "reply_to": None})
         # Later texts join the rest, not this message.
         context.update(members=context["members"][:size], appendable=False)
         rest_id, _ = self.queue.enqueue_many([], self.manager._queue_operation,
