@@ -159,6 +159,28 @@ def test_a_message_marked_as_rich_is_one_with_a_single_file_too_and_stays_one(ru
         f"Alice: TIME<br/>{text}[b.png]<br/>Alice: TIME<br/>two"]
 
 
+@pytest.mark.parametrize("aggregation", [False, True])
+@pytest.mark.parametrize("length", [1500, 5000])
+@pytest.mark.parametrize("sent", [False, True])
+def test_a_long_message_with_only_its_picture_marked_as_rich_stays_whole(
+        runtime, shown, aggregation, length, sent):  # noqa: F811
+    def mark_picture(message):
+        if message.file:
+            message.vendor_specific[MESSAGE_PART_VENDOR_KEY]["rich"] = True
+
+    runtime.channel.flag.config["text_aggregation"] = aggregation
+    slave_messages = processor(runtime)
+    send(slave_messages, "m", "x" * length, "a.png", "two", "three", adapt=mark_picture)
+    if sent:
+        drain(runtime)
+        assert [body(message) for message in shown.values()] == ["x" * length + "[a.png]two<br/>three"]
+    change(slave_messages, "m_2", "y" * length)
+    remove(slave_messages, "m_3")
+    drain(runtime)
+    assert [body(message) for message in shown.values()] == [
+        "x" * length + "[a.png]" + "y" * length + ("<br/><s>three</s>" if sent else "")]
+
+
 @pytest.mark.parametrize("size, kind", [
     (10 * 1024 * 1024, TGMsgType.Animation), (10 * 1024 * 1024 + 1, TGMsgType.Document)])
 def test_a_gif_too_large_for_telegram_to_show_inside_a_text_is_a_file_there(runtime, size, kind):  # noqa: F811

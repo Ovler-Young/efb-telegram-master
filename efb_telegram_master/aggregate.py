@@ -79,6 +79,7 @@ class RenderedAggregate:
     text: str
     ranges: List[MemberRange]
     media: List[Tuple[TGMsgType, object]]  # The files for the slots in the HTML.
+    rich: bool = False
 
 
 def member_identity(member: SourceMember) -> Tuple[str, str]:
@@ -256,9 +257,14 @@ def _author_html(header: str, member: SourceMember,
     return AuthorEmojiHeader(header, emoji, offset).html_with_emoji()
 
 
-def length_limit(confirmed: Optional[AggregatePayload], files: int) -> int:
+def is_rich(message: ETMMsg) -> bool:
+    """Whether this part asks for a rich message even with a single file."""
+    return bool((message_part(message) or {}).get("rich"))
+
+
+def length_limit(confirmed: Optional[AggregatePayload], files: int, rich: bool = False) -> int:
     """A photo's caption holds less text than a message, a message with files in its text more."""
-    if confirmed.get("caption") if confirmed else files == 1:
+    if confirmed.get("caption") if confirmed else files == 1 and not rich:
         return int(MessageLimit.CAPTION_LENGTH)
     return RICH_TEXT_LENGTH if files else int(MessageLimit.MAX_TEXT_LENGTH)
 
@@ -280,6 +286,7 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
     ranges: List[MemberRange] = []
     media: List[Tuple[TGMsgType, object]] = []
     messages = [member_message(member) for member in members]
+    rich = any(map(is_rich, messages))
     files = [shown_media(member, message) for member, message in zip(members, messages)]
     pictures = [file is not None and file[0] != TGMsgType.Voice for file in files]
     wholes = [whole_message(member, message) for member, message in zip(members, messages)]
@@ -372,11 +379,11 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
     if not text_parts:
         return RenderedAggregate("[message removed]", "[message removed]", [], [])
     if (not history and not _compact_status and
-            len("\n\n".join(text_parts)) > length_limit(confirmed, len(media)) and
+            len("\n\n".join(text_parts)) > length_limit(confirmed, len(media), rich) and
             any(member["status"] == MemberStatus.REDIRECTED for member in members)):
         return render_members(members, admin_id=admin_id, display_timezone=display_timezone,
                               confirmed=confirmed, author_emoji=author_emoji, _compact_status=True)
-    return RenderedAggregate("\n\n".join(html_parts), "\n\n".join(text_parts), ranges, media)
+    return RenderedAggregate("\n\n".join(html_parts), "\n\n".join(text_parts), ranges, media, rich)
 
 
 def make_aggregate(members: List[SourceMember], revision: int, *,
@@ -409,5 +416,5 @@ def aggregate_fits(members: List[SourceMember], *, max_members: int = 200,
             files <= (1 if confirmed and confirmed.get("caption") else RICH_MEDIA_LIMIT) and
             sum(kind == TGMsgType.Animation and not isinstance(file, str) for kind, file in rendered.media)
             <= max_animations and
-            len(rendered.text) <= length_limit(confirmed, files) and
+            len(rendered.text) <= length_limit(confirmed, files, rendered.rich) and
             len(pickle.dumps(payload_members, protocol=5)) <= max_payload_bytes)
