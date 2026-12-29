@@ -12,15 +12,17 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from telegram import InputMediaAnimation, InputMediaDocument, InputMediaPhoto, InputMediaVideo
 
 from .aggregate import (
-    ANIMATION_LIMIT, MemberEvent, MemberStatus, aggregate_fits, apply_member_event, is_rich, length_limit,
-    make_aggregate, member_identity, member_message, render_members, shown_media,
+    ANIMATION_LIMIT, AggregatePayload, MemberEvent, MemberStatus, SourceMember, aggregate_fits, apply_member_event,
+    is_rich, length_limit, make_aggregate, member_identity, member_message, render_members, shown_media,
 )
-from .aggregation_states import CloseReason, ContextKind, ContextState, needs_delivered_predecessor
+from .aggregation_states import (
+    AggregationContext, CloseReason, ContextKind, ContextState, SourceSplit, needs_delivered_predecessor,
+)
 from .msg_type import TGMsgType
 from .outbound import (
     RICH_MEDIA_KEY, RICH_MEDIA_LIMIT, RICH_MEDIA_SLOT, IllegalAggregationTransitionError, InputMediaVoiceNote,
@@ -28,6 +30,11 @@ from .outbound import (
 )
 from .queued_log import decode_aggregation, encode, encode_aggregation
 from .utils import removal_edit
+
+if TYPE_CHECKING:
+    import telegram
+
+    from .message import ETMMsg
 
 
 @dataclass
@@ -74,7 +81,7 @@ RUN_GAP_SECONDS = 15
 REPLACEMENT_SECONDS = 60
 
 
-def _in_order(members, added):
+def _in_order(members: list[SourceMember], added):
     """Add members; a picture that came late goes before those sent after it."""
     members = list(members)
     for member in added:
@@ -95,7 +102,7 @@ class LiveTextAggregation:
     BACKFILL_LATENESS_SECONDS = 5.0
     """Keep append eligibility in memory and every unpublished member durable."""
 
-    def __init__(self, manager):
+    def __init__(self, manager) -> None:
         self.manager = manager
         self.display_timezone = manager.channel.flag.timezone
         self.queue = manager._outbound_queue
@@ -149,7 +156,7 @@ class LiveTextAggregation:
         admins = self.manager.channel.config.get("admins", [])
         return admins[0] if admins else None
 
-    def fits(self, members, *, updating=False, confirmed=None):
+    def fits(self, members, *, updating=False, confirmed=None) -> bool:
         flag = self.manager.channel.flag
         return aggregate_fits(members, max_members=int(flag("text_aggregation_max_members")),
                               max_payload_bytes=int(flag("text_aggregation_max_payload_bytes")),
@@ -158,16 +165,16 @@ class LiveTextAggregation:
                               admin_id=self.admin_id, include_redirected_payload=not updating,
                               display_timezone=self.display_timezone, confirmed=confirmed)
 
-    def _tail_context(self, stream):
+    def _tail_context(self, stream: _Stream) -> AggregationContext | None:
         if stream.tail is None:
             return None
         payload = self.queue.aggregation_context(stream.tail)
         return decode_aggregation(payload) if payload else None
 
-    def _existing_tail(self, stream):
+    def _existing_tail(self, stream: _Stream):
         return stream.tail if stream.tail is not None and self.queue.contains(stream.tail) else None
 
-    def close(self, key, reason: str):
+    def close(self, key, reason: str) -> None:
         """End the current container for one source.
 
         Every caller states why (a ``CloseReason``): a silently closed container
@@ -192,7 +199,7 @@ class LiveTextAggregation:
                 )
                 self._close_counts.clear()
 
-    def reopen(self, row):
+    def reopen(self, row) -> None:
         """Rejoin the text run a discarded media row had ended.
 
         An undeliverable media row is removed without ever reaching Telegram, so
@@ -216,7 +223,7 @@ class LiveTextAggregation:
         stream.reopen()
         self.scheduler.wake_event.set()
 
-    def close_destination(self, chat_id, topic, replied_to=None):
+    def close_destination(self, chat_id, topic, replied_to=None) -> None:
         """New Telegram messages end every source stream in their destination; a photo they reply to stays."""
         with self.scheduler._lock:
             self.queue.close_aggregation_destination(chat_id, topic)
@@ -237,12 +244,12 @@ class LiveTextAggregation:
                 self.close(old_key, CloseReason.ROUTE_CHANGED)
         return prior_tail
 
-    def is_queued(self, identity) -> bool:
+    def is_queued(self, identity: tuple[str, str]) -> bool:
         """Whether a queued row is going to deliver this source; a held row is not."""
         row_id = self.pending_sources.get(identity)
         return row_id is not None and not self.queue.held(row_id)
 
-    def append(self, key, member, *, silent=False):
+    def append(self, key, member, *, silent=False) -> bool:
         """Return False only when this single source needs independent delivery."""
         key = tuple(key)
         identity = member_identity(member)
@@ -271,7 +278,7 @@ class LiveTextAggregation:
             self._add(stream, key, [member], prior_tail, silent)
             return True
 
-    def _add(self, stream, key, added, prior_tail, silent):
+    def _add(self, stream: _Stream, key, added, prior_tail, silent) -> None:
         """Add new members to the batch that is not sent yet, or queue them as the next one."""
         now = added[0]["received_time"].timestamp()
         stream.recent = [stamp for stamp in stream.recent if now - stamp < 3][-2:] + [now]
@@ -343,13 +350,13 @@ class LiveTextAggregation:
             stream.digest, stream.image_row = digest, stream.tail
             return True
 
-    def _batch_unsent_photo(self, stream, key):
+    def _batch_unsent_photo(self, stream: _Stream, key) -> None:
         """Turn a photo that still waits in the queue into a batch, so that the next picture goes out with it."""
         lead, row_id = stream.lead, stream.image_row
         if lead is None or row_id != stream.tail:
             return
 
-        def batch(request):
+        def batch(request) -> bytes | None:
             file = request["photo"]
             return encode_aggregation({
                 "format_version": 1, "kind": ContextKind.LOGICAL, "key": key,
@@ -363,7 +370,7 @@ class LiveTextAggregation:
             self.pending_sources[member_identity(lead)] = row_id
             self.manager._run_database_update_callback(self.manager._pop_queued_completion_callback(row_id))
 
-    def keep_photo(self, key, identity):
+    def keep_photo(self, key, identity) -> None:
         """Leave a photo that changes, or that somebody reacted to, out of the message with the pictures after it."""
         with self.scheduler._lock:
             stream = self.streams.get(tuple(key))
@@ -378,7 +385,7 @@ class LiveTextAggregation:
                 elif context.get("replaces") and identity in map(member_identity, context["members"]):
                     self.queue.keep_message(context["replaces"])
 
-    def _enqueue_batch(self, stream, context, predecessor):
+    def _enqueue_batch(self, stream: _Stream, context, predecessor) -> None:
         key = context["key"]
         request = QueueRequest("send_message", (), {"chat_id": key[1], "text": "", "_slave_id": key[0],
                                                      "_send_mode": "eventual"},
@@ -418,7 +425,7 @@ class LiveTextAggregation:
         return size
 
     @staticmethod
-    def _start_run(stream, member):
+    def _start_run(stream: _Stream, member) -> None:
         sent_time = member.get("sent_time")
         stream.run = (member["author_uid"], sent_time, sent_time) if sent_time is not None else None
 
@@ -458,14 +465,14 @@ class LiveTextAggregation:
             if reserved[0]:
                 self.scheduler._lock.release()
 
-    def follow_image(self, key, member, digest, *, lead):
+    def follow_image(self, key, member, digest, *, lead) -> None:
         stream = self.streams[tuple(key)]
         stream.lead = member if lead else None
         stream.digest = digest
         stream.last_new = member["received_time"].timestamp()
         self._start_run(stream, member)
 
-    def repeat(self, key, digest, member, *, silent=False):
+    def repeat(self, key, digest, member, *, silent=False) -> bool:
         """Add an image identical to the one just sent as a text member instead of sending it again."""
         with self.scheduler._lock:
             stream = self.streams.get(tuple(key))
@@ -497,7 +504,7 @@ class LiveTextAggregation:
             contexts.append(replace(request, predecessor_id=predecessor, log_context=encode_aggregation(context)))
         return contexts
 
-    def note_independent_enqueued(self, row_id, *, low=False):
+    def note_independent_enqueued(self, row_id, *, low=False) -> None:
         boundary = self._independent.get()
         if boundary is not None:
             key, predecessor, reserved = boundary
@@ -529,7 +536,7 @@ class LiveTextAggregation:
                 reserved[0] = False
                 self.scheduler._lock.release()
 
-    def deadline(self, row):
+    def deadline(self, row) -> float | None:
         # Scheduler heads deliberately omit contexts until a worker is available.
         if row.log_context is None:
             return None
@@ -687,7 +694,7 @@ class LiveTextAggregation:
             self.pending_sources[member_identity(member)] = row.id
         return result
 
-    def _with_photo(self, key, base, members):
+    def _with_photo(self, key: tuple[str, int, str | None], base, members):
         """The members of a photo just sent with the pictures after it, for one new message that takes its place.
 
         Telegram cannot add a picture to a photo. None if the photo stays: one that is older, that somebody
@@ -700,7 +707,7 @@ class LiveTextAggregation:
             and any("media" in member for member in members)
             and (datetime.datetime.now() - log.time).total_seconds() <= REPLACEMENT_SECONDS and self.fits(children)) else None
 
-    def _send_removal(self, row, context, log, member, selection):
+    def _send_removal(self, row, context: AggregationContext, log, member, selection):
         """Show the removal of a member in its own message."""
         operation, kwargs = self._removal_edit(log, member)
         message = self._with_file(member_message(member), log)
@@ -709,7 +716,7 @@ class LiveTextAggregation:
         return self.queue.materialize_aggregation(row.id, operation, kwargs, encode_aggregation(context), selection)
 
     @staticmethod
-    def _with_file(message, log):
+    def _with_file(message: ETMMsg, log):
         message.type_telegram = TGMsgType(log.media_type)
         message.file_id, message.file_unique_id = log.file_id, log.file_unique_id
         message.mime, message.file_bot_id = log.mime, log.file_bot_id
@@ -726,7 +733,7 @@ class LiveTextAggregation:
         kwargs["reply_to_message_id"] = int(log.master_msg_id.rsplit(".", 1)[1])
         return replace(row, payload=self.queue.encode_payload(args, kwargs))
 
-    def _split_batch(self, row, context):
+    def _split_batch(self, row, context: AggregationContext) -> None:
         """Keep the first members in the row, as many as one message can hold, and queue the others right behind it."""
         size = self._fitting_parts(context["members"])
         if not size:
@@ -744,7 +751,7 @@ class LiveTextAggregation:
         if stream.image_row == row.id:
             stream.image_row = rest_id
 
-    def _send_apart(self, row, context, container_id, member, selection):
+    def _send_apart(self, row, context: AggregationContext, container_id, member: SourceMember, selection):
         """Send a changed member as a message of its own, and queue the other changes of the row behind it."""
         key = context["key"]
         others = [update for update in context["updates"] if update is not member]
@@ -765,7 +772,7 @@ class LiveTextAggregation:
                       old_container_id=container_id, generation=context["generation"], members=[], handoff=False, frozen=True)
         return self.queue.materialize_aggregation(row.id, "send_message", kwargs, encode_aggregation(frozen), selection)
 
-    def _image_base(self, context):
+    def _image_base(self, context: AggregationContext):
         lead = context["lead"]
         resolved = self.manager.channel.db.resolve_source_member(*member_identity(lead),
                                                                  str(context["key"][1]), context["key"][2])
@@ -778,14 +785,14 @@ class LiveTextAggregation:
         return {"message_id": int(log.master_msg_id.rsplit(".", 1)[1]), "owner": log.sender_bot_id,
                 "aggregate": self._photo_aggregate(lead, log)}
 
-    def _photo_aggregate(self, lead, log):
+    def _photo_aggregate(self, lead: SourceMember, log) -> AggregatePayload:
         """A photo as a message whose caption has room for others."""
         lead = {**lead, "snapshot": encode(self._with_file(member_message(lead), log), None)}
         aggregate = make_aggregate([lead], 0, admin_id=self.admin_id, display_timezone=self.display_timezone)
         aggregate["caption"] = True
         return aggregate
 
-    def reconcile(self, row, receipt, sender_bot_id, file_bot_id=None):
+    def reconcile(self, row, receipt, sender_bot_id, file_bot_id=None) -> bool:
         context = decode_aggregation(row.log_context)
         if context is None:
             return False
@@ -806,7 +813,7 @@ class LiveTextAggregation:
                                               keep_replaced=keep_replaced)
         base = dict(message_id=receipt.message_id, owner=sender_bot_id, aggregate=saved.aggregate)
 
-        def update_successor(payload):
+        def update_successor(payload) -> bytes:
             successor = decode_aggregation(payload)
             if successor.get("inherit") and not successor.get("incoming_boundary") and tuple(successor["key"]) == tuple(context["key"]):
                 successor["base"] = base
@@ -856,7 +863,7 @@ class LiveTextAggregation:
         return True
 
     @staticmethod
-    def _confirm_media(aggregate, receipt, sender_bot_id):
+    def _confirm_media(aggregate: AggregatePayload, receipt, sender_bot_id) -> bool:
         """Keep the file IDs from Telegram's answer in the members: a later edit names every file again.
 
         Returns whether every file that Telegram had before is in the message.
@@ -877,7 +884,7 @@ class LiveTextAggregation:
             aggregate["caption"] = True
         return complete
 
-    def _reconcile_source(self, row, receipt, sender_bot_id, context, file_bot_id):
+    def _reconcile_source(self, row, receipt: telegram.Message | bool, sender_bot_id, context: AggregationContext, file_bot_id) -> bool:
         from .msg_type import get_msg_type
         member = context["member"]
         message = context["message"]
@@ -919,7 +926,7 @@ class LiveTextAggregation:
                 predecessor_id=self.container_tails.get(old.master_msg_id)
                     if self.container_tails.get(old.master_msg_id) and self.queue.contains(self.container_tails[old.master_msg_id]) else None))
         context["handoff"] = True
-        def update_successor(payload):
+        def update_successor(payload) -> bytes:
             successor = decode_aggregation(payload)
             if successor.get("member") and member_identity(successor["member"]) == member_identity(member):
                 successor["old_message_id"] = tuple(int(value) for value in saved.master_msg_id.rsplit(".", 1))
@@ -938,7 +945,7 @@ class LiveTextAggregation:
         return True
 
     @staticmethod
-    def _removal_edit(log, member):
+    def _removal_edit(log, member: SourceMember) -> tuple[str, dict[str, object]]:
         from ehforwarderbot.message import LinkAttribute
         source = member_message(member)
         prefix = member.get("display_prefix") or ""
@@ -950,7 +957,7 @@ class LiveTextAggregation:
         kwargs.update(chat_id=int(chat_id), message_id=int(message_id))
         return operation, kwargs
 
-    def removal_failed(self, row, sender_bot_id):
+    def removal_failed(self, row, sender_bot_id) -> None:
         """Keep an uneditable source output and record its removal with a notice."""
         context = decode_aggregation(row.log_context) if row.log_context else None
         if not context or context["kind"] != ContextKind.SOURCE or context["member"]["status"] != MemberStatus.REMOVED:
@@ -961,7 +968,7 @@ class LiveTextAggregation:
             reply_to_message_id=kwargs["message_id"], disable_notification=True, _send_mode="eventual"))])
         self._reconcile_source(row, True, sender_bot_id, context, context["message"].file_bot_id)
 
-    def remove_source_member(self, key, identity):
+    def remove_source_member(self, key, identity) -> bool:
         """Apply a confirmed source removal to one member, retaining its full saved source."""
         with self.scheduler._lock:
             log, previous, predecessor = self.source_state(key, identity)
@@ -1076,7 +1083,7 @@ class LiveTextAggregation:
                     previous.update(copy.deepcopy(candidate))
         return children
 
-    def queue_deferred_update(self, key, member, predecessor, *, sender="__main__", mode="eventual"):
+    def queue_deferred_update(self, key, member: SourceMember, predecessor, *, sender="__main__", mode="eventual"):
         """Save an edit of a first-send member until its parent has a real receipt."""
         with self.scheduler._lock:
             context = dict(format_version=1, kind=ContextKind.MEMBER_UPDATE, key=tuple(key), container_id=None,
@@ -1124,11 +1131,11 @@ class LiveTextAggregation:
             finally:
                 self._source_delivery.reset(token)
 
-    def source_split(self):
+    def source_split(self) -> SourceSplit | None:
         source = self._source_delivery.get()
         return source.get("split") if source else None
 
-    def update_pending_member(self, key, member):
+    def update_pending_member(self, key, member: SourceMember):
         """Merge a source edit/removal only while its request remains unsubmitted."""
         with self.scheduler._lock:
             row_id = self.pending_sources.get(member_identity(member))
@@ -1166,12 +1173,12 @@ class LiveTextAggregation:
                     return saved
             return False
 
-    def drop_file(self, member, other):
+    def drop_file(self, member: SourceMember, other) -> None:
         """Delete the stored file of a version of a member that is not sent, unless the other version has it too."""
         if member.get("media") != other.get("media"):
             self.queue.cleanup_payload_media(self.queue.encode_payload((member.get("media"),), {}))
 
-    def queue_container_update(self, container_id, updates, *, key=None):
+    def queue_container_update(self, container_id, updates: list[SourceMember], *, key=None):
         """Queue merged source changes with the container's fixed Telegram owner."""
         with self.scheduler._lock:
             log = self.manager.channel.db.get_msg_log(master_msg_id=container_id)
