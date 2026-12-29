@@ -27,10 +27,7 @@ import sqlite3
 import sys
 from contextlib import closing
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
-
-if TYPE_CHECKING:  # this file runs without psycopg2
-    import psycopg2.extensions
+from typing import Any, NamedTuple, Protocol, TextIO
 
 QUEUE_FILENAME = "outbound-queue.sqlite3"
 # Must match POSTGRESQL_QUEUE_MARKER in outbound.py; this file runs without the package.
@@ -108,7 +105,7 @@ class Dialect(NamedTuple):
     time_text: str  # an epoch column as 'YYYY-MM-DD HH:MM:SS' UTC; {} is the column
     at_least_zero: str  # {} floored at zero
     numeric_order: str  # ORDER BY for the TEXT ids of topicassoc
-    errors: tuple
+    errors: tuple[type[BaseException], ...]
 
 
 SQLITE = Dialect(
@@ -267,13 +264,13 @@ def queries(dialect: Dialect = SQLITE) -> tuple[tuple[str, str], ...]:
 class _Unknown:
     """Stand-in for pickled classes this report does not need to understand."""
 
-    def __new__(cls, *args, **kwargs) -> "_Unknown":
+    def __new__(cls, *args: object, **kwargs: object) -> "_Unknown":
         return object.__new__(cls)
 
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *args: object, **kwargs: object) -> None:
         pass
 
-    def __setstate__(self, state) -> None:
+    def __setstate__(self, state: object) -> None:
         if isinstance(state, dict):
             self.__dict__.update(state)
         elif isinstance(state, tuple) and len(state) == 2 and isinstance(state[1], dict):
@@ -281,7 +278,7 @@ class _Unknown:
 
 
 class _TopicUnpickler(pickle.Unpickler):
-    def find_class(self, module, name):
+    def find_class(self, module: str, name: str):
         if module == "builtins":
             return super().find_class(module, name)
         return type(name, (_Unknown,), {})
@@ -296,6 +293,20 @@ def _decode(blob: bytes):
         return None
 
 
+class _Cursor(Protocol):
+    """What this report reads from a cursor of either backend; rows are untyped, as in ``sqlite3``."""
+
+    @property
+    def description(self) -> Any:
+        ...
+
+    def fetchone(self) -> Any:
+        ...
+
+    def fetchall(self) -> list[Any]:
+        ...
+
+
 class _Postgresql:
     """The one ``sqlite3.Connection`` call this report makes, on a read-only session."""
 
@@ -305,7 +316,7 @@ class _Postgresql:
         self._connection = psycopg2.connect(dsn)
         self._connection.set_session(readonly=True, autocommit=True)
 
-    def execute(self, sql: str, params=None) -> "psycopg2.extensions.cursor":
+    def execute(self, sql: str, params: tuple[object, ...] | None = None) -> _Cursor:
         cursor = self._connection.cursor()
         # Without parameters a literal % in the statement must stay untouched.
         cursor.execute(sql if params is None else sql.replace("?", "%s"), params)
@@ -315,7 +326,7 @@ class _Postgresql:
         self._connection.close()
 
 
-def lane(db: sqlite3.Connection | _Postgresql, dialect: Dialect, chat_id: int, topic: int, limit: int, out) -> None:
+def lane(db: sqlite3.Connection | _Postgresql, dialect: Dialect, chat_id: int, topic: int, limit: int, out: TextIO) -> None:
     """Every queued row of one destination, in the order the queue would send them."""
     cursor = db.execute(f"""
         SELECT id, priority, operation, COALESCE(delivery_hold, '-') AS hold, delivery_state,
@@ -335,7 +346,7 @@ def lane(db: sqlite3.Connection | _Postgresql, dialect: Dialect, chat_id: int, t
         print("   " + " | ".join(str(value) for value in row), file=out)
 
 
-def _describe_aggregation(blob) -> str:
+def _describe_aggregation(blob: bytes | memoryview | None) -> str:
     if not blob or bytes(blob[:1]) != AGGREGATION_MARKER:
         return "not an aggregation context"
     context = _decode(bytes(blob[1:]))
@@ -355,7 +366,7 @@ def _describe_aggregation(blob) -> str:
     return " ".join(parts)
 
 
-def _describe_receipt(blob) -> tuple[str, int | None, int | None]:
+def _describe_receipt(blob: bytes | memoryview | None) -> tuple[str, int | None, int | None]:
     """Return (description, telegram chat id, message id) from a completion receipt."""
     if not blob or bytes(blob[:1]) != b"\x01":
         return "no completion receipt", None, None
@@ -376,7 +387,7 @@ def _describe_receipt(blob) -> tuple[str, int | None, int | None]:
         int(message_id) if isinstance(message_id, int) else None)
 
 
-def row_detail(db: sqlite3.Connection | _Postgresql, dialect: Dialect, row_id: int, out) -> None:
+def row_detail(db: sqlite3.Connection | _Postgresql, dialect: Dialect, row_id: int, out: TextIO) -> None:
     """Everything the queue knows about one row, plus whether MsgLog already has it."""
     cursor = db.execute(
         "SELECT id, priority, telegram_chat_id, thread_id, operation, delivery_state,"
@@ -423,7 +434,7 @@ def row_detail(db: sqlite3.Connection | _Postgresql, dialect: Dialect, row_id: i
         print(f"      skipped: {error}", file=out)
 
 
-def media_footprint(queue_path: Path, out) -> None:
+def media_footprint(queue_path: Path, out: TextIO) -> None:
     """Bytes still owed to Telegram: every upload has to come from these files.
 
     The directory holds one sidecar per referenced attachment and may still contain
@@ -444,7 +455,7 @@ def media_footprint(queue_path: Path, out) -> None:
     print(f"   media sidecars: {files} files, {total} bytes ({total / 1024 ** 2:.0f} MiB)", file=out)
 
 
-def resolve_data_dir(value) -> Path:
+def resolve_data_dir(value: str | Path | None) -> Path:
     if value is not None:
         return Path(value).expanduser().resolve()
     if (Path.cwd() / QUEUE_FILENAME).exists():
@@ -453,7 +464,7 @@ def resolve_data_dir(value) -> Path:
     return base / "profiles" / "default" / MODULE_ID
 
 
-def report(queue_path: Path | None, tg_path: Path | None = None, out=None,
+def report(queue_path: Path | None, tg_path: Path | None = None, out: TextIO | None = None,
            lane_target: tuple[int, int] | None = None, limit: int = 25,
            row_id: int | None = None, dsn: str | None = None) -> int:
     """Print the report for the SQLite queue file, or for the PostgreSQL queue ``dsn`` names.
@@ -533,7 +544,7 @@ def _join_negative_lane(argv: list[str]) -> list[str]:
     return joined
 
 
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, default=None,
@@ -558,7 +569,7 @@ def main(argv=None) -> int:
     if args.lane:
         chat, _, topic = args.lane.partition(":")
         lane_target = (int(chat), int(topic) if topic else 0)
-    errors: tuple = (OSError, RuntimeError, sqlite3.Error)
+    errors: tuple[type[BaseException], ...] = (OSError, RuntimeError, sqlite3.Error)
     if args.dsn is not None:
         try:
             errors += postgresql_dialect().errors

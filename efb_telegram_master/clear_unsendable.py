@@ -33,6 +33,7 @@ from collections.abc import Callable, Mapping
 from contextlib import ExitStack, closing
 from gettext import NullTranslations, translation
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from telegram import Bot
@@ -50,6 +51,12 @@ from .outbound import (
 from .paths import LOCALE_DIR
 from .queued_log import decode_aggregation
 from .utils import MEDIA_PROMPT_EMOJI, media_prompt
+
+if TYPE_CHECKING:
+    from .outbound import _StoredMediaSnapshot
+
+# Runs a query of the queue and returns its rows, on either backend.
+_Run = Callable[..., list[Any]]
 
 # Why a row is removed; only these names and their counts are reported.
 MISSING_MEDIA = "missing_media"            # external media file gone
@@ -78,7 +85,9 @@ _RESEND = (
 )
 
 
-def _unsendable(state: RowState, hold: str, references, media_dir: Path, rich_media: bool) -> str | None:
+def _unsendable(
+    state: RowState, hold: str, references: "list[_StoredMediaSnapshot] | None", media_dir: Path, rich_media: bool,
+) -> str | None:
     """Why a held row can never be sent, or None. ``references`` is None when not inspected.
 
     ``rich_media`` marks a text with files in it: it goes out without a gone external file and is no text batch.
@@ -141,19 +150,19 @@ def _caption_as_text(operation: str, payload: bytes, log_context: bytes | None) 
     return OutboundQueue.encode_payload((), request), _header_only(kwargs["caption"], kwargs.get("parse_mode"))
 
 
-def _log_context(run: Callable, row_id: int) -> bytes | None:
+def _log_context(run: _Run, row_id: int) -> bytes | None:
     value = run("SELECT log_context FROM outbound_queue WHERE id=?", (row_id,))[0][0]
     return None if value is None else bytes(value)
 
 
-def _references(run: Callable, row_id: int, version: bytes, size: int):
+def _references(run: _Run, row_id: int, version: bytes, size: int) -> "list[_StoredMediaSnapshot] | None":
     """The row's stored media references; None when they cannot be read."""
     if version == b"\x01":
         return []  # Older rows keep their media inline, not in sidecars.
     if version != b"\x02" or size > OutboundQueue.MAX_REPLAY_BYTES:
         return None
     payload = bytes(run("SELECT payload FROM outbound_queue WHERE id=?", (row_id,))[0][0])
-    references: list = []
+    references: list[_StoredMediaSnapshot] = []
     try:
         OutboundQueue._collect_media_references(pickle.loads(payload[1:]), references)
     except Exception:  # noqa: BLE001 - unpickling a damaged row can raise anything
@@ -191,8 +200,8 @@ def _header_only(caption: str, parse_mode: object) -> bool:
 
 
 def _clear(
-    run: Callable, media_dir: Path, not_delivered: frozenset[int],
-) -> tuple[dict[int, str], dict[int, tuple], set[int], dict, set[str]]:
+    run: _Run, media_dir: Path, not_delivered: frozenset[int],
+) -> tuple[dict[int, str], dict[int, tuple[bytes, str]], set[int], dict[str, object], set[str]]:
     """Decide which rows go, which send their caption as text instead and
     which are sent again.
 
@@ -280,7 +289,7 @@ def _clear(
     if not any(row_id in uninspected for row_id in kept):
         media = set().union(*(sidecars.get(row_id, set()) for row_id in (*removed, *captions)))
         media -= set().union(*(sidecars[row_id] for row_id in kept if row_id not in captions))
-    report = {
+    report: dict[str, object] = {
         "rows": len(states),
         "removed": dict(Counter(removed.values())),
         "removed_by_operation": dict(Counter(operations[row_id] for row_id in removed)),
@@ -300,7 +309,7 @@ def _clear(
     return removed, captions, resent, report, media
 
 
-def _clear_sqlite(directory: Path, apply: bool, not_delivered: frozenset[int]) -> tuple[dict, set[str]]:
+def _clear_sqlite(directory: Path, apply: bool, not_delivered: frozenset[int]) -> tuple[dict[str, object], set[str]]:
     if (directory / POSTGRESQL_QUEUE_MARKER).exists():
         raise RuntimeError(
             "This outbound queue was moved to PostgreSQL; its SQLite copy is retained and no longer sends. "
@@ -311,9 +320,10 @@ def _clear_sqlite(directory: Path, apply: bool, not_delivered: frozenset[int]) -
     )) as db:
         db.execute("BEGIN IMMEDIATE")
         try:
-            removed, captions, resent, report, media = _clear(
-                lambda sql, parameters=(): db.execute(sql, parameters).fetchall(), directory / "outbound-media",
-                not_delivered)
+            def run(sql: str, parameters: tuple[object, ...] = ()) -> list[Any]:
+                return db.execute(sql, parameters).fetchall()
+
+            removed, captions, resent, report, media = _clear(run, directory / "outbound-media", not_delivered)
             if apply:
                 db.executemany("DELETE FROM outbound_queue WHERE id=?", ((row_id,) for row_id in removed))
                 db.executemany(_REPLACE, ((*request, row_id) for row_id, request in captions.items()))
@@ -328,8 +338,8 @@ def _clear_sqlite(directory: Path, apply: bool, not_delivered: frozenset[int]) -
 
 
 def _clear_postgresql(
-    directory: Path, config: Mapping, apply: bool, not_delivered: frozenset[int],
-) -> tuple[dict, set[str]]:
+    directory: Path, config: Mapping[str, object], apply: bool, not_delivered: frozenset[int],
+) -> tuple[dict[str, object], set[str]]:
     connection = postgresql_connection(config)
     try:
         with connection.cursor() as cursor:
@@ -342,7 +352,7 @@ def _clear_postgresql(
             if not owned or not owned[0]:
                 raise RuntimeError("The outbound queue is in use by a running bot; stop it before clearing rows")
 
-            def run(sql: str, parameters: tuple = ()) -> list:
+            def run(sql: str, parameters: tuple[object, ...] = ()) -> list[Any]:
                 cursor.execute(sql.replace("?", "%s"), parameters)
                 return cursor.fetchall()
 
@@ -364,8 +374,9 @@ def _clear_postgresql(
 
 
 def clear(
-    directory: Path, *, apply: bool = False, database: Mapping | None = None, not_delivered: Path | None = None,
-) -> dict:
+    directory: Path, *, apply: bool = False, database: Mapping[str, object] | None = None,
+    not_delivered: Path | None = None,
+) -> dict[str, object]:
     """Report, and with ``apply`` remove, the rows that can never be sent.
 
     ``not_delivered`` is a file of row ids, one per line, found not delivered.
@@ -406,7 +417,7 @@ def clear(
     return dict(report, media_files_removed=deleted, applied=apply)
 
 
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--config", type=Path, default=None,
@@ -418,7 +429,7 @@ def main(argv=None) -> int:
                         help="Remove the rows, turn listed captions into text sends and release listed rows to be "
                              "sent again; without it only counts are printed")
     args = parser.parse_args(argv)
-    errors: tuple = (OSError, ImportError, RuntimeError, ValueError, sqlite3.Error)
+    errors: tuple[type[BaseException], ...] = (OSError, ImportError, RuntimeError, ValueError, sqlite3.Error)
     try:
         database = None
         if args.config is not None:
