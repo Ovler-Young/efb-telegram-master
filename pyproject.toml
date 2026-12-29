@@ -1,0 +1,111 @@
+[project]
+name = "efb-telegram-master"
+description = "Telegram Master Channel for EH Forwarder Bot, based on Telegram Bot API."
+readme = "README.rst"
+authors = [{ name = "Eana Hufwe", email = "ilove@1a23.com" }]
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE.md", "AUTHORS"]
+requires-python = ">=3.10"
+keywords = [
+    "ehforwarderbot",
+    "EH Forwarder Bot",
+    "EH Forwarder Bot Master Channel",
+    "Telegram",
+    "Telegram Bot",
+    "chatbot",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Communications :: Chat",
+    "Topic :: Utilities",
+]
+dependencies = [
+    "ehforwarderbot>=2.0.0",
+    "setuptools==81.0.0; python_version>='3.9'",  # ehforwarderbot imports pkg_resources
+    "python-telegram-bot~=22.7",
+    "python-magic",
+    "ffmpeg-python",
+    "peewee>=3.19,<5",
+    "requests",
+    "pydub",
+    "audioop-lts; python_version >= '3.13'",
+    "ruamel.yaml",
+    "pillow",
+    "language-tags",
+    "retrying",
+    "bullet>=2.2.0",
+    "cjkwrap",
+    "humanize",
+    "typing-extensions>=3.7.4.1",
+    "prometheus_client",
+    "psutil>=5.9,<8",
+    "pyrate-limiter>=3.9.0",
+]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+tgs = [
+    "lottie",
+    "cairosvg",  # required by ``lottie`` to export GIF
+]
+postgresql = ["psycopg2-binary"]
+
+[project.urls]
+Homepage = "https://etm.1a23.studio"
+
+[project.entry-points."ehforwarderbot.master"]
+"blueset.telegram" = "efb_telegram_master:TelegramChannel"
+
+[project.entry-points."ehforwarderbot.wizard"]
+"blueset.telegram" = "efb_telegram_master.wizard:wizard"
+
+[dependency-groups]
+dev = [
+    "coverage",
+    "cryptg",
+    "doit",
+    "flaky",
+    "pyrefly==1.5.3",
+    "PySocks",
+    "pytest",
+    "pytest-asyncio",
+    "pytest-dotenv",
+    "pytest-html",
+    "sphinx",
+    "telethon",
+    "types-psutil",
+    "types-psycopg2",
+    "types-PySocks",
+]
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.dynamic]
+version = { attr = "efb_telegram_master.__version__.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["efb_telegram_master*"]
+
+[tool.pyrefly]
+preset = "strict"
+project-includes = ["efb_telegram_master", "tests"]
+search-path = ["."]  # tests import each other
+python-version = "3.12"  # where the server is going; the code still has to run on 3.10
+
+[tool.pyrefly.errors]
+missing-override-decorator = false  # typing.override exists from Python 3.12
+
+# Tests hand stand-ins to typed code on purpose; "basic" still finds names, imports and syntax that are wrong.
+[[tool.pyrefly.sub-config]]
+matches = "tests/**"
+preset = "basic"
