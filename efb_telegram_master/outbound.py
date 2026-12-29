@@ -34,7 +34,7 @@ from telegram.error import NetworkError, RetryAfter, TelegramError
 import httpx
 
 from .aggregation_states import (
-    ContextKind, ContextState, context_state,
+    AggregationContext, ContextKind, ContextState, context_state,
 )
 from .delivery_states import (
     FAILED_ATTEMPTS_LIMIT, HELD_STATES, QUEUED, SENT_PENDING, Event, HoldKind, RowState, backing_off_sql,
@@ -266,14 +266,14 @@ _RECEIPT_STATES = frozenset({
 })
 
 
-def check_receipt(row_id: int, context: dict | None) -> ContextState:
+def check_receipt(row_id: int, context: AggregationContext | None) -> ContextState:
     """Return the row's state; raise when it cannot take a Telegram receipt.
 
     Only an aggregate, a frozen output, a row already handed off and a boundary can.
     """
     state = context_state(context)
     if state not in _RECEIPT_STATES:
-        raise IllegalAggregationTransitionError(row_id, (context or {}).get("kind"), "receipt")
+        raise IllegalAggregationTransitionError(row_id, context.get("kind") if context else None, "receipt")
     return state
 
 
@@ -1814,7 +1814,7 @@ class OutboundQueue:
                            row[7], row[8], row[9], row[10], predecessor_id=row[11],
                            thread_id=row[12]) for row in rows]
 
-    def cancelled_source(self, identity: tuple[str, str]) -> Optional[dict]:
+    def cancelled_source(self, identity: tuple[str, str]) -> Optional[AggregationContext]:
         """Read a confirmed unpublished withdrawal independently of destination."""
         from .queued_log import decode_aggregation
         with self._lock:
@@ -2572,7 +2572,8 @@ class OutboundQueue:
         for operation, payload, context in later:
             if self.edited_message_id(operation, payload) != message_id:
                 continue
-            kind = (decode_aggregation(bytes(context)) or {}).get("kind") if context else None
+            saved = decode_aggregation(bytes(context)) if context else None
+            kind = saved.get("kind") if saved else None
             if kind not in {ContextKind.LOGICAL, ContextKind.MEMBER_UPDATE, ContextKind.AGGREGATE}:
                 return "a newer edit of the same message is queued"
         return None
