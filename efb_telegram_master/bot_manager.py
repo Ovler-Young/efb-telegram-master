@@ -47,8 +47,8 @@ from .msg_type import TGMsgType, get_msg_type
 from .outbound import (
     HISTORY_REPLAY_KEY,
     NothingPostedError,
+    RICH_FILE,
     RICH_MEDIA_KEY,
-    RICH_MEDIA_SLOT,
     RICH_MEDIA_TAGS,
     STICKER_PICTURE_KEY,
     SUPPLEMENTAL_KEY,
@@ -78,6 +78,8 @@ from .outbound import (
     SchedulerStoppedError,
     SenderSelection,
     SenderSelectionResult,
+    place_rich_files,
+    rich_message_html,
 )
 from .ptb_compat import UPLOAD_NOTE, Filters, build_request
 from .qq_sticker import MAKING_SECONDS, PENDING_PREFIX, STICKER_KEY
@@ -172,8 +174,6 @@ _INTERNAL_KWARGS = frozenset({
 })
 
 _CAPTION_LIMIT = int(telegram.constants.MessageLimit.CAPTION_LENGTH)
-# The tag of a file in a text.
-_RICH_FILE = re.compile("|".join(re.escape(tag).replace(r"\{\}", "[0-9]+") for tag in {*RICH_MEDIA_TAGS.values()}))
 # operation -> (content argument name, its position, its length limit)
 _QUEUED_CONTENT_SPECS = {
     "send_message": ("text", 1, int(telegram.constants.MessageLimit.MAX_TEXT_LENGTH)),
@@ -1569,7 +1569,7 @@ class TelegramBotManager(LocaleMixin):
         if lead is None:
             request["reply_markup"] = InlineKeyboardMarkup([[InlineKeyboardButton("-", callback_data="-" * 65)]])
             captioned, lead = False, ""
-        text = str(request.pop("text"))
+        tags: list[str] = []
         entries: list[dict[str, Any]] = []
         for index, item in enumerate(media):
             tag = ""
@@ -1585,10 +1585,11 @@ class TelegramBotManager(LocaleMixin):
                     # Otherwise Telegram takes a song, video or GIF for one and then refuses it as a document.
                     entry["disable_content_type_detection"] = True
                 entries.append({"id": str(index), "media": entry})
-            text = text.replace(RICH_MEDIA_SLOT, tag, 1) if RICH_MEDIA_SLOT in text else text + tag
+            tags.append(tag)
+        text = place_rich_files(str(request.pop("text")), tags)
         request.pop("self", None)
         parse_mode = request.pop("parse_mode", None)
-        caption = lead + _RICH_FILE.sub("", text)
+        caption = lead + RICH_FILE.sub("", text)
         if (captioned and len(entries) == 1 and entries[0]["media"]["type"] != "voice_note"
                 and len(html.unescape(re.sub(r"<[^>]*>", "", caption))) <= _CAPTION_LIMIT):
             file = {**entries[0]["media"], "caption": caption, "parse_mode": parse_mode}
@@ -1602,10 +1603,7 @@ class TelegramBotManager(LocaleMixin):
             file_id = getattr(attachment[-1] if isinstance(attachment, (list, tuple)) else attachment, "file_id")
             answer[RICH_MEDIA_KEY] = [item and file_id for item in media]
             return TelegramMessage.de_json(answer, None)
-        # A picture is a block of its own, so the line breaks around it are not needed; several in a row share one.
-        text = re.sub(rf"\n?((?:{_RICH_FILE.pattern})+)\n?", r"\1", text)
-        text = re.sub(r"(?:<(?:img|video) [^>]*>(?:</video>)?){2,}", r"<tg-collage>\g<0></tg-collage>", text)
-        text = lead + text.replace("\n", "<br/>")
+        text = lead + rich_message_html(text)
         answer = cast("dict[str, Any]", sender.do_api_request(
             "sendRichMessage" if operation == "send_message" else "editMessageText",
             api_kwargs={**request, "rich_message": {"html": text, "media": entries}}, **timeouts))

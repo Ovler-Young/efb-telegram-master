@@ -7,9 +7,10 @@ import pickle
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
-from typing import List, NamedTuple, Optional, Tuple
+from typing import Any, List, NamedTuple, Optional, Tuple
 
 from ehforwarderbot.chat import Chat, ChatMember, SelfChatMember
+from telegram import InputMedia, InputMediaAnimation, InputMediaDocument, InputMediaPhoto, InputMediaVideo
 from telegram.constants import MessageLimit
 from typing_extensions import NotRequired, TypedDict
 
@@ -17,7 +18,9 @@ from . import queued_log
 from .custom_emoji import AuthorEmojiHeader, UserEmoji, body_custom_emoji, custom_emoji_tag
 from .message import ETMMsg
 from .msg_type import TGMsgType
-from .outbound import RICH_MEDIA_LIMIT, RICH_MEDIA_SLOT, RICH_MEDIA_TAGS
+from .outbound import (
+    RICH_MEDIA_LIMIT, RICH_MEDIA_SLOT, RICH_MEDIA_TAGS, InputMediaVoiceNote, place_rich_files, rich_message_html,
+)
 from .queued_log import message_part
 from .utils import (
     DEFAULT_TIMEZONE, EFBChannelChatIDStr, chat_id_str_to_id, chat_id_to_str, format_message_time, removed_text,
@@ -28,6 +31,10 @@ RICH_TEXT_LENGTH = 32768  # Telegram refuses a text with files in it that shows 
 # The Bot API server cuts the HTML of such a message to this many bytes of UTF-8, tags and all, and says nothing;
 # the files after the cut are lost (TDLib's clean_input_string).
 RICH_HTML_BYTES = 34996
+# How a file of each kind is named in a text.
+INPUT_MEDIA: dict[TGMsgType, Callable[[Any], InputMedia]] = {
+    TGMsgType.Photo: InputMediaPhoto, TGMsgType.Animation: InputMediaAnimation, TGMsgType.Video: InputMediaVideo,
+    TGMsgType.Document: InputMediaDocument, TGMsgType.Voice: InputMediaVoiceNote}
 # A bot can send about 10 GIFs in five minutes, and Telegram refuses a message with more of them every time.
 # The number is measured, Telegram does not publish it. 5 also go through if the bot sent a few GIFs just before.
 # Only uploads count, not a GIF that is sent by its file ID.
@@ -273,21 +280,30 @@ def length_limit(confirmed: Optional[AggregatePayload], files: int, rich: bool =
     return RICH_TEXT_LENGTH if files else int(MessageLimit.MAX_TEXT_LENGTH)
 
 
-def rich_html_bytes(text_html: str, files: int) -> int:
-    """The size of the HTML that goes to Telegram for a text with files in it, at most.
+def _file_tags(rendered: RenderedAggregate) -> list[str]:
+    return [RICH_MEDIA_TAGS[INPUT_MEDIA[kind]].format(index) for index, (kind, _) in enumerate(rendered.media)]
 
-    As it is sent, a line break is "<br/>", each slot holds the tag of its file or less, and an edit may add a
-    three-byte character in front.
+
+def rich_html_bytes(rendered: RenderedAggregate) -> int:
+    """The size of the HTML that goes to Telegram for a text with files in it."""
+    return len(rich_message_html(place_rich_files(rendered.html, _file_tags(rendered))).encode())
+
+
+def room_to_leave(rendered: RenderedAggregate, members: int) -> int:
+    """The bytes of HTML that a message being filled leaves free.
+
+    For every text to be struck through, and for each file to go out with the longest tag, as a video does that
+    Telegram only takes as a file.
     """
-    tag = max(len(tag.format(RICH_MEDIA_LIMIT - 1)) for tag in RICH_MEDIA_TAGS.values())
-    return len(text_html.encode()) + 4 * text_html.count("\n") + (tag - len(RICH_MEDIA_SLOT)) * files + 3
+    longest = max(len(tag.format(RICH_MEDIA_LIMIT - 1)) for tag in RICH_MEDIA_TAGS.values())
+    return len("<s></s>") * members + sum(longest - len(tag) for tag in _file_tags(rendered))
 
 
-def within_length(rendered: RenderedAggregate, confirmed: Optional[AggregatePayload], spare_bytes: int = 0) -> bool:
-    """Whether Telegram takes the whole text, leaving ``spare_bytes`` of the HTML of a text with files unused."""
+def within_length(rendered: RenderedAggregate, confirmed: Optional[AggregatePayload], room: int = 0) -> bool:
+    """Whether Telegram takes the whole text, leaving ``room`` bytes of the HTML of a text with files unused."""
     files = len(rendered.media)
     return (len(rendered.text) <= length_limit(confirmed, files, rendered.rich)
-            and (not files or rich_html_bytes(rendered.html, files) + spare_bytes <= RICH_HTML_BYTES))
+            and (not files or rich_html_bytes(rendered) + room <= RICH_HTML_BYTES))
 
 
 def render_members(members: List[SourceMember], *, admin_id: Optional[int] = None,
@@ -444,8 +460,8 @@ def aggregate_fits(members: List[SourceMember], *, max_members: int = 200,
     rendered = render(members)
     files = len(rendered.media)
     updating = not include_redirected_payload
-    # A message keeps room for every text to be struck through, as a removal cannot go anywhere else.
-    fits_length = within_length(rendered, confirmed, 0 if updating else len("<s></s>") * len(members))
+    # A removal cannot go anywhere else, so a change is held to what is really sent only.
+    fits_length = within_length(rendered, confirmed, 0 if updating else room_to_leave(rendered, len(members)))
     if not fits_length and updating and confirmed:
         # An older version of ETM could deliver one with more HTML than Telegram keeps; it still takes changes.
         saved = render(confirmed["children"])

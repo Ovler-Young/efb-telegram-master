@@ -15,11 +15,12 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Optional, cast
 
-from telegram import InputMedia, InputMediaAnimation, InputMediaDocument, InputMediaPhoto, InputMediaVideo
+from telegram import InputMedia
 
 from .aggregate import (
-    ANIMATION_LIMIT, AggregatePayload, MemberEvent, MemberStatus, SourceMember, aggregate_fits, apply_member_event,
-    is_rich, length_limit, make_aggregate, member_identity, member_message, render_members, shown_media, within_length,
+    ANIMATION_LIMIT, INPUT_MEDIA, AggregatePayload, MemberEvent, MemberStatus, SourceMember, aggregate_fits, apply_member_event,
+    is_rich, length_limit, make_aggregate, member_identity, member_message, render_members, room_to_leave,
+    shown_media, within_length,
 )
 from .aggregation_states import (
     AggregateBase, AggregationContext, AggregationKey, CloseReason, ContextKind, ContextState, SourceSplit,
@@ -27,7 +28,7 @@ from .aggregation_states import (
 )
 from .msg_type import TGMsgType
 from .outbound import (
-    RICH_MEDIA_KEY, RICH_MEDIA_LIMIT, RICH_MEDIA_SLOT, IllegalAggregationTransitionError, InputMediaVoiceNote,
+    RICH_MEDIA_KEY, RICH_MEDIA_LIMIT, RICH_MEDIA_SLOT, IllegalAggregationTransitionError,
     QueueRequest, SchedulerStoppedError, _StoredMediaSnapshot, check_receipt,
 )
 from .queued_log import MESSAGE_PART_VENDOR_KEY, decode_aggregation, encode, encode_aggregation, message_part
@@ -77,10 +78,6 @@ class _Stream:
 
 
 # How a file goes into the text of a message; a file is a file ID or what the queue stored for it.
-_INPUT_MEDIA: dict[TGMsgType, Callable[[Any], InputMedia]] = {
-    TGMsgType.Photo: InputMediaPhoto, TGMsgType.Animation: InputMediaAnimation, TGMsgType.Video: InputMediaVideo,
-    TGMsgType.Document: InputMediaDocument, TGMsgType.Voice: InputMediaVoiceNote}
-
 # A picture sent at most this many seconds after the one before it, by the same sender, joins its message.
 RUN_GAP_SECONDS = 15
 # A photo sent longer ago than this is not replaced by a message with the pictures after it.
@@ -481,7 +478,7 @@ class LiveTextAggregation:
     def _fitting_parts(self, parts: list[SourceMember]) -> int:
         """How many of the first parts one Telegram message can hold."""
         rendered = render_members(parts, admin_id=self.admin_id, display_timezone=self.display_timezone)
-        if len(rendered.media) > 1 and not within_length(rendered, None):
+        if len(rendered.media) > 1 and not within_length(rendered, None, room_to_leave(rendered, len(parts))):
             _keep_files_in_text(parts)
         ranges = rendered.ranges
         sizes: list[int] = []
@@ -656,7 +653,7 @@ class LiveTextAggregation:
                     # The message with this picture went out without it, so the photo stays and shows the removal.
                     return self._send_removal(row, context, resolved[0], member, selection)
                 if not resolved or not resolved[0].aggregate and resolved[0].media_type not in [
-                        kind.value for kind in _INPUT_MEDIA]:
+                        kind.value for kind in INPUT_MEDIA]:
                     raise IllegalAggregationTransitionError(
                         row.id, context["kind"], "materialize",
                         "Deferred source update requires its confirmed container.")
@@ -745,7 +742,7 @@ class LiveTextAggregation:
         if answered is not None and operation == "send_message":
             kwargs.update(reply_to_message_id=answered, allow_sending_without_reply=True)
         if rendered.media and operation != "edit_message_caption":
-            kwargs[RICH_MEDIA_KEY] = [_INPUT_MEDIA[kind](file) for kind, file in rendered.media]
+            kwargs[RICH_MEDIA_KEY] = [INPUT_MEDIA[kind](file) for kind, file in rendered.media]
             if rendered.rich:
                 del kwargs["parse_mode"]  # With it, a single file goes out as a normal photo or video.
         frozen = AggregationContext(
@@ -859,7 +856,7 @@ class LiveTextAggregation:
         if key[2] is not None:
             kwargs["message_thread_id"] = int(key[2])
         if rendered.media:
-            kwargs[RICH_MEDIA_KEY] = [_INPUT_MEDIA[kind](file) for kind, file in rendered.media]
+            kwargs[RICH_MEDIA_KEY] = [INPUT_MEDIA[kind](file) for kind, file in rendered.media]
         frozen = AggregationContext(
             format_version=1, kind=ContextKind.REDIRECT, key=key, member=member, message=member_message(member),
             old_container_id=container_id, generation=context["generation"], members=[], handoff=False, frozen=True)
@@ -870,7 +867,7 @@ class LiveTextAggregation:
         resolved = self.manager.channel.db.resolve_source_member(*member_identity(lead),
                                                                  str(context["key"][1]), context["key"][2])
         log = resolved[0] if resolved else None
-        kinds = _INPUT_MEDIA if any("media" in member for member in context["members"]) else (TGMsgType.Photo,)
+        kinds = INPUT_MEDIA if any("media" in member for member in context["members"]) else (TGMsgType.Photo,)
         if (log is None or log.aggregate or log.source_member or log.media_type not in [kind.value for kind in kinds]
                 or log.master_msg_id_alt or (log.text or "") != (member_message(lead).text or "")
                 or log._misc().get("reactions")):
