@@ -408,8 +408,14 @@ class LiveTextAggregation:
 
     def _enqueue_batch(self, stream: _Stream, context: AggregationContext, predecessor: int | None) -> None:
         key = context["key"]
-        request = QueueRequest("send_message", (), {"chat_id": key[1], "text": "", "_slave_id": key[0],
-                                                     "_send_mode": "eventual"},
+        kwargs: dict[str, object] = {"chat_id": key[1], "text": "", "_slave_id": key[0], "_send_mode": "eventual"}
+        answered = context.get("reply_to")
+        if answered is not None:
+            log = self.manager.channel.db.get_msg_log(master_msg_id=TgChatMsgIDStr(f"{key[1]}.{answered}"),
+                                                      include_managed_alt=True)
+            if log:
+                kwargs["_required_sender_bot_id"] = log.sender_bot_id or "__main__"
+        request = QueueRequest("send_message", (), kwargs,
                                encode_aggregation(context), predecessor_id=predecessor)
         stream.tail, _ = self.queue.enqueue_many([request], self.manager._queue_operation)
         for member in context["members"]:
@@ -716,8 +722,9 @@ class LiveTextAggregation:
                 kwargs["caption"] = str(kwargs.pop("text")).replace(RICH_MEDIA_SLOT, "")
         elif context["key"][2] is not None:
             kwargs["message_thread_id"] = int(context["key"][2])
-        if context.get("reply_to") is not None and operation == "send_message":
-            kwargs.update(reply_to_message_id=context["reply_to"], allow_sending_without_reply=True)
+        answered = context.get("reply_to")
+        if answered is not None and operation == "send_message":
+            kwargs.update(reply_to_message_id=answered, allow_sending_without_reply=True)
         if rendered.media and operation != "edit_message_caption":
             kwargs[RICH_MEDIA_KEY] = [_INPUT_MEDIA[kind](file) for kind, file in rendered.media]
             if rendered.rich:
@@ -781,6 +788,19 @@ class LiveTextAggregation:
             return row
         kwargs["reply_to_message_id"] = int(log.master_msg_id.rsplit(".", 1)[1])
         return replace(row, payload=self.queue.encode_payload(args, kwargs))
+
+    def will_share(self, key: AggregationKey, message_id: int) -> bool:
+        """Whether a queued message will add others to a Telegram message."""
+        container = f"{key[1]}.{message_id}"
+        with self.scheduler._lock:
+            for row in self.queue.aggregation_rows():
+                context = decode_aggregation(row.log_context)
+                if context is None or tuple(context["key"]) != key or not context.get("members"):
+                    continue
+                base = context.get("base")
+                if base and base["message_id"] == message_id or context.get("container_id") == container:
+                    return True
+        return False
 
     def _split_batch(self, row: QueuedCall, context: AggregationContext) -> None:
         """Keep the first members in the row, as many as one message can hold, and queue the others right behind it."""

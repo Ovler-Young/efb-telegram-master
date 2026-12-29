@@ -943,7 +943,7 @@ class TelegramBotManager(LocaleMixin):
             queued_kwargs["allow_sending_without_reply"] = True
         if operation in REPLY_SENDER_OPERATIONS and reply_to is not None:
             # Telegram lets a bot quote its own message but not another bot's, so the bot that posted the
-            # message sends the reply. If it cannot, the media goes out unquoted.
+            # message sends the reply. If it cannot, the reply goes out unquoted.
             quoted = self.channel.db.get_msg_log(master_msg_id=TgChatMsgIDStr(
                 f"{self._queued_chat_id_argument(operation, args, queued_kwargs)}.{reply_to}"))
         sticker = queued_kwargs.pop(STICKER_KEY, None)
@@ -1255,6 +1255,13 @@ class TelegramBotManager(LocaleMixin):
         _row_id, waiter = self._enqueue_requests([QueueRequest(operation, args, {
             **kwargs, "_send_mode": "blocking", "_required_sender_bot_id": required_sender_bot_id})])
         return waiter.result(timeout=timeout)
+
+    def can_reply_as(self, sender_bot_id: Optional[str], chat_id: int) -> bool:
+        """Whether the bot that posted a message can still reply to it; Telegram lets no other bot do so."""
+        if sender_bot_id is None or self._is_main_sender_id(sender_bot_id):
+            return True
+        auxiliary = self.bot_pool.get_bot_by_id(sender_bot_id) if self.bot_pool else None
+        return auxiliary is not None and not auxiliary.disabled and auxiliary.check_membership_tri(chat_id) is not False
 
     def _is_main_sender_id(self, sender_id: Optional[str]) -> bool:
         me = getattr(self, 'me', None)

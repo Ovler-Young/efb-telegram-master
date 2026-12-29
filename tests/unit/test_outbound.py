@@ -913,10 +913,13 @@ def test_internal_keys_are_validated_and_absent_from_payload(tmp_path, make_queu
     for kwargs in (
         {"chat_id": 7, "text": "x", "_send_mode": "later"},
         {"chat_id": 7, "text": "x", "_slave_id": ""},
-        {"chat_id": 7, "text": "x", "_required_sender_bot_id": "bot"},
     ):
         with pytest.raises(QueueEnqueueError):
             enqueue(queue, QueueRequest("send_message", (), kwargs))
+    with pytest.raises(QueueEnqueueError):
+        enqueue(queue, QueueRequest("pin_chat_message", (), {
+            "chat_id": 7, "message_id": 1, "_required_sender_bot_id": "bot"
+        }))
     with pytest.raises(QueueEnqueueError):
         enqueue(queue, QueueRequest("edit_message_text", (), {
             "chat_id": 7, "message_id": 1, "text": "x"
@@ -936,10 +939,10 @@ def test_send_message_main_bot_sentinel_persists_but_other_required_sender_is_re
     assert row.id == row_id
     assert row.required_sender_bot_id == "__main__"
     assert queue.decode_payload(row.payload)[1] == {"chat_id": 7, "text": "text"}
-    with pytest.raises(QueueEnqueueError):
-        enqueue(queue, QueueRequest("send_message", (), {
+    with pytest.raises(QueueEnqueueError):  # Only a send that can reply to a bot's message names another bot.
+        enqueue(queue, QueueRequest("pin_chat_message", (), {
             "chat_id": 7,
-            "text": "text",
+            "message_id": 1,
             "_required_sender_bot_id": "auxiliary-1",
         }))
 
