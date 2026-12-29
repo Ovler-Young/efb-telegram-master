@@ -51,7 +51,7 @@ from .aggregate import (
     AggregatePayload, MemberEvent, MemberStatus, SourceMember, apply_member_event, member_identity, member_message,
     shown_media,
 )
-from .queued_log import MESSAGE_PART_VENDOR_KEY, REPLY_TO_VENDOR_KEY, message_part, reply_to
+from .queued_log import MESSAGE_PART_VENDOR_KEY, REPLY_TO_VENDOR_KEY, MessagePart, message_part, reply_to
 from .utils import TelegramChatID, EFBChannelChatIDStr, TgChatMsgIDStr, message_id_to_str, \
     chat_id_to_str, OldMsgID, chat_id_str_to_id, TelegramMessageID, TelegramTopicID, message_id_str_to_id, quote_text_key
 
@@ -125,7 +125,7 @@ PickledDict = TypedDict('PickledDict', {
     "is_system": bool,
     "attributes": MessageAttribute,
     "commands": MessageCommands,
-    "message_part": Dict[str, Any],
+    "message_part": MessagePart,
     "reply_to": str,
     "substitutions": Dict[Tuple[int, int], EFBChannelChatIDStr],
     "reactions": Dict[ReactionName, Collection[EFBChannelChatIDStr]]
