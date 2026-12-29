@@ -226,7 +226,7 @@ class SlaveMessageProcessor(LocaleMixin):
             return None
         return slave_origin_uid, str(msg.uid)
 
-    def _already_delivered(self, msg: Message, key: tuple[str, str]) -> bool:
+    def _already_delivered(self, msg: Message, key: tuple[str, str], quote: str) -> bool:
         """Whether the log has this message, delivered to Telegram before.
 
         Its ID alone does not tell: the articles of one WeChat push share an ID, QQ reuses the IDs
@@ -235,10 +235,8 @@ class SlaveMessageProcessor(LocaleMixin):
         A message with buttons is always new: the requests to join a QQ group share an ID, and two
         of them can have the same text.
         Outside private chats, a shop sticker is known by its ID: it can come as a picture first and as its name later.
+        Whether ``quote``, that of a reply, is in the text depends on what was there at its delivery.
         """
-        # Whether the quote of a reply is in the text depends on what was there at its delivery.
-        quote = quote_of(msg)
-
         def content(msg_type: str, text: str | None, attributes: MessageAttribute | None) -> tuple[str, str, object]:
             return msg_type, (text or "").removeprefix(quote), getattr(attributes, "url", None)
 
@@ -430,6 +428,7 @@ class SlaveMessageProcessor(LocaleMixin):
                 if msg.file:
                     msg.file.close()
                 return msg
+            quote = quote_of(msg)  # Read here, as a reply that stands alone loses it.
             target = None if msg.edit else self._reply_for_quote(msg, tg_dest, thread_id)
             shop = (msg.vendor_specific or {}).get(shop_sticker.VENDOR_KEY)
             # The name of a shop sticker stands for the saved one, unless it has the address of a missing picture.
@@ -463,7 +462,7 @@ class SlaveMessageProcessor(LocaleMixin):
                 return msg
 
             if dedupe_key is not None and (aggregation.is_queued(dedupe_key)
-                                           or self._already_delivered(msg, dedupe_key)):
+                                           or self._already_delivered(msg, dedupe_key, quote)):
                 self.logger.info("[%s] Slave message was delivered before; skipping.", xid)
                 self._release_pending_slave_message(dedupe_key)
                 return msg

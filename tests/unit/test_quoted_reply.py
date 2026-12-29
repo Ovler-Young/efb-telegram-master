@@ -8,8 +8,10 @@ from types import SimpleNamespace
 import pytest
 from ehforwarderbot.message import Substitutions
 from telegram import Chat, Message, PhotoSize
+from telegram.error import RetryAfter
 
 from efb_telegram_master.db import MsgLog
+from efb_telegram_master.outbound import SenderSelection, SenderSelectionResult
 from efb_telegram_master.queued_log import MESSAGE_PART_VENDOR_KEY, QUOTE_VENDOR_KEY, REPLY_TO_VENDOR_KEY
 from tests.unit.test_live_aggregate_members import handler  # noqa: F401
 from tests.unit.test_live_aggregate_runtime import runtime  # noqa: F401
@@ -105,6 +107,20 @@ def test_a_reply_to_a_message_that_is_not_here_is_quoted_and_delivered_once(runt
     question(slave_messages, runtime)  # It arrives late, and QQ hands the reply over again.
     delivered = dict(shown)
     reply(slave_messages, "r", "@me 🙂")
+    drain(runtime)
+    assert shown == delivered
+
+
+@pytest.mark.parametrize("content", ["yes", "a.png"])
+def test_a_reply_that_comes_again_after_its_answered_message_is_not_sent_again(
+        runtime, shown, replies, content):  # noqa: F811
+    runtime.channel.flag.config["text_aggregation"] = False
+    slave_messages = processor(runtime)
+    reply(slave_messages, "r", content)
+    drain(runtime)
+    question(slave_messages, runtime)
+    delivered = dict(shown)
+    reply(slave_messages, "r", content)
     drain(runtime)
     assert shown == delivered
 
@@ -245,3 +261,27 @@ def test_a_reply_goes_by_the_bot_that_posted_the_answered_message(
         drain(runtime)
         assert "Bob" in shown[2]
         assert not replies
+
+
+def test_a_reply_in_parts_keeps_its_bot_for_the_next_try(runtime, shown, replies):  # noqa: F811
+    slave_messages = processor(runtime)
+    question(slave_messages, runtime)
+    MsgLog.update(sender_bot_id="777").execute()
+    auxiliary = SimpleNamespace(disabled=False, check_membership_tri=lambda chat_id: True)
+    runtime.bot_pool = SimpleNamespace(get_bot_by_id=lambda bot_id: auxiliary)
+    runtime.select_sender = lambda row, now: SenderSelectionResult(
+        selection=SenderSelection(runtime.transport, row.required_sender_bot_id))
+
+    def flood_wait(*args, **kwargs):
+        raise RetryAfter(0)
+
+    flood_wait.__signature__ = inspect.signature(runtime.transport.do_api_request)
+    runtime.transport.do_api_request = flood_wait
+    send_reply_parts(slave_messages, "r", "look", "a.png")
+    scheduler = runtime._outbound_scheduler
+    scheduler.dispatch_once()
+    for flight in list(scheduler.in_flight.values()):
+        assert isinstance(flight.future.exception(timeout=2), RetryAfter)
+    scheduler.harvest_completed()
+    rows = runtime._outbound_queue.connection.execute("SELECT required_sender_bot_id FROM outbound_queue").fetchall()
+    assert [tuple(row) for row in rows] == [("777",)]

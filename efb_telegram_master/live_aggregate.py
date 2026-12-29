@@ -414,7 +414,9 @@ class LiveTextAggregation:
             log = self.manager.channel.db.get_msg_log(master_msg_id=TgChatMsgIDStr(f"{key[1]}.{answered}"),
                                                       include_managed_alt=True)
             if log:
-                kwargs["_required_sender_bot_id"] = log.sender_bot_id or "__main__"
+                # Also in the context: a row that is tried again is restored from it.
+                context["required_sender"] = log.sender_bot_id or "__main__"
+                kwargs["_required_sender_bot_id"] = context["required_sender"]
         request = QueueRequest("send_message", (), kwargs,
                                encode_aggregation(context), predecessor_id=predecessor)
         stream.tail, _ = self.queue.enqueue_many([request], self.manager._queue_operation)
@@ -809,6 +811,7 @@ class LiveTextAggregation:
             return
         rest = AggregationContext({**context, "members": context["members"][size:], "base": None, "inherit": False,
                                    "lead": None, "reply_to": None})
+        rest.pop("required_sender", None)
         # Later texts join the rest, not this message.
         context.update(members=context["members"][:size], appendable=False)
         rest_id, _ = self.queue.enqueue_many([], self.manager._queue_operation,
