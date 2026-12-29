@@ -1625,11 +1625,13 @@ class ChatBindingManager(LocaleMixin):
             return None
         return tg_chat_id, tg_chat.title
 
-    def sync_chat_photo(self, chat: ETMChatType, renamed: Collection[str] = ()) -> threading.Thread | None:
+    def sync_chat_photo(self, chat: ETMChatType, renamed: Collection[str] = (),
+                        with_message: bool = False) -> threading.Thread | None:
         """Give a remote chat's picture to its topic and singly-linked group, in the background.
 
         The picture is fetched at most once per ``PHOTO_CHECK_INTERVAL``, and when a destination in ``renamed`` was
-        just renamed. Returns the started check, if any.
+        just renamed. A topic gets its picture posted only ``with_message``, after a new message of the chat.
+        Returns the started check, if any.
         """
         slave_uid = utils.chat_id_to_str(chat=chat)
         now = time.monotonic()
@@ -1638,17 +1640,30 @@ class ChatBindingManager(LocaleMixin):
             return None
         self._photo_checked_at[slave_uid] = now
         # A download may stall without a timeout, and pins are paced: neither may hold up title pushes or exit.
-        check = threading.Thread(target=self._push_chat_photo, args=(slave_uid, chat, renamed),
+        check = threading.Thread(target=self._push_chat_photo, args=(slave_uid, chat, renamed, with_message),
                                  name="ETM photo check", daemon=True)
         check.start()
         return check
 
+    def new_message_sent(self, slave_uid: EFBChannelChatIDStr) -> None:
+        """A new message of the chat has reached Telegram: a picture its topic waits for goes out now."""
+        try:
+            channel_id, chat_uid, _ = utils.chat_id_str_to_id(slave_uid)
+            chat = self.chat_manager.get_chat(channel_id, chat_uid)
+            if chat:
+                self.sync_chat_photo(chat, with_message=True)
+        except Exception:  # the caller is the send queue
+            self.logger.warning("Failed to check the picture of %s", slave_uid, exc_info=True)
+
     def _push_chat_photo(self, slave_uid: EFBChannelChatIDStr, chat: ETMChatType,
-                         renamed: Collection[str] = ()) -> None:
+                         renamed: Collection[str] = (), with_message: bool = False) -> None:
         """Run the rest of ``/update_info`` for each destination in ``renamed`` or whose picture changed.
 
         A group's photo is set only when the picture changed. A destination seen for the first time only remembers
         the picture.
+
+        Telegram notifies about every new message, a silent one too. So without ``with_message`` a topic gets no
+        post: it is left for the chat's next message.
         """
         picture = pic_resized = None
         try:
@@ -1678,7 +1693,12 @@ class ChatBindingManager(LocaleMixin):
                 topic = f"{forum_id} {thread_id}"
                 changed = self._picture_changed(info.applied_topic_photo if info else None, topic, outline) if outline else False
                 if thread_id is not None and (changed or topic in renamed):
-                    self._update_single_topic_info(forum_id, thread_id, slave_uid, rename=False, paced=True)
+                    if with_message:
+                        self._update_single_topic_info(forum_id, thread_id, slave_uid, rename=False, paced=True)
+                    else:
+                        if topic in renamed:  # an empty outline differs from any picture
+                            self.db.set_applied(chat, applied_topic_photo=f"{topic} ")
+                        self._photo_checked_at.pop(slave_uid, None)  # the next message checks again
                 elif changed is None and outline:
                     self.db.set_applied(chat, applied_topic_photo=f"{topic} {outline.hex()}")
         except Exception:

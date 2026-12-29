@@ -85,7 +85,7 @@ from .ptb_compat import UPLOAD_NOTE, Filters, build_request
 from .qq_sticker import MAKING_SECONDS, PENDING_PREFIX, STICKER_KEY
 from .rate_limiter import SlidingWindowRateLimiter
 from .transfer_timeout import media_size, parse_transfer_min_mbps, transfer_timeout
-from .utils import TELEGRAM_READS_VIDEO, TgChatMsgIDStr, message_id_to_str, video_details
+from .utils import TELEGRAM_READS_VIDEO, EFBChannelChatIDStr, TgChatMsgIDStr, message_id_to_str, video_details
 
 
 BotChatKey: TypeAlias = Tuple[Optional[str], int]
@@ -2189,6 +2189,10 @@ class TelegramBotManager(LocaleMixin):
             self.bot_pool.record_successful_auxiliary_send(row.slave_id, selection.sender_bot_id)
         if isinstance(result, TelegramMessage) and result.chat.is_forum:
             self.channel.chat_binding.warn_forum_limit(result.chat.id, result.message_id)
+        # The row holds what was really done: a message put into an older one is an edit by now.
+        if isinstance(result, TelegramMessage) and row.operation.startswith("send_") and row.slave_id \
+                and not row.slave_id.startswith(HISTORY_SOURCE_PREFIX):
+            self.channel.chat_binding.new_message_sent(EFBChannelChatIDStr(row.slave_id))
         return QueuedCompletionDecision(QueuedCompletionKind.SUCCESS)
 
     def record_queued_failure(
