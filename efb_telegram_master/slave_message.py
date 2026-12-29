@@ -1648,7 +1648,7 @@ class SlaveMessageProcessor(LocaleMixin):
         if msg.filename is None and msg.path is not None:
             file_name = os.path.basename(msg.path)
         else:
-            assert msg.filename is not None  # mypy compliance
+            assert msg.filename is not None
             file_name = msg.filename
 
         # Telegram Bot API drops everything after `;` in filenames

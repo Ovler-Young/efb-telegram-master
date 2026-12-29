@@ -39,7 +39,7 @@ def build_topic_title(module_id: str, name: str, channel_emoji_text: str, chat_t
 
 
 class ETMBaseChatMixin(BaseChat, ABC):  # lgtm [py/missing-equals]
-    # Allow mypy to recognize subclass output for `return self` methods.
+    # Let type checkers recognize subclass output for `return self` methods.
     _Self = TypeVar('_Self', bound='ETMBaseChatMixin')
     chat_type_name = "BaseChat"
 
