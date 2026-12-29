@@ -3,9 +3,10 @@
 import io
 import pickle
 from types import SimpleNamespace
+from typing import overload
 
-from ehforwarderbot.chat import ChatMember, GroupChat
-from ehforwarderbot.message import Substitutions
+from ehforwarderbot.chat import Chat, ChatMember, GroupChat
+from ehforwarderbot.message import Message, Substitutions
 
 from .custom_emoji import BODY_EMOJI_VENDOR_KEY, body_custom_emoji
 from .message import ETMMsg
@@ -24,7 +25,7 @@ It is only kept in the message log; with a ``target``, Telegram would show the r
 class LogMessage(ETMMsg):
     """Only used for durable MsgLog input, never as a media delivery object."""
 
-    def __setstate__(self, state):
+    def __setstate__(self, state: dict[str, object]) -> None:
         # Message.__setstate__ accesses self.path, which calls ETMMsg._load_file.
         # For historical contexts that can download/transcode an entire quoted
         # attachment merely to write a log. Restore state without those effects.
@@ -47,7 +48,15 @@ class LogUnpickler(pickle.Unpickler):
         return super().find_class(module, name)
 
 
-def _identity(chat):
+@overload
+def _identity(chat: ChatMember) -> ChatMember: ...
+
+
+@overload
+def _identity(chat: Chat) -> GroupChat: ...
+
+
+def _identity(chat: Chat | ChatMember) -> ChatMember | GroupChat:
     """Preserve the exact ID tuple, not group members or vendor-side caches."""
     if isinstance(chat, ChatMember):
         group = GroupChat(module_id=chat.module_id, uid=chat.chat.uid, with_self=False)
@@ -55,11 +64,11 @@ def _identity(chat):
     return GroupChat(module_id=chat.module_id, uid=chat.uid, with_self=False)
 
 
-def message_part(message) -> dict | None:
+def message_part(message: Message) -> dict | None:
     return (getattr(message, "vendor_specific", None) or {}).get(MESSAGE_PART_VENDOR_KEY)
 
 
-def reply_to(message) -> str | None:
+def reply_to(message: Message) -> str | None:
     return (getattr(message, "vendor_specific", None) or {}).get(REPLY_TO_VENDOR_KEY)
 
 

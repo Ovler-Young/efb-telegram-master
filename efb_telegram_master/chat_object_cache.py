@@ -31,7 +31,7 @@ class ChatObjectCacheManager:
     middlewares.
     """
 
-    def __init__(self, channel: 'TelegramChannel'):
+    def __init__(self, channel: 'TelegramChannel') -> None:
         self.channel = channel
         self.db = channel.db
         self.logger = logging.getLogger(__name__)
@@ -71,7 +71,7 @@ class ChatObjectCacheManager:
 
         return etm_chat
 
-    def enrol(self, chat: ETMChatType):
+    def enrol(self, chat: ETMChatType) -> None:
         """Add a chat object to the cache storage *for the first time*.
 
         This would not update the cached object upon conflicting.
@@ -250,14 +250,14 @@ class ChatObjectCacheManager:
                 cached.description = member.description
         return cached
 
-    def delete_chat_object(self, module_id: ModuleID, chat_id: ChatID):
+    def delete_chat_object(self, module_id: ModuleID, chat_id: ChatID) -> None:
         """Remove chat object from cache."""
         key = (module_id, chat_id)
         if key not in self.cache:
             return
         self.cache.pop(key)
 
-    def delete_chat_members(self, module_id: ModuleID, chat_id: ChatID, member_ids: Collection[ChatID]):
+    def delete_chat_members(self, module_id: ModuleID, chat_id: ChatID, member_ids: Collection[ChatID]) -> None:
         """Remove chat member objects from cache."""
         key = (module_id, chat_id)
         if key not in self.cache:

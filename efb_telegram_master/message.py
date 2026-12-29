@@ -60,14 +60,14 @@ class ETMMsg(Message):
                  reactions: Optional[Reactions] = None, substitutions: Optional[Substitutions] = None,
                  target: 'Optional[Message]' = None, text: str = "", type: MsgType = MsgType.Unsupported,
                  uid: Optional[MessageID] = None, vendor_specific: Optional[Dict[str, Any]] = None,
-                 type_telegram: TGMsgType = TGMsgType.System, file_id: Optional[str] = None):
+                 type_telegram: TGMsgType = TGMsgType.System, file_id: Optional[str] = None) -> None:
         # ehforwarderbot.Message doesn't annotate these as Optional, but handles None at runtime
         super().__init__(attributes=attributes, chat=chat, author=author, commands=commands, deliver_to=deliver_to, edit=edit, edit_media=edit_media, file=file, filename=filename, is_system=is_system, mime=mime, path=path, reactions=reactions, substitutions=substitutions, target=target, text=text, type=type, uid=uid, vendor_specific=vendor_specific)  # type: ignore[arg-type]
         self.__initialized = False
         self.type_telegram = type_telegram
         self.file_id = file_id
 
-    def _load_file(self):
+    def _load_file(self) -> None:
         if self.file_id:
             # noinspection PyUnresolvedReferences
             bot_manager = coordinator.master.bot_manager
@@ -150,7 +150,7 @@ class ETMMsg(Message):
             self._load_file()
         return self.__file
 
-    def set_file(self, value: Optional[BinaryIO]):
+    def set_file(self, value: Optional[BinaryIO]) -> None:
         # Stop initialization-on-demand as new file info is written
         # This is added for compatibility with middleware behaviors
         self.__initialized = True
@@ -161,7 +161,7 @@ class ETMMsg(Message):
             self._load_file()
         return self.__path
 
-    def set_path(self, value: Optional[str]):
+    def set_path(self, value: Optional[str]) -> None:
         # Stop initialization-on-demand as new file info is written
         # This is added for compatibility with middleware behaviors
         self.__initialized = True
@@ -172,7 +172,7 @@ class ETMMsg(Message):
             self._load_file()
         return self.__filename
 
-    def set_filename(self, value: Optional[str]):
+    def set_filename(self, value: Optional[str]) -> None:
         self.__filename = value
 
     # Override properties
@@ -195,7 +195,7 @@ class ETMMsg(Message):
                     target.reactions[i] = list(map(lambda a: target.chat.get_member(a.uid), target.reactions[i]))
         return target
 
-    def put_telegram_file(self, message: telegram.Message):
+    def put_telegram_file(self, message: telegram.Message) -> None:
         is_common_file = False
 
         # Store media related information to local database

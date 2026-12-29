@@ -26,17 +26,17 @@ class ChatDestination:
         expiry (float): Expiry time of this record
     """
 
-    def __init__(self, destination: EFBChannelChatIDStr, timeout: float):
+    def __init__(self, destination: EFBChannelChatIDStr, timeout: float) -> None:
         self.destination: EFBChannelChatIDStr = destination
         self.expiry: float = time.time() + timeout
         self.warned: bool = False
 
-    def update_timeout(self, timeout: float):
+    def update_timeout(self, timeout: float) -> None:
         self.expiry = time.time() + timeout
 
 
 class ChatDestinationCache:
-    def __init__(self, mode: str, size: int = CHAT_DEST_CACHE_SIZE):
+    def __init__(self, mode: str, size: int = CHAT_DEST_CACHE_SIZE) -> None:
         self.enabled = mode in ('enabled', 'warn')
         if self.enabled:
             # noinspection PyUnresolvedReferences
@@ -62,13 +62,13 @@ class ChatDestinationCache:
             return True
         return key in self.weak and self.weak[key].warned
 
-    def set_warned(self, key: str):
+    def set_warned(self, key: str) -> None:
         if not self.enabled:
             return
         if key in self.weak:
             self.weak[key].warned = True
 
-    def set(self, key: str, value: EFBChannelChatIDStr, timeout: float = CHAT_DEST_CACHE_TIMEOUT):
+    def set(self, key: str, value: EFBChannelChatIDStr, timeout: float = CHAT_DEST_CACHE_TIMEOUT) -> None:
         if not self.enabled:
             return
         # Just update timeout if destination is same
@@ -80,7 +80,7 @@ class ChatDestinationCache:
             # Enqueue the element and waiting to be collected by gc once popped.
             self.strong.append(strong_ref)
 
-    def remove(self, key: str):
+    def remove(self, key: str) -> ChatDestination | None:
         if not self.enabled:
             return
         return self.weak.pop(key, None)

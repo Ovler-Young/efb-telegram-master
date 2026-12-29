@@ -44,11 +44,11 @@ class ETMBaseChatMixin(BaseChat, ABC):  # lgtm [py/missing-equals]
     chat_type_name = "BaseChat"
 
     # noinspection PyMissingConstructor
-    def __init__(self, db: 'DatabaseManager', *args, **kwargs):
+    def __init__(self, db: 'DatabaseManager', *args, **kwargs) -> None:
         self.db = db
         super().__init__(*args, **kwargs)
 
-    def remove_from_db(self):
+    def remove_from_db(self) -> None:
         """Remove this chat from database."""
         self.db.delete_slave_chat_info(self.module_id, self.uid)
 
@@ -58,7 +58,7 @@ class ETMBaseChatMixin(BaseChat, ABC):  # lgtm [py/missing-equals]
             del state['db']
         return state
 
-    def __setstate__(self, state: Dict[str, Any]):
+    def __setstate__(self, state: Dict[str, Any]) -> None:
         from . import TelegramChannel
         # Import inline to prevent cyclic import
         self.__dict__.update(state)
@@ -80,7 +80,7 @@ class ETMChatMember(ETMBaseChatMixin, ChatMember):
 
     def __init__(self, db: 'DatabaseManager', chat: 'Chat', *, name: str = "", alias: Optional[str] = None,
                  uid: ChatID = ChatID(""), vendor_specific: Optional[Dict[str, Any]] = None, description: str = "",
-                 middleware: Optional[Middleware] = None):
+                 middleware: Optional[Middleware] = None) -> None:
         super().__init__(db, chat, name=name, alias=alias, uid=uid, vendor_specific=vendor_specific,
                          description=description, middleware=middleware)
 
@@ -90,7 +90,7 @@ class ETMSelfChatMember(ETMChatMember, SelfChatMember):
 
     def __init__(self, db: 'DatabaseManager', chat: 'Chat', *, name: str = "", alias: Optional[str] = None,
                  uid: ChatID = ChatID(""), vendor_specific: Optional[Dict[str, Any]] = None, description: str = "",
-                 middleware: Optional[Middleware] = None):
+                 middleware: Optional[Middleware] = None) -> None:
         super().__init__(db, chat, name=name, alias=alias, uid=uid, vendor_specific=vendor_specific,
                          description=description, middleware=middleware)
 
@@ -100,7 +100,7 @@ class ETMSystemChatMember(ETMChatMember, SystemChatMember):
 
     def __init__(self, db: 'DatabaseManager', chat: 'Chat', *, name: str = "", alias: Optional[str] = None,
                  uid: ChatID = ChatID(""), vendor_specific: Optional[Dict[str, Any]] = None, description: str = "",
-                 middleware: Optional[Middleware] = None):
+                 middleware: Optional[Middleware] = None) -> None:
         super().__init__(db, chat, name=name, alias=alias, uid=uid, vendor_specific=vendor_specific,
                          description=description, middleware=middleware)
 
@@ -167,12 +167,12 @@ class ETMChatMixin(ETMBaseChatMixin, Chat, ABC):
         else:  # pattern is re.Pattern
             return bool(pattern.search(entry_string))
 
-    def unlink(self):
+    def unlink(self) -> None:
         """ Unlink this chat from any Telegram group."""
         self.db.remove_chat_assoc(slave_uid=utils.chat_id_to_str(self.module_id, self.uid))
         self._update_linked()
 
-    def link(self, channel_id: ModuleID, chat_id: ChatID, multiple_slave: bool):
+    def link(self, channel_id: ModuleID, chat_id: ChatID, multiple_slave: bool) -> None:
         self.db.add_chat_assoc(master_uid=utils.chat_id_to_str(channel_id, chat_id),
                                slave_uid=utils.chat_id_to_str(self.module_id, self.uid),
                                multiple_slave=multiple_slave)
@@ -184,7 +184,7 @@ class ETMChatMixin(ETMBaseChatMixin, Chat, ABC):
             self._update_linked()
         return self._linked or []
 
-    def _update_linked(self):
+    def _update_linked(self) -> None:
         self._linked = self.db.get_chat_assoc(
             slave_uid=utils.chat_id_to_str(self.module_id, self.uid)
         )
@@ -246,7 +246,7 @@ class ETMChatMixin(ETMBaseChatMixin, Chat, ABC):
         assert self._last_message_time
         return self._last_message_time
 
-    def update_to_db(self):
+    def update_to_db(self) -> None:
         """Update this object to database."""
         self.db.set_slave_chat_info(self)
 
@@ -254,7 +254,7 @@ class ETMChatMixin(ETMBaseChatMixin, Chat, ABC):
     def pickle(self) -> bytes:
         return pickle.dumps(self)
 
-    def remove_from_db(self):
+    def remove_from_db(self) -> None:
         super().remove_from_db()
         for i in self.members:
             self.db.delete_slave_chat_info(self.module_id, i.uid, self.uid)
@@ -268,7 +268,7 @@ class ETMChatMixin(ETMBaseChatMixin, Chat, ABC):
         return s
 
     def add_member(self, name: str, uid: ChatID, alias: Optional[str] = None,  # type: ignore
-                   vendor_specific: Optional[Dict[str, Any]] = None, id='',
+                   vendor_specific: Optional[Dict[str, Any]] = None, id: str = '',
                    description: str = "", middleware: Optional[Middleware] = None) -> ETMChatMember:
         # TODO: remove deprecated ID
         assert not id, f"id is {id!r}"
@@ -280,7 +280,7 @@ class ETMChatMixin(ETMBaseChatMixin, Chat, ABC):
 
     # type: ignore
     def add_system_member(self, name: str = "", alias: Optional[str] = None, uid: ChatID = ChatID(""),  # type: ignore
-                          vendor_specific: Optional[Dict[str, Any]] = None, description: str = "", id='',
+                          vendor_specific: Optional[Dict[str, Any]] = None, description: str = "", id: str = '',
                           middleware: Optional[Middleware] = None) -> ETMSystemChatMember:
         # TODO: remove deprecated ID
         assert not id, f"id is {id!r}"
@@ -313,7 +313,7 @@ class ETMPrivateChat(ETMChatMixin, PrivateChat):
                  module_name: str = "", channel_emoji: str = "", module_id: ModuleID = ModuleID(""), name: str = "",
                  alias: Optional[str] = None, uid: ChatID = ChatID(""), vendor_specific: Optional[Dict[str, Any]] = None,
                  description: str = "", notification: ChatNotificationState = ChatNotificationState.ALL,
-                 with_self: bool = True, other_is_self: bool = False):
+                 with_self: bool = True, other_is_self: bool = False) -> None:
         super().__init__(db, channel=channel, middleware=middleware, module_name=module_name,
                          channel_emoji=channel_emoji,
                          module_id=module_id, name=name, alias=alias, uid=uid, vendor_specific=vendor_specific,
@@ -332,7 +332,7 @@ class ETMSystemChat(ETMChatMixin, SystemChat):
                  module_name: str = "", channel_emoji: str = "", module_id: ModuleID = ModuleID(""), name: str = "",
                  alias: Optional[str] = None, uid: ChatID = ChatID(""), vendor_specific: Optional[Dict[str, Any]] = None,
                  description: str = "", notification: ChatNotificationState = ChatNotificationState.ALL,
-                 with_self: bool = True):
+                 with_self: bool = True) -> None:
         super().__init__(db, channel=channel, middleware=middleware, module_name=module_name,
                          channel_emoji=channel_emoji,
                          module_id=module_id, name=name, alias=alias, uid=uid, vendor_specific=vendor_specific,
@@ -348,7 +348,7 @@ class ETMGroupChat(ETMChatMixin, GroupChat):
                  module_name: str = "", channel_emoji: str = "", module_id: ModuleID = ModuleID(""), name: str = "",
                  alias: Optional[str] = None, uid: ChatID = ChatID(""), vendor_specific: Optional[Dict[str, Any]] = None,
                  description: str = "", notification: ChatNotificationState = ChatNotificationState.ALL,
-                 with_self: bool = True):
+                 with_self: bool = True) -> None:
         super().__init__(db, channel=channel, middleware=middleware, module_name=module_name,
                          channel_emoji=channel_emoji,
                          module_id=module_id, name=name, alias=alias, uid=uid, vendor_specific=vendor_specific,
@@ -438,7 +438,7 @@ def convert_chat(db: 'DatabaseManager', chat: Chat) -> ETMChatType:
     raise TypeError(f"Chat type unknown: {type(chat)}, {chat!r}")
 
 
-def copy_member(source: ChatMember, dest: ETMChatMember):
+def copy_member(source: ChatMember, dest: ETMChatMember) -> None:
     """Copy values from source object to destination object."""
     dest.name = source.name
     dest.alias = source.alias

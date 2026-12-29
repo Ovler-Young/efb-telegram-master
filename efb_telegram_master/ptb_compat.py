@@ -27,7 +27,7 @@ UPLOAD_NOTE: ContextVar[Callable[[bool], None] | None] = ContextVar("upload_note
 class _NotedUpload(httpx.AsyncByteStream):
     """The body of an upload. The server does nothing with a request before it has its last piece."""
 
-    def __init__(self, body: httpx.AsyncByteStream, note: Callable[[bool], None]):
+    def __init__(self, body: httpx.AsyncByteStream, note: Callable[[bool], None]) -> None:
         self._body = body
         self._note = note
 
@@ -99,11 +99,11 @@ class _FiltersCompat:
     status_update = _StatusUpdateFilters()
 
     @staticmethod
-    def regex(pattern: str):
+    def regex(pattern: str) -> filters.Regex:
         return filters.Regex(pattern)
 
     @staticmethod
-    def user(*, user_id: FilterUserId):
+    def user(*, user_id: FilterUserId) -> filters.User:
         return filters.User(user_id=user_id)
 
 

@@ -67,7 +67,7 @@ def link_text(attributes: LinkAttribute, body: str, *, as_html: bool = False) ->
     return text + ("\n\n" + body if body else "")
 
 
-def removal_edit(media_type: str, text: str, *, prefix: str = "", link: Optional[LinkAttribute] = None):
+def removal_edit(media_type: str, text: str, *, prefix: str = "", link: Optional[LinkAttribute] = None) -> tuple[str, dict[str, object]]:
     """Retain the Telegram message and edit its text, its media caption, or a sticker's buttons."""
     if link is not None:
         text = link_text(link, text)
@@ -214,7 +214,7 @@ class ExperimentalFlagsManager(LocaleMixin):
                 return parsed.path
         return None
 
-    def __init__(self, channel: 'TelegramChannel'):
+    def __init__(self, channel: 'TelegramChannel') -> None:
         self.channel = channel
         self.config: Dict[str, Any] = ExperimentalFlagsManager.DEFAULT_VALUES.copy()
         self.config.update(channel.config.get('flags', dict()) or dict())
@@ -421,7 +421,7 @@ def chat_id_str_to_id(s: EFBChannelChatIDStr) -> Tuple[ModuleID, ChatID, Optiona
     return channel_id, chat_uid, group_id
 
 
-def _run_ffmpeg_command(args, *, input_data: Optional[bytes] = None) -> bytes:
+def _run_ffmpeg_command(args: list[str], *, input_data: Optional[bytes] = None) -> bytes:
     try:
         completed = subprocess.run(
             args,
