@@ -1033,6 +1033,13 @@ Development notes (CI and tooling)
   ``uv run pytest --mode=unit`` runs the unit tests (those that need Telegram are
   skipped without a test bot's ``TOKEN``), ``uv run pyrefly check`` checks the
   types, and ``uv run doit`` runs the tasks in ``dodo.py``.
+- **Live Telegram tests**: ``uv run pytest --mode=integration --envfile=<file>``
+  runs them against real test chats. The file sets ``TOKEN``, ``ADMINS``,
+  ``GROUPS``, ``CHANNELS``, ``API_ID``, ``API_HASH`` and ``USER_SESSION``, and
+  optionally ``TOPIC_GROUP``, ``AUX_BOT_TOKEN`` and ``AUX_BOT_TOKEN_2``. Do not
+  use one ``USER_SESSION`` from two machines: Telegram then ends it. The workflow
+  ``.github/workflows/live-tests.yml`` runs the same tests on GitHub; it is
+  disabled there.
 - **CI Python versions**: GitHub Actions workflows in this branch run tests on
   Python 3.10+ (and use Python 3.10 for Crowdin tasks).
 - **Media sending with local Bot API**: when ``local_tdlib_api`` is enabled,
