@@ -3,7 +3,7 @@ import shutil
 import threading
 from getpass import getpass
 from gettext import translation
-from typing import Optional
+from typing import Any, Optional, cast
 from urllib.parse import quote, urlparse, urlunparse
 
 from PIL import Image, WebPImagePlugin
@@ -22,7 +22,7 @@ from . import TelegramChannel
 from .paths import LOCALE_DIR, get_config_path
 
 
-def print_wrapped(text):
+def print_wrapped(text: str) -> None:
     paras = text.split("\n")
     for i in paras:
         print(*cjkwrap.wrap(i), sep="\n")
@@ -37,11 +37,11 @@ ngettext = translator.ngettext
 
 
 class DataModel:
-    data: dict
+    data: dict[str, Any]  # the YAML configuration
     request: Optional[HTTPXRequest] = None
     building_default = False
 
-    def __init__(self, profile: str, instance_id: str):
+    def __init__(self, profile: str, instance_id: str | None) -> None:
         print("==== etm_wizard, data mod, init", profile)
         coordinator.profile = profile
         self.profile = profile
@@ -59,7 +59,7 @@ class DataModel:
             if self.data.get('request_kwargs'):
                 self.request = HTTPXRequest(**normalize_request_kwargs(self.data['request_kwargs']))
 
-    def build_default_config(self):
+    def build_default_config(self) -> None:
         self.data = {
             "token": "",
             "admins": [],
@@ -68,7 +68,7 @@ class DataModel:
 
         self.building_default = True
 
-    def save(self):
+    def save(self) -> None:
         if self.building_default:
             with self.config_path.open('w') as f:
                 f.write(_(
@@ -171,7 +171,7 @@ class DataModel:
                 self.yaml.dump(self.data, f)
 
 
-def normalize_request_kwargs(request_kwargs: Optional[dict]) -> dict:
+def normalize_request_kwargs(request_kwargs: Optional[dict[str, Any]]) -> dict[str, Any]:
     if not isinstance(request_kwargs, dict):
         return {}
 
@@ -208,7 +208,7 @@ def normalize_request_kwargs(request_kwargs: Optional[dict]) -> dict:
 
 
 def build_bot(data: DataModel, token: Optional[str] = None) -> Bot:
-    bot_kwargs: dict = {"token": token or data.data["token"]}
+    bot_kwargs: dict[str, Any] = {"token": token or data.data["token"]}
     if data.request is not None:
         bot_kwargs["request"] = data.request
     return Bot(**bot_kwargs)
@@ -227,10 +227,10 @@ async def _id_bot_loop(bot: Bot, stop_event: threading.Event):
                 )
 
 
-def start_id_bot(data: DataModel):
+def start_id_bot(data: DataModel) -> tuple[threading.Event, threading.Thread]:
     stop_event = threading.Event()
 
-    def runner():
+    def runner() -> None:
         asyncio.run(_id_bot_loop(build_bot(data), stop_event))
 
     thread = threading.Thread(target=runner, daemon=True, name="ETMWizardIDBot")
@@ -238,7 +238,7 @@ def start_id_bot(data: DataModel):
     return stop_event, thread
 
 
-def input_bot_token(data: DataModel, default=None):
+def input_bot_token(data: DataModel, default: Optional[str] = None) -> str:
     prompt = _("Your Telegram Bot token: ")
     if default:
         prompt += f"[{default}] "
@@ -261,11 +261,11 @@ def input_bot_token(data: DataModel, default=None):
             return ans
 
 
-def setup_proxy(data):
+def setup_proxy(data: DataModel) -> None:
     if YesNo(prompt=_("Do you want to run ETM behind a proxy? "),
              prompt_prefix="[yN] ", default="n").launch():
         if data.data.get('request_kwargs') is None:
-            data.data['request_kwargs'] = {}
+            data.data['request_kwargs'] = dict[str, object]()
         proxy_type = Bullet(prompt=_("Select proxy type"),
                             choices=['http', 'socks5']).launch()
         host = input(_("Proxy host (domain/IP): "))
@@ -302,7 +302,7 @@ def setup_proxy(data):
         data.request = HTTPXRequest(**normalize_request_kwargs(data.data['request_kwargs']))
 
 
-def setup_telegram_bot(data):
+def setup_telegram_bot(data: DataModel) -> None:
     print_wrapped(_(
         "1. Set up your Telegram Bot\n"
         "---------------------------\n"
@@ -364,7 +364,7 @@ def setup_telegram_bot(data):
         data.data['token'] = input_bot_token(data)
 
 
-def setup_telegram_bot_commands_list(data):
+def setup_telegram_bot_commands_list(data: DataModel) -> None:
     prompt_yes = _("Yes, please update.")
     prompt_no = _("No, I want to keep the old commands list.")
 
@@ -394,7 +394,7 @@ def setup_telegram_bot_commands_list(data):
         input(_("Press ENTER/RETURN to continue..."))
 
 
-def input_admin_ids(default=None):
+def input_admin_ids(default: Optional[list[int]] = None) -> list[int]:
     prompt = _("List of Admin User IDs, separated with comma: ")
     if default:
         default_prompt = ",".join(map(str, default))
@@ -417,7 +417,7 @@ def input_admin_ids(default=None):
             return values
 
 
-def setup_admins(data):
+def setup_admins(data: DataModel) -> None:
     print()
     print_wrapped(_(
         "2. Set up Bot administrators\n"
@@ -459,7 +459,7 @@ def setup_admins(data):
             data.data['admins'] = input_admin_ids(default=data.data['admins'])
 
 
-flags_settings = {
+flags_settings: dict[str, tuple[object, str, Optional[list[str]], str]] = {
     "chats_per_page":
         (10, 'int', None,
          _('Number of chats shown in when choosing for /chat '
@@ -531,7 +531,7 @@ flags_settings = {
 }
 
 
-def setup_experimental_flags(data):
+def setup_experimental_flags(data: DataModel) -> None:
     print()
     widget = YesNo(prompt=_("Do you want to config experimental features? "),
                    prompt_prefix="[yN] ", default="n")
@@ -562,9 +562,9 @@ def setup_experimental_flags(data):
                 .launch(default=default)
             data.data['flags'][key] = ans
         elif cat == 'choices':
+            assert isinstance(params, list)
             try:
-                assert isinstance(params, list)
-                default = params.index(default)
+                default = params.index(cast(str, default))  # anything else is not in the list: ValueError
             except ValueError:
                 default = 0
             print()
@@ -575,7 +575,7 @@ def setup_experimental_flags(data):
             data.data['flags'][key] = ans
 
 
-def setup_network_configurations(data):
+def setup_network_configurations(data: DataModel) -> None:
     print()
     proceed = YesNo(prompt=_("Do you want to adjust network configurations? "
                              "(connection timeout) "),
@@ -595,14 +595,14 @@ def setup_network_configurations(data):
     if YesNo(prompt=_("Do you want to change timeout settings? "),
              prompt_prefix="[yN] ", default="n").launch():
         if data.data.get('request_kwargs') is None:
-            data.data['request_kwargs'] = {}
+            data.data['request_kwargs'] = dict[str, object]()
         data.data['request_kwargs']['read_timeout'] = \
             Numbers(prompt=_("read_timeout (in seconds): ")).launch()
         data.data['request_kwargs']['connect_timeout'] = \
             Numbers(prompt=_("connect_timeout (in seconds): ")).launch()
 
 
-def setup_rpc(data):
+def setup_rpc(data: DataModel) -> None:
     print()
     print_wrapped(_(
         "To learn about what RPC is and what it does, please "
@@ -633,7 +633,7 @@ def setup_rpc(data):
     }
 
 
-def prerequisites_check():
+def prerequisites_check() -> None:
     print(_("Checking ffmpeg installation..."), end="", flush=True)
     if shutil.which('ffmpeg') is None:
         print(_("FAILED"))
@@ -661,7 +661,7 @@ def prerequisites_check():
     print()
 
 
-def wizard(profile, instance_id):
+def wizard(profile: str, instance_id: Optional[str]) -> None:
     data = DataModel(profile, instance_id)
 
     prerequisites_check()

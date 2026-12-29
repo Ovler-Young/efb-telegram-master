@@ -19,7 +19,7 @@ from telegram import Update, Message, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ChatAction, ChatType, ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.helpers import escape_markdown
-from telegram.ext import ConversationHandler, CommandHandler, CallbackQueryHandler, CallbackContext, MessageHandler
+from telegram.ext import ConversationHandler, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler
 from telegram.ext._utils.types import ConversationDict
 
 from ehforwarderbot import coordinator, Channel, MsgType
@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from . import TelegramChannel
     from .bot_manager import TelegramBotManager
     from .chat_object_cache import ChatObjectCacheManager
-    from .db import DatabaseManager
+    from .db import DatabaseManager, HistoryMigrationEntry
 
 __all__ = ['ChatBindingManager']
 
@@ -58,7 +58,7 @@ class ChatListStorage:
         offset (int): Current offset to display
     """
 
-    def __init__(self, chats: List[ETMChatType], offset: int = 0):
+    def __init__(self, chats: List[ETMChatType], offset: int = 0) -> None:
         self.__chats: List[ETMChatType] = []
         self.channels: Dict[ModuleID, SlaveChannel] = dict()
         self.chats = chats.copy()  # initialize chats with setter.
@@ -78,14 +78,14 @@ class ChatListStorage:
         return self.__chats
 
     @chats.setter
-    def chats(self, value: List[ETMChatType]):
+    def chats(self, value: List[ETMChatType]) -> None:
         self.__chats = value
         self.channels = dict()
         for i in value:
             if i.module_id not in self.channels and i.module_id in coordinator.slaves:
                 self.channels[i.module_id] = coordinator.slaves[i.module_id]
 
-    def set_chat_suggestion(self, update: Update):
+    def set_chat_suggestion(self, update: Update) -> None:
         """Set suggestion message without recipient indicated."""
         assert isinstance(update, Update)
         self.update = update
@@ -114,7 +114,7 @@ class ChatBindingManager(LocaleMixin):
     PIN_INTERVAL = 30.0  # seems pinning message has a special rate limit but I didn't find the official documentation
     display_timezone = DEFAULT_TIMEZONE
 
-    def __init__(self, channel: 'TelegramChannel'):
+    def __init__(self, channel: 'TelegramChannel') -> None:
         self.channel: 'TelegramChannel' = channel
         self.display_timezone = channel.flag.timezone
         self._history_ownership_swept = False
@@ -137,7 +137,7 @@ class ChatBindingManager(LocaleMixin):
         non_edit_filter = Filters.update.message | Filters.update.channel_post
         self.bot.dispatcher.add_handler(
             CommandHandler("link", self.bot.as_async_callback(self.link_chat_show_list), filters=non_edit_filter))
-        self.link_handler = ConversationHandler(
+        self.link_handler: ConversationHandler[ContextTypes.DEFAULT_TYPE] = ConversationHandler(
             entry_points=[],
             states={
                 Flags.LINK_CONFIRM: [CallbackQueryHandler(self.bot.as_async_callback(self.link_chat_confirm))],
@@ -153,7 +153,7 @@ class ChatBindingManager(LocaleMixin):
         # Chat head handler
         self.bot.dispatcher.add_handler(
             CommandHandler("chat", self.bot.as_async_callback(self.start_chat_list), filters=non_edit_filter))
-        self.chat_head_handler = ConversationHandler(
+        self.chat_head_handler: ConversationHandler[ContextTypes.DEFAULT_TYPE] = ConversationHandler(
             entry_points=[],
             states={
                 Flags.CHAT_HEAD_CONFIRM: [CallbackQueryHandler(self.bot.as_async_callback(self.make_chat_head))],
@@ -170,7 +170,7 @@ class ChatBindingManager(LocaleMixin):
             CommandHandler("unlink_all", self.bot.as_async_callback(self.unlink_all)))
 
         # Recipient suggestion
-        self.suggestion_handler: ConversationHandler = ConversationHandler(
+        self.suggestion_handler: ConversationHandler[ContextTypes.DEFAULT_TYPE] = ConversationHandler(
             entry_points=[],
             states={Flags.SUGGEST_RECIPIENTS: [CallbackQueryHandler(self.bot.as_async_callback(self.suggested_recipient))]},
             fallbacks=[CallbackQueryHandler(self.bot.as_async_callback(self.bot.session_expired))],
@@ -199,7 +199,7 @@ class ChatBindingManager(LocaleMixin):
         self.resume_pending_history_migrations()
 
     @staticmethod
-    def _set_conversation_state(handler: ConversationHandler, key: Tuple[int, ...], state: object) -> None:
+    def _set_conversation_state(handler: ConversationHandler[ContextTypes.DEFAULT_TYPE], key: Tuple[int, ...], state: object) -> None:
         conversations = getattr(handler, "_conversations", None)
         if conversations is None:
             conversations = getattr(handler, "conversations")
@@ -207,7 +207,7 @@ class ChatBindingManager(LocaleMixin):
         conversations[key] = state
 
     @staticmethod
-    def _clear_conversation_state(handler: ConversationHandler, key: Tuple[int, ...]) -> None:
+    def _clear_conversation_state(handler: ConversationHandler[ContextTypes.DEFAULT_TYPE], key: Tuple[int, ...]) -> None:
         conversations = getattr(handler, "_conversations", None)
         if conversations is None:
             conversations = getattr(handler, "conversations")
@@ -221,7 +221,7 @@ class ChatBindingManager(LocaleMixin):
             self.bot.me = bot_user
         return bot_user
 
-    def pre_link_check(self, message: Message):
+    def pre_link_check(self, message: Message) -> None:
         """Check if the bot would work properly in a linked group.
         If potential error is found, reply error messages to the user.
 
@@ -256,7 +256,7 @@ class ChatBindingManager(LocaleMixin):
         if err_msg:
             sync_reply_text(self.bot, message, "\n".join(err_msg))
 
-    def link_chat_show_list(self, update: Update, context: CallbackContext):
+    def link_chat_show_list(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> Message | int | None:
         """
         Show the list of available chats for linking.
         Triggered by `/link`.
@@ -377,7 +377,7 @@ class ChatBindingManager(LocaleMixin):
 
         if chat_list is None or chat_list.length == 0:
             # Generate the full chat list first
-            re_filter: Union[str, Pattern, None] = None
+            re_filter: Union[str, Pattern[str], None] = None
             if pattern:
                 self.logger.debug("Filter pattern: %s", pattern)
                 escaped_pattern = re.escape(pattern)
@@ -448,7 +448,7 @@ class ChatBindingManager(LocaleMixin):
     def link_chat_gen_list(self, chat_id: TelegramChatID,
                            message_id: Optional[TelegramMessageID] = None, offset: int = 0,
                            pattern: str = "", chats: Optional[List[EFBChannelChatIDStr]] = None,
-                           filter_availability: bool = True):
+                           filter_availability: bool = True) -> int:
         """
         Generate the list for chat linking, and update it to a message.
 
@@ -466,7 +466,8 @@ class ChatBindingManager(LocaleMixin):
         """
 
         if message_id is None:
-            message_id = self.bot.send_message(chat_id, self._("Processing..."), _force_main_bot=True).message_id
+            message_id = TelegramMessageID(
+                self.bot.send_message(chat_id, self._("Processing..."), _force_main_bot=True).message_id)
         self.bot.send_chat_action(chat_id, ChatAction.TYPING)
         if chats:
             msg_text = self._("This Telegram group is currently linked with...")
@@ -489,7 +490,7 @@ class ChatBindingManager(LocaleMixin):
 
         return Flags.LINK_CONFIRM
 
-    def link_chat_confirm(self, update: Update, context: CallbackContext) -> int:
+    def link_chat_confirm(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         """
         Confirmation of chat linking. Triggered by callback message on status `Flags.CONFIRM_LINK`.
 
@@ -542,7 +543,7 @@ class ChatBindingManager(LocaleMixin):
 
     def build_link_action_message(self, chat: ETMChatType,
                                   tg_chat_id: TelegramChatID,
-                                  tg_msg_id: TelegramMessageID):
+                                  tg_msg_id: TelegramMessageID) -> None:
         chat_display_name = chat.full_name
         self.msg_storage[(tg_chat_id, tg_msg_id)].chats = [chat]
         txt = self._("You've selected chat {0}.").format(html.escape(chat_display_name))
@@ -572,7 +573,7 @@ class ChatBindingManager(LocaleMixin):
                                    reply_markup=InlineKeyboardMarkup(buttons),
                                    parse_mode='HTML')
 
-    def link_chat_exec(self, update: Update, context: CallbackContext) -> int:
+    def link_chat_exec(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         """
         Action to link a chat. Triggered by callback message with status `Flags.LINK_EXEC`.
         """
@@ -631,7 +632,7 @@ class ChatBindingManager(LocaleMixin):
         self.msg_storage.pop((tg_chat_id, tg_msg_id), None)
         return ConversationHandler.END
 
-    def link_chat(self, update: Update, args: Optional[List[str]]):
+    def link_chat(self, update: Update, args: Optional[List[str]]) -> Message | None:
         """Actual code of linking a chat by manipulating database.
         Triggered by ``/start BASE64(msg_id_to_str(chat_id, msg_id))``.
         """
@@ -762,7 +763,7 @@ class ChatBindingManager(LocaleMixin):
     def send_history_link(self, slave_chat_id: EFBChannelChatIDStr,
                           tg_chat_id: int, storage_key: Tuple[int, int],
                           thread_id: Optional[TelegramTopicID] = None,
-                          empty_history: bool = False):
+                          empty_history: bool = False) -> bool:
         """Send a history backfill status message."""
         try:
             if empty_history:
@@ -827,7 +828,7 @@ class ChatBindingManager(LocaleMixin):
         except Exception as e:
             self.logger.warning("Could not send forum relink warning for %s: %s", chat_id, e)
 
-    def relink_forum(self, update: Update, context: CallbackContext):
+    def relink_forum(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> Message | None:
         """Move a forum's remote-chat bindings into this new forum without history backfill."""
         assert isinstance(update, Update)
         assert update.effective_message
@@ -962,7 +963,7 @@ class ChatBindingManager(LocaleMixin):
         self.db.set_applied(chat, applied_topic_name=f"{forum_id} {thread_id} {name}")
         return changed
 
-    def repair_forum_history(self, update: Update, new_chat_id: TelegramChatID):
+    def repair_forum_history(self, update: Update, new_chat_id: TelegramChatID) -> Message | None:
         """Restore cached topic names and post available previous-message links."""
         assert update.effective_message
         topic_slaves = self.db.get_topic_slaves(new_chat_id) or []
@@ -987,7 +988,8 @@ class ChatBindingManager(LocaleMixin):
             else:
                 try:
                     # Without a cached chat, the title came from the stored row, and the IDs are enough to find it.
-                    chat = self.chat_manager.cache.get((channel_id, chat_uid)) or ETMSystemChat(
+                    # A title was found, so the ID was split.
+                    chat = self.chat_manager.cache.get((channel_id, chat_uid)) or ETMSystemChat(  # pyrefly: ignore[unbound-name]
                         self.db, module_id=channel_id, module_name=channel_id, uid=chat_uid, name=chat_uid)
                     self._set_topic_name(chat, new_chat_id, thread_id, topic_name)
                     restored += 1
@@ -1027,7 +1029,7 @@ class ChatBindingManager(LocaleMixin):
                 topics=', '.join(failed))
         sync_reply_text(self.bot, update.effective_message, summary)
 
-    def unlink_all(self, update: Update, context: CallbackContext):
+    def unlink_all(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> Message:
         """
         Unlink all chats linked to the telegram group.
         Triggered by `/unlink_all`.
@@ -1074,7 +1076,7 @@ class ChatBindingManager(LocaleMixin):
                                              parse_mode=ParseMode.MARKDOWN,
                                              reply_to_message_id=update.message.message_id)
 
-    def start_chat_list(self, update: Update, context: CallbackContext):
+    def start_chat_list(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int | None:
         """
         Send a list to for chat list generation.
         Triggered by `/chat`.
@@ -1100,7 +1102,7 @@ class ChatBindingManager(LocaleMixin):
     def chat_head_req_generate(self, chat_id: TelegramChatID,
                                message_id: Optional[TelegramMessageID] = None,
                                offset: int = 0, pattern: str = "",
-                               chats: Optional[List[EFBChannelChatIDStr]] = None):
+                               chats: Optional[List[EFBChannelChatIDStr]] = None) -> int | None:
         """
         Generate the list for chat head, and update it to a message.
 
@@ -1112,7 +1114,8 @@ class ChatBindingManager(LocaleMixin):
             chats: Specified list of chats to start a chat head.
         """
         if message_id is None:
-            message_id = self.bot.send_message(chat_id, text=self._("Processing..."), _force_main_bot=True).message_id
+            message_id = TelegramMessageID(
+                self.bot.send_message(chat_id, text=self._("Processing..."), _force_main_bot=True).message_id)
         self.bot.send_chat_action(chat_id, ChatAction.TYPING)
 
         if chats and len(chats):
@@ -1167,7 +1170,7 @@ class ChatBindingManager(LocaleMixin):
 
         self._set_conversation_state(self.chat_head_handler, (chat_id, message_id), Flags.CHAT_HEAD_CONFIRM)
 
-    def make_chat_head(self, update: Update, context: CallbackContext) -> int:
+    def make_chat_head(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int | None:
         """
         Create a chat head. Triggered by callback message with status `Flags.CHAT_HEAD_CONFIRM`.
 
@@ -1227,7 +1230,7 @@ class ChatBindingManager(LocaleMixin):
 
     def register_suggestions(self, update: Update,
                              candidates: List[EFBChannelChatIDStr],
-                             chat_id: TelegramChatID, message_id: TelegramMessageID):
+                             chat_id: TelegramChatID, message_id: TelegramMessageID) -> None:
         storage_id = (chat_id, message_id)
         legends, buttons = self.channel.chat_binding.slave_chats_pagination(
             storage_id, 0, source_chats=candidates)
@@ -1245,7 +1248,7 @@ class ChatBindingManager(LocaleMixin):
                                    chat_id=chat_id, message_id=message_id,
                                    reply_markup=InlineKeyboardMarkup(buttons))
 
-    def suggested_recipient(self, update: Update, context: CallbackContext):
+    def suggested_recipient(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         """Send the message to selected recipient among all suggested when a
         message is sent with unspecified recipient.
 
@@ -1304,7 +1307,7 @@ class ChatBindingManager(LocaleMixin):
             self.bot.answer_callback_query(update.callback_query.id)
         return ConversationHandler.END
 
-    def update_group_info(self, update: Update, context: CallbackContext):
+    def update_group_info(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> Message | None:
         """
         Update the title and profile picture of singly-linked Telegram group
         according to the linked remote chat.
@@ -1405,7 +1408,7 @@ class ChatBindingManager(LocaleMixin):
         except TelegramError as e:  # description is not updated
             self.logger.exception("Exception occurred while trying to update chat description: %s", e)
 
-    def _get_chat_info_and_picture(self, chat: ETMChatType, channel: SlaveChannel) -> Tuple[Optional[str], Optional[IO], Optional[IO]]:
+    def _get_chat_info_and_picture(self, chat: ETMChatType, channel: SlaveChannel) -> Tuple[Optional[str], Optional[IO[bytes]], Optional[IO[bytes]]]:
         """
         Get chat description and picture with proper processing.
 
@@ -1413,13 +1416,12 @@ class ChatBindingManager(LocaleMixin):
             Tuple[Optional[str], Optional[IO], Optional[IO]]:
             (description, original_picture, resized_picture)
         """
-        picture: Optional[IO] = None
-        pic_resized: Optional[IO] = None
+        picture: Optional[IO[bytes]] = None
+        pic_resized: Optional[IO[bytes]] = None
 
+        # Update remote group members list to Telegram group description if available
+        desc = chat.description or ""
         try:
-
-            # Update remote group members list to Telegram group description if available
-            desc = chat.description or ""
             if isinstance(chat, ETMGroupChat):
                 names = [i.long_name for i in chat.members if not isinstance(i, SystemChatMember)]
                 # TRANSLATORS: Separator between group members in a Telegram group description generated by /update_info
@@ -1453,7 +1455,7 @@ class ChatBindingManager(LocaleMixin):
 
         return desc, picture, pic_resized
 
-    def _update_forum_group_info(self, tg_chat_id: TelegramChatID, current_thread_id: Optional[TelegramTopicID] = None):
+    def _update_forum_group_info(self, tg_chat_id: TelegramChatID, current_thread_id: Optional[TelegramTopicID] = None) -> tuple[bool, str, int]:
         """
         Update forum group info for multiple linked chats.
         Send a message with avatar and description in each topic and pin it.
@@ -1619,7 +1621,7 @@ class ChatBindingManager(LocaleMixin):
         tg_chat = self.bot.get_chat_info(tg_chat_id)
         # Only a title starting with this chat's emoji was set by ETM; others are the user's own.
         own_prefix = chat.chat_title.removesuffix(chat.display_name)
-        if tg_chat.is_forum or not tg_chat.title.startswith(own_prefix):
+        if tg_chat.is_forum or tg_chat.title is None or not tg_chat.title.startswith(own_prefix):
             return None
         return tg_chat_id, tg_chat.title
 
@@ -1687,7 +1689,7 @@ class ChatBindingManager(LocaleMixin):
                     file.close()
 
     @staticmethod
-    def _picture_outline(picture: IO) -> bytes:
+    def _picture_outline(picture: IO[bytes]) -> bytes:
         """An 8x8 greyscale outline: each download of an unchanged picture may be encoded anew."""
         picture.seek(0)
         with Image.open(picture) as image:
@@ -1704,8 +1706,8 @@ class ChatBindingManager(LocaleMixin):
         previous = bytes.fromhex(previous_hex)
         return len(previous) != len(outline) or any(abs(a - b) > 16 for a, b in zip(previous, outline))
 
-    def _set_group_photo(self, tg_chat_id: TelegramChatID, chat: ETMChatType, picture: IO,
-                         pic_resized: IO | None) -> None:
+    def _set_group_photo(self, tg_chat_id: TelegramChatID, chat: ETMChatType, picture: IO[bytes],
+                         pic_resized: IO[bytes] | None) -> None:
         outline = self._picture_outline(picture)
         upload = pic_resized or picture
         upload.seek(0)
@@ -1799,7 +1801,7 @@ class ChatBindingManager(LocaleMixin):
         except TelegramError as e:
             self.logger.warning("Failed to unpin message %s in topic %s: %s", previous_id, topic, e)
 
-    def delete_pin_line(self, update: Update, context: CallbackContext) -> None:
+    def delete_pin_line(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Delete the "pinned a message" line that Telegram posts when this bot pins a message."""
         assert update.effective_message
         message = update.effective_message
@@ -1807,7 +1809,7 @@ class ChatBindingManager(LocaleMixin):
         self.bot._enqueue_requests([QueueRequest("delete_message", (message.chat_id, message.message_id), {
             "_send_mode": "low", "_required_sender_bot_id": "__main__"})])
 
-    def chat_joined(self, update: Update, context: CallbackContext):
+    def chat_joined(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Triggered when new members join a chat. Updates aux bot membership cache."""
         assert isinstance(update, Update)
         assert update.effective_message
@@ -1819,7 +1821,7 @@ class ChatBindingManager(LocaleMixin):
         joined_ids = [m.id for m in message.new_chat_members]
         self.bot.bot_pool.on_bots_joined_chat(joined_ids, message.chat.id)
 
-    def chat_left(self, update: Update, context: CallbackContext):
+    def chat_left(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Triggered by any message update with either
         ``left_chat_member``.
         """
@@ -1842,7 +1844,7 @@ class ChatBindingManager(LocaleMixin):
         if self.bot.bot_pool:
             self.bot.bot_pool.on_bot_left_chat(left_member_id, message.chat.id)
 
-    def topic_migration(self, update: Update, context: CallbackContext):
+    def topic_migration(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         assert isinstance(update, Update)
         assert update.effective_message
 
@@ -1876,7 +1878,7 @@ class ChatBindingManager(LocaleMixin):
                         self.logger.info('Failed to create topic, Reason: %s', e)
         return thread_id
 
-    def chat_migration(self, update: Update, context: CallbackContext):
+    def chat_migration(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Triggered by any message update with either
         ``migrate_from_chat_id`` or ``migrate_to_chat_id``
         or both (which shouldn’t happen).
@@ -1899,16 +1901,17 @@ class ChatBindingManager(LocaleMixin):
                 and self.bot.get_chat_info(message.migrate_to_chat_id).is_forum):
             self.topic_migration(update, context)
 
-    def chat_migration_by_id(self, from_id, to_id):
-        from_str = utils.chat_id_to_str(self.channel.channel_id, from_id)
-        to_str = utils.chat_id_to_str(self.channel.channel_id, to_id)
+    def chat_migration_by_id(self, from_id: object, to_id: int | ChatID) -> None:
+        # from_id: whatever a queued call had as its chat_id.
+        from_str = utils.chat_id_to_str(self.channel.channel_id, ChatID(str(from_id)))
+        to_str = utils.chat_id_to_str(self.channel.channel_id, ChatID(str(to_id)))
         for i in self.db.get_chat_assoc(master_uid=from_str):
             self.db.add_chat_assoc(master_uid=to_str, slave_uid=i, multiple_slave=True)
         self.db.remove_chat_assoc(master_uid=from_str)
 
     def migrate_chat_history(self, slave_chat_id: EFBChannelChatIDStr,
                              tg_chat_id: int, thread_id: Optional[TelegramTopicID] = None,
-                             storage_key: Optional[Tuple[TelegramChatID, TelegramMessageID]] = None):
+                             storage_key: Optional[Tuple[TelegramChatID, TelegramMessageID]] = None) -> None:
         """Migrate historical messages to the newly linked chat.
 
         This method starts a background thread to avoid blocking the bot.
@@ -1928,14 +1931,14 @@ class ChatBindingManager(LocaleMixin):
         )
         migration_thread.start()
 
-    def resume_pending_history_migrations(self):
+    def resume_pending_history_migrations(self) -> None:
         try:
             if self.db.has_pending_history_migrations() or self.bot.history_ownership_page(limit=1):
                 self._start_history_migration_worker()
         except Exception as e:
             self.logger.warning("Failed to check pending history migrations: %s", e)
 
-    def _start_history_migration_worker(self):
+    def _start_history_migration_worker(self) -> None:
         existing_thread = self._history_migration_thread
         if existing_thread is not None and existing_thread.is_alive():
             return
@@ -1946,7 +1949,7 @@ class ChatBindingManager(LocaleMixin):
         )
         self._history_migration_thread.start()
 
-    def _resume_pending_history_migrations(self):
+    def _resume_pending_history_migrations(self) -> None:
         for target_chat_id, message_thread_id in self.db.get_pending_history_migration_targets():
             threading.Thread(
                 target=self._process_pending_history_migrations_for_target,
@@ -1980,7 +1983,7 @@ class ChatBindingManager(LocaleMixin):
     def _queue_and_process_history_migration(self, slave_chat_id: EFBChannelChatIDStr,
                                              tg_chat_id: int,
                                              thread_id: Optional[TelegramTopicID] = None,
-                                             storage_key: Optional[Tuple[TelegramChatID, TelegramMessageID]] = None):
+                                             storage_key: Optional[Tuple[TelegramChatID, TelegramMessageID]] = None) -> None:
         try:
             with self._history_migration_lock_for_target(tg_chat_id, thread_id):
                 queued_count = self._queue_history_migration_entries(slave_chat_id, tg_chat_id, thread_id)
@@ -2015,7 +2018,7 @@ class ChatBindingManager(LocaleMixin):
                             # only the saved body/reply here, never the live hint
                             # or destination display prefix.
                             message_text = render_members(
-                                [dict(member, display_prefix="")], history=True,
+                                [{**member, "display_prefix": ""}], history=True,
                             ).text
                             author_name = escape_markdown(member["author_name"] or "Unknown")
                             message_text = escape_markdown(message_text)
@@ -2027,7 +2030,8 @@ class ChatBindingManager(LocaleMixin):
                         if (member is not None or message_text.strip()) and not (media_type and media_type != 'Text'):
                             display_time = source_time or received_time
                             timestamp = format_message_time(display_time, self.display_timezone) if display_time else "Unknown"
-                            formatted_text = f"*{author_name}* `{timestamp}`\n{message_text}\n\n"
+                            # Both ways here, with a member and with a text, have set the name.
+                            formatted_text = f"*{author_name}* `{timestamp}`\n{message_text}\n\n"  # pyrefly: ignore[unbound-name]
                         yield {
                             "slave_chat_id": str(slave_chat_id),
                             "target_chat_id": str(tg_chat_id),
@@ -2050,14 +2054,14 @@ class ChatBindingManager(LocaleMixin):
 
     def _process_pending_history_migrations_for_target(
         self, target_chat_id: int, message_thread_id: Optional[TelegramTopicID] = None,
-    ):
+    ) -> None:
         with self._history_migration_lock_for_target(target_chat_id, message_thread_id):
             self._process_pending_history_migrations_locked(target_chat_id, message_thread_id)
 
     def _process_pending_history_migrations_locked(
         self, target_chat_id: Optional[int] = None,
         message_thread_id: Optional[TelegramTopicID] = None,
-    ):
+    ) -> None:
         # One lane per topic would otherwise repeat this global sweep N times.
         if not self._history_ownership_swept:
             self._sweep_history_ownership()
@@ -2069,7 +2073,7 @@ class ChatBindingManager(LocaleMixin):
             if not self._process_history_migration_target(target):
                 return
 
-    def _process_history_migration_target(self, target):
+    def _process_history_migration_target(self, target: 'HistoryMigrationEntry') -> bool:
         slave_chat_id = EFBChannelChatIDStr(target.slave_chat_id)
         tg_chat_id = int(target.target_chat_id)
         thread_id = TelegramTopicID(int(target.message_thread_id)) if target.message_thread_id is not None else None
@@ -2152,7 +2156,7 @@ class ChatBindingManager(LocaleMixin):
                 return False
         return flush_text()
 
-    def _enqueue_history_batch(self, slave_chat_id, tg_chat_id, operation, kwargs, entry_ids) -> bool:
+    def _enqueue_history_batch(self, slave_chat_id: EFBChannelChatIDStr, tg_chat_id: int, operation: str, kwargs: dict[str, object], entry_ids: list[int]) -> bool:
         identifiers = list(entry_ids)
         keys = self.db.get_history_migration_ownership_keys(identifiers)
         try:
@@ -2181,7 +2185,7 @@ class ChatBindingManager(LocaleMixin):
 
     def _prepare_history_migration_call(
         self,
-        entry,
+        entry: 'HistoryMigrationEntry',
         tg_chat_id: int,
         thread_id: Optional[TelegramTopicID],
     ) -> Optional[tuple[str, dict[str, object]]]:

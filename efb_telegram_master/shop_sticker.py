@@ -66,7 +66,7 @@ class ShopStickerPacks:
     """Makes the packs; those of the listed ``series`` when no newly seen one waits."""
 
     def __init__(self, db: 'DatabaseManager', bots: dict[str | None, telegram.Bot],
-                 owner_user_id: int, series: Iterable[object]):
+                 owner_user_id: int, series: Iterable[object]) -> None:
         self._db = db
         self._bots = bots  # by username, the main bot first
         self._owner = owner_user_id
@@ -273,4 +273,4 @@ class ShopStickerPacks:
                 else:
                     missing[ids[0]] = f"Telegram refused it: {error}"
                     del stickers[ids[0]]
-        return bot, name
+        return bot, name  # pyrefly: ignore[unbound-name]  # calls starts with one batch

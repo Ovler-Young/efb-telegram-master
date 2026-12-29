@@ -6,8 +6,8 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Tuple
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.ext import CallbackContext, CallbackQueryHandler
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram.ext import ContextTypes, CallbackQueryHandler
 
 from .aggregate import (
     MemberStatus, SourceMember, member_identity, member_message, shown_media, utf16_length, whole_message,
@@ -60,7 +60,7 @@ def current_source_route(channel: 'TelegramChannel', origin: str) -> Tuple[int, 
 @dataclass
 class MemberSelection:
     update: Update
-    context: CallbackContext
+    context: ContextTypes.DEFAULT_TYPE
     destination: str
     method: str
     target_id: str
@@ -74,7 +74,7 @@ class MemberSelection:
 class SourceMemberSelector:
     PAGE_SIZE = 8
 
-    def __init__(self, processor: 'MasterMessageProcessor'):
+    def __init__(self, processor: 'MasterMessageProcessor') -> None:
         self.processor = processor
         self.sessions: dict[str, MemberSelection] = {}
         self.lock = threading.RLock()
@@ -131,7 +131,7 @@ class SourceMemberSelector:
                    if item['start'] <= start and end <= item['end']]
         return (matches[0]['origin_uid'], matches[0]['source_id']) if len(matches) == 1 else None
 
-    def select(self, update: Update, context: CallbackContext, target: 'MsgLog', destination: str,
+    def select(self, update: Update, context: ContextTypes.DEFAULT_TYPE, target: 'MsgLog', destination: str,
                method: str, selected_identity: Optional[SourceIdentity] = None) -> Optional['ETMMsg']:
         if selected_identity is None and target.source_member:
             selected_identity = member_identity(target.source_member)
@@ -157,7 +157,7 @@ class SourceMemberSelector:
         self.show(update, context, target, destination, method)
         return None
 
-    def show(self, update: Update, context: CallbackContext, target: 'MsgLog', destination: str, method: str):
+    def show(self, update: Update, context: ContextTypes.DEFAULT_TYPE, target: 'MsgLog', destination: str, method: str) -> Message | None:
         user = update.effective_user
         if user is None or user.id not in self.processor.channel.config['admins']:
             return
@@ -186,7 +186,7 @@ class SourceMemberSelector:
                 self.sessions.pop(token, None)
                 raise
 
-    def keyboard(self, token: str, session: MemberSelection, target: 'MsgLog', page: int):
+    def keyboard(self, token: str, session: MemberSelection, target: 'MsgLog', page: int) -> InlineKeyboardMarkup:
         aggregate = target.aggregate
         assert aggregate is not None
         wholes = {member_identity(parts[0]): parts for parts in _whole_messages(aggregate['children']).values()}
@@ -205,7 +205,7 @@ class SourceMemberSelector:
         rows.append(navigation)
         return InlineKeyboardMarkup(rows)
 
-    def callback(self, update: Update, context: CallbackContext):
+    def callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         query = update.callback_query
         user = update.effective_user
         if query is None:
