@@ -87,7 +87,9 @@ def removal_edit(media_type: Optional[str], text: str, *, prefix: str = "", link
         return "edit_message_text", dict(text=text or "[message removed]", entities=entities, parse_mode=None)
     if media_type in ("Sticker", "AnimatedSticker", "VideoSticker"):
         # A sticker has no caption: its buttons, which show the header, say that it was removed.
-        rows = [[telegram.InlineKeyboardButton(prefix, callback_data="void")]] if prefix else []
+        # A header that is a str subclass must become a plain str, or the queued edit cannot be read back.
+        rows = [[telegram.InlineKeyboardButton(
+            str(prefix), callback_data="void")]] if prefix else []  # pyrefly: ignore[unnecessary-type-conversion]
         rows.append([telegram.InlineKeyboardButton("[message removed]", callback_data="void")])
         return "edit_message_reply_markup", {"reply_markup": telegram.InlineKeyboardMarkup(rows)}
     return "edit_message_caption", dict(caption=text or "[message removed]", caption_entities=entities, parse_mode=None)

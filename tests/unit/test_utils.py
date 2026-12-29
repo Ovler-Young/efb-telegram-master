@@ -12,11 +12,13 @@ from ehforwarderbot import coordinator
 from PIL import Image, ImageChops, ImageStat
 from pytest import raises
 
+from efb_telegram_master.custom_emoji import AuthorEmojiHeader, UserEmoji
 from efb_telegram_master.message import ETMMsg
 from efb_telegram_master.msg_type import TGMsgType
+from efb_telegram_master.outbound import OutboundQueue
 from efb_telegram_master.utils import b64de, b64en, message_id_to_str, \
     message_id_str_to_id, chat_id_str_to_id, chat_id_to_str, convert_tgs_to_gif, \
-    ExperimentalFlagsManager, format_message_time, smaller_photo
+    ExperimentalFlagsManager, format_message_time, removal_edit, smaller_photo
 
 
 def test_flag(channel):
@@ -284,3 +286,12 @@ def test_smaller_photo_is_turned_and_shows_transparency_as_white():
     assert [max(zip(photo.getpixel((640, y)), "RGB"))[1] for y in (10, 2550)] == ["R", "B"]
     photo = Image.open(smaller_photo(clear))
     assert (photo.size, photo.getpixel((0, 0))) == ((2560, 1280), (255, 255, 255))
+
+
+def test_removal_edit_of_a_sticker_survives_the_queue_when_its_author_has_a_custom_emoji():
+    header = AuthorEmojiHeader("😀 Alice:", UserEmoji("5", "😀"), 0)
+
+    _, kwargs = removal_edit("Sticker", "", prefix=header)
+
+    _, stored = OutboundQueue.decode_payload_raw(OutboundQueue.encode_payload((), kwargs))
+    assert [row[0].text for row in stored["reply_markup"].inline_keyboard] == ["😀 Alice:", "[message removed]"]
