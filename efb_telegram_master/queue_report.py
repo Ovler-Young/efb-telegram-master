@@ -27,7 +27,10 @@ import sqlite3
 import sys
 from contextlib import closing
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
+
+if TYPE_CHECKING:  # this file runs without psycopg2
+    import psycopg2.extensions
 
 QUEUE_FILENAME = "outbound-queue.sqlite3"
 # Must match POSTGRESQL_QUEUE_MARKER in outbound.py; this file runs without the package.
@@ -133,7 +136,7 @@ def postgresql_dialect() -> Dialect:
     )
 
 
-def queries(dialect: Dialect = SQLITE):
+def queries(dialect: Dialect = SQLITE) -> tuple[tuple[str, str], ...]:
     now = dialect.now
     tg = dialect.tg
     return (
@@ -264,13 +267,13 @@ def queries(dialect: Dialect = SQLITE):
 class _Unknown:
     """Stand-in for pickled classes this report does not need to understand."""
 
-    def __new__(cls, *args, **kwargs):
+    def __new__(cls, *args, **kwargs) -> "_Unknown":
         return object.__new__(cls)
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, **kwargs) -> None:
         pass
 
-    def __setstate__(self, state):
+    def __setstate__(self, state) -> None:
         if isinstance(state, dict):
             self.__dict__.update(state)
         elif isinstance(state, tuple) and len(state) == 2 and isinstance(state[1], dict):
@@ -296,13 +299,13 @@ def _decode(blob: bytes):
 class _Postgresql:
     """The one ``sqlite3.Connection`` call this report makes, on a read-only session."""
 
-    def __init__(self, dsn: str):
+    def __init__(self, dsn: str) -> None:
         import psycopg2
 
         self._connection = psycopg2.connect(dsn)
         self._connection.set_session(readonly=True, autocommit=True)
 
-    def execute(self, sql: str, params=None):
+    def execute(self, sql: str, params=None) -> "psycopg2.extensions.cursor":
         cursor = self._connection.cursor()
         # Without parameters a literal % in the statement must stay untouched.
         cursor.execute(sql if params is None else sql.replace("?", "%s"), params)
@@ -312,7 +315,7 @@ class _Postgresql:
         self._connection.close()
 
 
-def lane(db, dialect: Dialect, chat_id: int, topic: int, limit: int, out) -> None:
+def lane(db: sqlite3.Connection | _Postgresql, dialect: Dialect, chat_id: int, topic: int, limit: int, out) -> None:
     """Every queued row of one destination, in the order the queue would send them."""
     cursor = db.execute(f"""
         SELECT id, priority, operation, COALESCE(delivery_hold, '-') AS hold, delivery_state,
@@ -373,7 +376,7 @@ def _describe_receipt(blob) -> tuple[str, int | None, int | None]:
         int(message_id) if isinstance(message_id, int) else None)
 
 
-def row_detail(db, dialect: Dialect, row_id: int, out) -> None:
+def row_detail(db: sqlite3.Connection | _Postgresql, dialect: Dialect, row_id: int, out) -> None:
     """Everything the queue knows about one row, plus whether MsgLog already has it."""
     cursor = db.execute(
         "SELECT id, priority, telegram_chat_id, thread_id, operation, delivery_state,"

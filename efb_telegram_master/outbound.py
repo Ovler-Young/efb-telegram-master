@@ -22,7 +22,7 @@ import urllib.request
 from concurrent.futures import Executor, Future
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, IO, Iterable, Mapping, Optional, Protocol, TYPE_CHECKING, final
+from typing import Callable, IO, Iterable, Mapping, Optional, Protocol, TYPE_CHECKING, cast, final
 from urllib.parse import unquote, urlsplit
 
 from telegram import (
@@ -43,6 +43,9 @@ from .delivery_states import (
 from .transfer_timeout import media_size, transfer_timeout
 
 if TYPE_CHECKING:
+    import psycopg2.extensions
+    from _typeshed import SupportsRead
+
     from .aggregate import SourceMember
 
 
@@ -134,7 +137,7 @@ RICH_MEDIA_LIMIT = 50
 class InputMediaVoiceNote(InputMediaAudio):
     """A voice in the text of a message, which python-telegram-bot has no class for."""
 
-    def __init__(self, media):
+    def __init__(self, media) -> None:
         super().__init__(media)
         object.__setattr__(self, "type", "voice_note")
 
@@ -253,7 +256,7 @@ class IllegalDeliveryTransitionError(QueuePersistenceError):
 class IllegalAggregationTransitionError(QueuePersistenceError):
     """An aggregation row's context does not accept the requested event; nothing was written."""
 
-    def __init__(self, row_id: int, kind: object, event: str, reason: str = ""):
+    def __init__(self, row_id: int, kind: object, event: str, reason: str = "") -> None:
         self.row_id, self.kind, self.event = row_id, kind, event
         message = f"Aggregation queue row {row_id} of kind {kind!r} does not accept {event}; the row was left unchanged."
         super().__init__(f"{message} {reason}" if reason else message)
@@ -420,7 +423,7 @@ class _PostgresqlConnection:
     placeholders and contains no literal ``?`` or ``%``.
     """
 
-    def __init__(self, connection):
+    def __init__(self, connection: psycopg2.extensions.connection) -> None:
         import psycopg2
         import psycopg2.extensions
 
@@ -469,7 +472,7 @@ class _PostgresqlConnection:
     def close(self) -> None:
         self._connection.close()
 
-    def __enter__(self):
+    def __enter__(self) -> _PostgresqlConnection:
         if not self._in_transaction():
             self._connection.cursor().execute("BEGIN")
         return self
@@ -485,12 +488,12 @@ _QueueConnection = sqlite3.Connection | _PostgresqlConnection
 
 
 class _NamedMediaFile(io.BufferedReader):
-    def __init__(self, raw, filename: Optional[str]):
+    def __init__(self, raw: io.FileIO, filename: Optional[str]) -> None:
         super().__init__(raw)
         self._filename = filename
 
     @property
-    def name(self):
+    def name(self) -> str:
         if self._filename is None:
             raise AttributeError("Unnamed media stream")
         return self._filename
@@ -717,7 +720,7 @@ class OutboundQueue:
     MAX_INSPECT_BYTES = 1024 * 1024
 
     def __init__(self, channel_data_path: Path | str, metrics: Optional[QueueMetrics] = None,
-                 transfer_min_mbps: Optional[float] = None, database: Mapping | None = None):
+                 transfer_min_mbps: Optional[float] = None, database: Mapping | None = None) -> None:
         """``database`` is ETM's ``database`` setting; the queue uses the same backend."""
         backend = (database or {}).get("type", "sqlite")
         if backend not in ("sqlite", "postgresql"):
@@ -998,7 +1001,7 @@ class OutboundQueue:
 
     def _store_media_stream(
         self,
-        source,
+        source: SupportsRead[bytes],
         filename: Optional[str],
         *,
         attach_name: Optional[str] = None,
@@ -1105,7 +1108,8 @@ class OutboundQueue:
             seek(0)
             source_name = getattr(value, "name", None)
             filename = Path(source_name).name if isinstance(source_name, (str, Path)) else None
-            snapshot = self._store_media_stream(value, filename or None, created_media=created_media)
+            snapshot = self._store_media_stream(
+                cast("SupportsRead[bytes]", value), filename or None, created_media=created_media)
         except Exception as error:
             raise QueueEnqueueError("Unable to serialize queued Telegram call.") from error
         finally:
@@ -2992,7 +2996,7 @@ class OutboundQueueScheduler:
     # In a chat that is always busy, one low row goes ahead of the others this often.
     LOW_PATIENCE_SECONDS = 60.0
 
-    def __init__(self, queue: OutboundQueue, adapter: QueueAdapter, executor: Executor, worker_count: int):
+    def __init__(self, queue: OutboundQueue, adapter: QueueAdapter, executor: Executor, worker_count: int) -> None:
         self.queue = queue
         self.adapter = adapter
         self.executor = executor
