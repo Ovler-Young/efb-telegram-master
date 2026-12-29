@@ -208,7 +208,8 @@ class TelegramChannel(MasterChannel):
         # In an ordinary group a reply carries the first message of its reply chain here, not a topic.
         topic = str(message.message_thread_id) if message.is_topic_message else None
         replied_to = getattr(message, "reply_to_message", None)
-        manager.live_aggregation.close_destination(message.chat_id, topic, replied_to and replied_to.message_id)
+        manager.live_aggregation.close_destination(message.chat_id, topic,
+                                                   replied_to.message_id if replied_to else None)
 
     @property
     def _(self) -> Callable[[str], str]:
