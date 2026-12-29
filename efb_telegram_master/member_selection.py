@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Tuple
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.ext import CallbackContext, CallbackQueryHandler
 
 from .aggregate import (
@@ -74,7 +74,7 @@ class MemberSelection:
 class SourceMemberSelector:
     PAGE_SIZE = 8
 
-    def __init__(self, processor: 'MasterMessageProcessor'):
+    def __init__(self, processor: 'MasterMessageProcessor') -> None:
         self.processor = processor
         self.sessions: dict[str, MemberSelection] = {}
         self.lock = threading.RLock()
@@ -157,7 +157,7 @@ class SourceMemberSelector:
         self.show(update, context, target, destination, method)
         return None
 
-    def show(self, update: Update, context: CallbackContext, target: 'MsgLog', destination: str, method: str):
+    def show(self, update: Update, context: CallbackContext, target: 'MsgLog', destination: str, method: str) -> Message | None:
         user = update.effective_user
         if user is None or user.id not in self.processor.channel.config['admins']:
             return
@@ -186,7 +186,7 @@ class SourceMemberSelector:
                 self.sessions.pop(token, None)
                 raise
 
-    def keyboard(self, token: str, session: MemberSelection, target: 'MsgLog', page: int):
+    def keyboard(self, token: str, session: MemberSelection, target: 'MsgLog', page: int) -> InlineKeyboardMarkup:
         aggregate = target.aggregate
         assert aggregate is not None
         wholes = {member_identity(parts[0]): parts for parts in _whole_messages(aggregate['children']).values()}

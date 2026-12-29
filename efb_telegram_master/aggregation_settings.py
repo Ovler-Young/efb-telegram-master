@@ -40,7 +40,7 @@ class ChatSelection:
 class AggregationSettings(LocaleMixin):
     PAGE_SIZE = 8
 
-    def __init__(self, channel: 'TelegramChannel'):
+    def __init__(self, channel: 'TelegramChannel') -> None:
         self.channel = channel
         self.bot = channel.bot_manager
         self.sessions: dict[str, ChatSelection] = {}
@@ -99,7 +99,7 @@ class AggregationSettings(LocaleMixin):
             rows.append(navigation)
         return InlineKeyboardMarkup(rows)
 
-    def command(self, update: Update, context: CallbackContext):
+    def command(self, update: Update, context: CallbackContext) -> Message | None:
         user, message = update.effective_user, update.effective_message
         if user is None or user.id not in self.channel.config['admins'] or message is None:
             return
@@ -122,7 +122,7 @@ class AggregationSettings(LocaleMixin):
             selection.message_id = sent.message_id
             self.sessions[token] = selection
 
-    def callback(self, update: Update, context: CallbackContext):
+    def callback(self, update: Update, context: CallbackContext) -> bool | None:
         query, user, message = update.callback_query, update.effective_user, update.effective_message
         if query is None or user is None or message is None:
             return

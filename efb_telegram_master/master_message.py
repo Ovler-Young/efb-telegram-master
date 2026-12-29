@@ -76,7 +76,7 @@ class MasterMessageProcessor(LocaleMixin):
         TGMsgType.Dice: MsgType.Text,
     }
 
-    def __init__(self, channel: 'TelegramChannel'):
+    def __init__(self, channel: 'TelegramChannel') -> None:
         self.channel: 'TelegramChannel' = channel
         self.bot: 'TelegramBotManager' = channel.bot_manager
         self.db: 'DatabaseManager' = channel.db
@@ -119,7 +119,7 @@ class MasterMessageProcessor(LocaleMixin):
             target=self.message_worker, name="ETM master messages worker thread", daemon=True)
         self.message_worker_thread.start()
 
-    def message_worker(self):
+    def message_worker(self) -> None:
         # TODO: Implement a per-chat queue to prevent one message blocking all others?
         while True:
             content = self.message_queue.get()
@@ -145,7 +145,7 @@ class MasterMessageProcessor(LocaleMixin):
                 self.message_in_hand = None
                 self.message_queue.task_done()
 
-    def stop_worker(self):
+    def stop_worker(self) -> None:
         """Wait until the messages in the queue are handed on, for ``STOP_TIMEOUT`` at most, and end the worker."""
         self.message_queue.put(None)
         self.message_worker_thread.join(timeout=self.STOP_TIMEOUT)
@@ -166,7 +166,7 @@ class MasterMessageProcessor(LocaleMixin):
                                 ", ".join(utils.message_id_to_str(update=content[0]) for content in left))
             self.answer_left_messages(left, in_hand)
 
-    def answer_left_messages(self, left: list[QueuedMessage], in_hand: QueuedMessage | None):
+    def answer_left_messages(self, left: list[QueuedMessage], in_hand: QueuedMessage | None) -> None:
         """Tell the chats which messages a stop cut off. An answer that cannot go out now does after the next start."""
         answers = []
         try:
@@ -188,7 +188,7 @@ class MasterMessageProcessor(LocaleMixin):
         except Exception:
             self.logger.exception("The chats were not told of all messages that the stop cut off.")
 
-    def enqueue_message(self, update: Update, context: CallbackContext):
+    def enqueue_message(self, update: Update, context: CallbackContext) -> None:
         assert isinstance(update, Update)
 
         forum_route: Optional[ForumRoute] = None
@@ -213,7 +213,7 @@ class MasterMessageProcessor(LocaleMixin):
                 )
 
     def msg(self, update: Update, context: CallbackContext,
-            forum_route: Optional[ForumRoute] = None):
+            forum_route: Optional[ForumRoute] = None) -> Message | None:
         """
         Process, wrap and dispatch messages from user.
         """
@@ -344,7 +344,7 @@ class MasterMessageProcessor(LocaleMixin):
     def process_telegram_message(self, update: Update, context: CallbackContext,
                                  destination: EFBChannelChatIDStr, quote: bool = False,
                                  edited: Optional["MsgLog"] = None,
-                                 selected_identity: Optional[SourceIdentity] = None):
+                                 selected_identity: Optional[SourceIdentity] = None) -> Message | None:
         """
         Process messages came from Telegram.
 
@@ -612,7 +612,7 @@ class MasterMessageProcessor(LocaleMixin):
 
     def _send_cached_chat_warning(self, update: Update,
                                   cache_key: TelegramChatID,
-                                  cached_dest: EFBChannelChatIDStr):
+                                  cached_dest: EFBChannelChatIDStr) -> None:
         """Send warning about cached chat."""
         assert isinstance(update, Update)
         assert update.effective_message
@@ -644,7 +644,7 @@ class MasterMessageProcessor(LocaleMixin):
                 disable_web_page_preview=True,
             )
 
-    def _check_file_download(self, file_obj: Any):
+    def _check_file_download(self, file_obj: Any) -> None:
         """
         Check if the file is available for download.
 
@@ -665,7 +665,7 @@ class MasterMessageProcessor(LocaleMixin):
                     size=size_str, max_size=max_size_str))
 
     def delete_message(self, update: Update, context: CallbackContext,
-                       selected_identity: Optional[SourceIdentity] = None):
+                       selected_identity: Optional[SourceIdentity] = None) -> Message | None:
         """Remove an arbitrary message from its remote chat.
         Triggered by command ``/rm``.
         """
@@ -755,7 +755,7 @@ class MasterMessageProcessor(LocaleMixin):
         except TelegramError:
             sync_reply_text(self.bot, reply, self._("Message is removed in remote chat."))
 
-    def unsupported_message(self, update: Update, context: CallbackContext):
+    def unsupported_message(self, update: Update, context: CallbackContext) -> None:
         assert isinstance(update, Update)
         assert update.effective_message
 
