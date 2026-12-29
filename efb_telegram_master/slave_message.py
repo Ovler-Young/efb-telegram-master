@@ -1534,7 +1534,7 @@ class SlaveMessageProcessor(LocaleMixin):
 
         try:
             if msg.edit_media and old_msg_id is not None:
-                if old_msg_id[0] == str(tg_dest):
+                if old_msg_id[0] == tg_dest:
                     target_msg_id = old_msg_id[1]
                 old_msg_id = None
 
@@ -1739,7 +1739,7 @@ class SlaveMessageProcessor(LocaleMixin):
                 if edit_media:
                     self.logger.warning("[%s] Cannot edit voice message media. Sending new message instead.", msg.uid)
                     msg_template += " " + self._("[Edited]")
-                    if str(tg_dest) == old_msg_id[0]:
+                    if old_msg_id[0] == tg_dest:
                         target_msg_id = target_msg_id or old_msg_id[1]
                     old_msg_id = None
                 else:
@@ -1759,6 +1759,8 @@ class SlaveMessageProcessor(LocaleMixin):
                         tg_msg = self.bot.send_voice(tg_dest, processed_path, prefix=msg_template, suffix=reactions,
                                                      caption=text, parse_mode="HTML",
                                                      reply_to_message_id=target_msg_id,
+                                                     # A reply target deleted in Telegram must not lose the message.
+                                                     allow_sending_without_reply=True,
                                                      message_thread_id=thread_id, reply_markup=reply_markup,
                                                      disable_notification=silent,
                                                      **self._make_send_kwargs(msg, old_msg_id, on_complete=on_db_complete))
@@ -1794,7 +1796,7 @@ class SlaveMessageProcessor(LocaleMixin):
                          msg.text, msg_template)
 
         self.logger.debug("[%s] Location message received with old_msg_id %s, compare it with tg_dest %s", msg.uid, old_msg_id, tg_dest)
-        if old_msg_id and old_msg_id[0] == str(tg_dest):
+        if old_msg_id and old_msg_id[0] == tg_dest:
             # TRANSLATORS: Flag for messages edited on slave channels, but cannot be edited on Telegram.
             msg_template += " " + self._('[edited]')
             target_msg_id = target_msg_id or old_msg_id[1]
@@ -1805,6 +1807,8 @@ class SlaveMessageProcessor(LocaleMixin):
         # TODO: Use live location if possible? Lift live location messages to EFB Framework?
         return self.bot.send_location(tg_dest, latitude=attributes.latitude,
                                       longitude=attributes.longitude, reply_to_message_id=target_msg_id,
+                                      # A reply target deleted in Telegram must not lose the message.
+                                      allow_sending_without_reply=True,
                                       message_thread_id=thread_id,
                                       reply_markup=location_reply_markup,
                                       disable_notification=silent,

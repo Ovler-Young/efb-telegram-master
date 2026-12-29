@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from ehforwarderbot import Message, Chat
 from ehforwarderbot.constants import MsgType
 from ehforwarderbot.chat import ChatMember
+from ehforwarderbot.message import LocationAttribute
 from ehforwarderbot.types import MessageID, ReactionName
 from efb_telegram_master import TelegramChannel
 from efb_telegram_master.bot_manager import AsyncTelegramRuntime
@@ -1181,3 +1182,36 @@ def test_all_oversize_branches_use_one_sync_quoted_reply(method_name, message_ty
     }
     placeholder.reply_text.assert_not_called()
     assert file.closed
+
+
+@pytest.mark.parametrize(
+    ("method_name", "message_type", "send_name"),
+    (
+        ("slave_message_sticker", MsgType.Sticker, "send_sticker"),
+        ("slave_message_voice", MsgType.Voice, "send_voice"),
+        ("slave_message_location", MsgType.Location, "send_location"),
+    ),
+)
+def test_new_message_for_an_edit_replies_to_the_old_one(method_name, message_type, send_name):
+    """Telegram cannot change these in place; the new message replies to the old one in the same chat."""
+    processor = build_slave_message_processor()
+    processor.check_file_size = Mock(return_value=None)
+    processor.build_chat_info_inline_keyboard = Mock(return_value=None)
+    processor.process_file_obj = Mock(return_value="__file__")
+    processor._cleanup_pending_local_api_files = Mock()
+    processor.channel._ = lambda text: text
+    image = BytesIO()
+    Image.new("RGB", (8, 8)).save(image, "PNG")
+    msg = SimpleNamespace(
+        uid=MessageID("__edited__"), type=message_type, path=None, mime="audio/ogg", text="", file=image,
+        filename=None, edit_media=True, vendor_specific={}, substitutions=None,
+        attributes=LocationAttribute(1.0, 2.0),
+    )
+
+    with patch("pydub.AudioSegment.from_file"):
+        getattr(processor, method_name)(msg, 100, None, "__template__", "", old_msg_id=(100, 11))
+
+    send = getattr(processor.bot, send_name).call_args
+    assert send.kwargs["reply_to_message_id"] == 11
+    if send_name != "send_sticker":  # The queue allows this itself for stickers.
+        assert send.kwargs["allow_sending_without_reply"] is True
