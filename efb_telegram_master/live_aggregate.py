@@ -17,8 +17,8 @@ from typing import Optional
 from telegram import InputMediaAnimation, InputMediaDocument, InputMediaPhoto, InputMediaVideo
 
 from .aggregate import (
-    ANIMATION_LIMIT, MemberEvent, MemberStatus, aggregate_fits, apply_member_event, length_limit, make_aggregate,
-    member_identity, member_message, render_members, shown_media,
+    ANIMATION_LIMIT, MemberEvent, MemberStatus, aggregate_fits, apply_member_event, is_rich, length_limit,
+    make_aggregate, member_identity, member_message, render_members, shown_media,
 )
 from .aggregation_states import CloseReason, ContextKind, ContextState, needs_delivered_predecessor
 from .msg_type import TGMsgType
@@ -26,7 +26,7 @@ from .outbound import (
     RICH_MEDIA_KEY, RICH_MEDIA_LIMIT, RICH_MEDIA_SLOT, IllegalAggregationTransitionError, InputMediaVoiceNote,
     QueueRequest, SchedulerStoppedError, _StoredMediaSnapshot, check_receipt,
 )
-from .queued_log import decode_aggregation, encode, encode_aggregation, message_part
+from .queued_log import decode_aggregation, encode, encode_aggregation
 from .utils import removal_edit
 
 
@@ -425,10 +425,11 @@ class LiveTextAggregation:
     def _fitting_parts(self, parts) -> int:
         """How many of the first parts one Telegram message can hold."""
         ranges = render_members(parts, admin_id=self.admin_id, display_timezone=self.display_timezone).ranges
-        sizes, files = [], 0
+        sizes, files, rich = [], 0, False
         for size, (part, text) in enumerate(zip(parts, ranges), 1):
             files += "media" in part
-            if files <= RICH_MEDIA_LIMIT and text["end"] <= length_limit(None, files):
+            rich = rich or is_rich(member_message(part))
+            if files <= RICH_MEDIA_LIMIT and text["end"] <= length_limit(None, files, rich):
                 sizes.append(size)
         most = next((size for size in reversed(sizes) if self.fits(parts[:size])), 0)
         if most < len(parts):
@@ -670,7 +671,7 @@ class LiveTextAggregation:
             kwargs["message_thread_id"] = int(context["key"][2])
         if rendered.media and operation != "edit_message_caption":
             kwargs[RICH_MEDIA_KEY] = [_INPUT_MEDIA[kind](file) for kind, file in rendered.media]
-            if any((message_part(member_message(child)) or {}).get("rich") for child in children):
+            if rendered.rich:
                 del kwargs["parse_mode"]  # With it, a single file goes out as a normal photo or video.
         frozen = dict(format_version=1, kind=ContextKind.AGGREGATE, key=context["key"], aggregate=aggregate,
                       generation=context["generation"], recent=context["recent"], last_new=context["last_new"],
