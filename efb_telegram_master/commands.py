@@ -21,13 +21,13 @@ if TYPE_CHECKING:
 
 class ETMCommandMsgStorage:
     def __init__(self, commands: List[MessageCommand], module: Union[Channel, Middleware],
-                 prefix: str, body: str):
+                 prefix: str, body: str) -> None:
         self.commands = commands
         self.module = module
         self.prefix = prefix
         self.body = body
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"ETMCommandMsgStorage({self.commands!r}, {self.module!r}, {self.prefix!r}, {self.body!r})"
 
 
@@ -37,7 +37,7 @@ class CommandsManager(LocaleMixin):
     Additional features of slave channels.
     """
 
-    def __init__(self, channel: 'TelegramChannel'):
+    def __init__(self, channel: 'TelegramChannel') -> None:
         self.channel: 'TelegramChannel' = channel
         self.bot = channel.bot_manager
         self.msg_storage: Dict[Tuple[int, int], ETMCommandMsgStorage] = dict()
@@ -70,7 +70,7 @@ class CommandsManager(LocaleMixin):
             self.modules_list.append(coordinator.slaves[i])
         self.modules_list.extend(coordinator.middlewares)
 
-    def register_command(self, message: Message, commands: ETMCommandMsgStorage):
+    def register_command(self, message: Message, commands: ETMCommandMsgStorage) -> None:
         message_identifier = (message.chat.id, message.message_id)
         conversations = getattr(self.command_conv, "_conversations", None)
         if conversations is None:
@@ -156,7 +156,7 @@ class CommandsManager(LocaleMixin):
         )
         return ConversationHandler.END
 
-    def extra_listing(self, update: Update, context: CallbackContext):
+    def extra_listing(self, update: Update, context: CallbackContext) -> None:
         """
         Show list of additional features and their usage.
         Triggered by `/extra`.
@@ -196,7 +196,7 @@ class CommandsManager(LocaleMixin):
                 msg += "\n" + self._("No command found.")
         self.bot.send_message(update.effective_chat.id, msg, parse_mode="HTML")
 
-    def extra_usage(self, update: Update, context: CallbackContext):
+    def extra_usage(self, update: Update, context: CallbackContext) -> Optional[Message]:
         assert context.match
         assert isinstance(update, Update)
         assert update.effective_chat
@@ -227,7 +227,7 @@ class CommandsManager(LocaleMixin):
             html.escape(command.desc.format(function_name=fn_name)))
         self.bot.send_message(update.effective_chat.id, msg, parse_mode="HTML")
 
-    def extra_call(self, update: Update, context: CallbackContext):
+    def extra_call(self, update: Update, context: CallbackContext) -> Optional[Message]:
         """
         Invoke an additional feature from slave channel.
         """

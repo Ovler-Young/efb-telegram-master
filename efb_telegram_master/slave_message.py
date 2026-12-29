@@ -36,14 +36,14 @@ from ehforwarderbot import Message, Status, coordinator
 from ehforwarderbot.chat import ChatMember, ChatNotificationState, SelfChatMember, GroupChat, PrivateChat, SystemChat, Chat
 from ehforwarderbot.constants import MsgType
 from ehforwarderbot.message import LinkAttribute, LocationAttribute, MessageCommand, Reactions, \
-    StatusAttribute
+    StatusAttribute, MessageAttribute
 from ehforwarderbot.status import ChatUpdates, MemberUpdates, MessageRemoval, MessageReactionsUpdate
 from ehforwarderbot.types import MessageID
 from . import qq_sticker, shop_sticker, utils
 from .aggregate import (
     MemberEvent, SourceMember, apply_member_event, make_source_member, member_identity, member_message, shown_media,
 )
-from .aggregation_states import ContextKind
+from .aggregation_states import AggregationKey, ContextKind
 from .bot_manager import QueuedDbLogContext, SendReceipt
 from .chat_destination_cache import ChatDestinationCache
 from .chat_object_cache import ChatObjectCacheManager
@@ -62,8 +62,9 @@ from .utils import TelegramChatID, TelegramTopicID, TelegramMessageID, OldMsgID,
 
 if TYPE_CHECKING:
     from . import TelegramChannel
-    from .bot_manager import TelegramBotManager
+    from .bot_manager import SentMessage, TelegramBotManager
     from .db import DatabaseManager
+    from .live_aggregate import LiveTextAggregation
 
 
 @dataclass
@@ -99,7 +100,7 @@ class SlaveMessageProcessor(LocaleMixin):
     _NO_DB_CALLBACK = object()
     _database_log_target: ContextVar[Optional[OldMsgID]] = ContextVar("etm_database_log_target", default=None)
 
-    def __init__(self, channel: 'TelegramChannel'):
+    def __init__(self, channel: 'TelegramChannel') -> None:
         self.channel: 'TelegramChannel' = channel
         self.bot: 'TelegramBotManager' = self.channel.bot_manager
         self.logger: logging.Logger = logging.getLogger(__name__)
@@ -133,8 +134,8 @@ class SlaveMessageProcessor(LocaleMixin):
             return None
         return (msg.vendor_specific or {}).get(cls.SENT_TIME_VENDOR_KEY)
 
-    def _repeat_image(self, aggregation, key, msg: Message, msg_template: str, digest: bytes,
-                      silent: bool) -> bool:
+    def _repeat_image(self, aggregation: 'LiveTextAggregation', key: AggregationKey, msg: Message, msg_template: str,
+                      digest: bytes, silent: bool) -> bool:
         """Join the picture as "(+1)" to the same picture just sent in this chat, if there is one."""
         source = ETMMsg.from_efbmsg(msg, self.chat_manager)
         source.type, source.text, source.mime = MsgType.Text, "(+1)", None
@@ -145,7 +146,8 @@ class SlaveMessageProcessor(LocaleMixin):
             member["sent_time"] = sent_time
         return aggregation.repeat(key, digest, member, silent=silent)
 
-    def _join_run(self, aggregation, key, msg: Message, msg_template: str, digest: bytes | None, silent: bool) -> bool:
+    def _join_run(self, aggregation: 'LiveTextAggregation', key: AggregationKey, msg: Message, msg_template: str,
+                  digest: bytes | None, silent: bool) -> bool:
         """Add the picture to the message with the pictures its sender posted just before, if there is one.
 
         A private picture with the ID of an older message is saved as the newer of the two, also on its own.
@@ -172,7 +174,7 @@ class SlaveMessageProcessor(LocaleMixin):
             self._pending_slave_messages.add(key)
             return True
 
-    def _release_pending_slave_message(self, key: Optional[Tuple[str, str]]):
+    def _release_pending_slave_message(self, key: Optional[Tuple[str, str]]) -> None:
         if key is None:
             return
         with self._pending_slave_messages_lock:
@@ -194,7 +196,7 @@ class SlaveMessageProcessor(LocaleMixin):
         of them can have the same text.
         Outside private chats, a shop sticker is known by its ID: it can come as a picture first and as its name later.
         """
-        def content(msg_type: str, text: str | None, attributes) -> tuple:
+        def content(msg_type: str, text: str | None, attributes: MessageAttribute | None) -> tuple:
             return msg_type, text or "", getattr(attributes, "url", None)
 
         own_part = ((message_part(msg) or self._run_time(msg) is not None)
@@ -246,7 +248,7 @@ class SlaveMessageProcessor(LocaleMixin):
             del self._known_forum_chat_ids[chat_id]
             return False
 
-    def _mark_known_forum_chat(self, tg_dest: TelegramChatID):
+    def _mark_known_forum_chat(self, tg_dest: TelegramChatID) -> None:
         with self._known_forum_chat_ids_lock:
             self._known_forum_chat_ids[int(tg_dest)] = time.monotonic()
 
@@ -277,7 +279,7 @@ class SlaveMessageProcessor(LocaleMixin):
         return bool(msg.edit_media and (msg.vendor_specific or {}).get(self.PICTURE_FILL_VENDOR_KEY))
 
     def _edit_fill(self, chat_id: int, message_id: int, get_media: Callable[..., InputMedia], caption: str,
-                   reply_markup: ReplyMarkup | None, sender: str | None):
+                   reply_markup: ReplyMarkup | None, sender: str | None) -> 'SentMessage':
         """Put a missing picture and an HTML caption into a message with one edit.
 
         Messages that wait for the chat go first. The edit can be repeated: if the message has the picture
@@ -533,7 +535,7 @@ class SlaveMessageProcessor(LocaleMixin):
         return msg
 
     def _collect_part(self, whole: tuple[str, object], key: tuple[str, int, str | None], msg: Message,
-                      msg_template: str, silent: bool):
+                      msg_template: str, silent: bool) -> None:
         """Keep a part until the last one of its source message comes, to send them as one Telegram message."""
         member = self._new_part(key, msg, msg_template)
         if msg.file:
@@ -634,7 +636,7 @@ class SlaveMessageProcessor(LocaleMixin):
                         return True
         return False
 
-    def _send_parts(self, whole: tuple[str, object]):
+    def _send_parts(self, whole: tuple[str, object]) -> None:
         """Queue the parts of a source message that came so far, in as few Telegram messages as they need."""
         with self._collected_parts_lock:
             collected = self._collected_parts.pop(whole, None)
@@ -664,7 +666,7 @@ class SlaveMessageProcessor(LocaleMixin):
                 self._release_pending_slave_message(member_identity(member))
             del parts[:size]
 
-    def send_all_parts(self):
+    def send_all_parts(self) -> None:
         """Queue the parts of every message whose last part did not come yet."""
         for whole in list(self._collected_parts):
             self._send_parts(whole)
@@ -736,7 +738,8 @@ class SlaveMessageProcessor(LocaleMixin):
         self.db.fill_text_message(log.master_msg_id, picture, sent.sender_bot_id)
         return True
 
-    def _aggregate_source_edit(self, aggregation, key, msg, msg_template, silent):
+    def _aggregate_source_edit(self, aggregation: 'LiveTextAggregation', key: AggregationKey, msg: Message,
+                               msg_template: str, silent: bool) -> bool:
         with aggregation.scheduler._lock:
             log, previous, predecessor = aggregation.source_state(key, (key[0], str(msg.uid)))
             if previous is None:
@@ -806,7 +809,7 @@ class SlaveMessageProcessor(LocaleMixin):
                          silent: bool = False,
                          dedupe_key: Optional[Tuple[str, str]] = None,
                          database_old_msg_id: Optional[OldMsgID] = None,
-                         target_msg_id_override: Optional[TelegramMessageID] = None):
+                         target_msg_id_override: Optional[TelegramMessageID] = None) -> None:
         source_time = self._source_time(msg)
         if source_time:
             msg_template = DatedHeader(
@@ -830,7 +833,7 @@ class SlaveMessageProcessor(LocaleMixin):
                           silent: bool = False,
                           dedupe_key: Optional[Tuple[str, str]] = None,
                           database_old_msg_id: Optional[OldMsgID] = None,
-                          target_msg_id_override: Optional[TelegramMessageID] = None):
+                          target_msg_id_override: Optional[TelegramMessageID] = None) -> None:
         """Dispatch with header, destination and Telegram message ID and destinations."""
 
         xid = msg.uid
@@ -1040,7 +1043,7 @@ class SlaveMessageProcessor(LocaleMixin):
         return msg_template, (tg_dest, thread_id)
 
 
-    def _resolve_reply_target(self, xid, target, origin_uid: str, source_id: str,
+    def _resolve_reply_target(self, xid: MessageID | None, target: Message | str, origin_uid: str, source_id: str,
                               tg_dest: TelegramChatID,
                               thread_id: TelegramTopicID | None) -> TelegramMessageID | None:
         """Find the Telegram message in the destination that shows a source message, to reply to it."""
@@ -1909,7 +1912,7 @@ class SlaveMessageProcessor(LocaleMixin):
         return tg_msg
 
     def slave_message_status(self, msg: Message, tg_dest: TelegramChatID,
-                             thread_id: Optional[TelegramTopicID]):
+                             thread_id: Optional[TelegramTopicID]) -> None:
         attributes = msg.attributes
         assert isinstance(attributes, StatusAttribute)
         if attributes.status_type is StatusAttribute.Types.TYPING:
@@ -1923,7 +1926,7 @@ class SlaveMessageProcessor(LocaleMixin):
         elif attributes.status_type is StatusAttribute.Types.UPLOADING_FILE:
             self.bot.send_chat_action(tg_dest, ChatAction.UPLOAD_DOCUMENT, message_thread_id=thread_id)
 
-    def send_status(self, status: Status):
+    def send_status(self, status: Status) -> None:
         if isinstance(status, ChatUpdates):
             self.logger.debug("Received chat updates from channel %s", status.channel)
             for i in status.removed_chats:
@@ -2012,7 +2015,7 @@ class SlaveMessageProcessor(LocaleMixin):
         else:
             self.logger.error('Received an unsupported type of status: %s', status)
 
-    def _remove_unsent(self, status: MessageRemoval, identity: tuple[str, str], *, low_only: bool = False):
+    def _remove_unsent(self, status: MessageRemoval, identity: tuple[str, str], *, low_only: bool = False) -> None:
         """Withdraw a message that waits in the queue, or mark a sticker or large file being sent once it is out."""
         message = self.bot.withdraw_queued_message(identity, low_only=low_only)
         if message:
@@ -2034,7 +2037,7 @@ class SlaveMessageProcessor(LocaleMixin):
             return
         self._remove_other_parts(status, message)
 
-    def _remove_other_parts(self, status: MessageRemoval, message: Message):
+    def _remove_other_parts(self, status: MessageRemoval, message: Message) -> None:
         """The removal of a source message names only its first part: remove the others too."""
         part = message_part(message)
         if part and part["number"] == 1:
@@ -2077,7 +2080,7 @@ class SlaveMessageProcessor(LocaleMixin):
             message = message.removeprefix('bad request: ').strip()
         return message in {'message to edit not found', 'message not found'}
 
-    def update_reactions(self, status: MessageReactionsUpdate):
+    def update_reactions(self, status: MessageReactionsUpdate) -> None:
         """Update reactions to a Telegram message."""
         slave_origin_uid = utils.chat_id_to_str(chat=status.chat)
         old_msg_db = self.db.get_msg_log(slave_msg_id=status.msg_id,
@@ -2346,7 +2349,7 @@ class SlaveMessageProcessor(LocaleMixin):
             return abs_path.as_uri()
         return file
 
-    def _cleanup_pending_local_api_files(self):
+    def _cleanup_pending_local_api_files(self) -> None:
         """Delete temp files copied to shared dir for local Bot API sends in this thread.
         Only cleans up files that were NOT already claimed by a queued task."""
         tls = self.bot._cleanup_tls
