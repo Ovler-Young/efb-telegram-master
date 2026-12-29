@@ -1098,10 +1098,6 @@ class SlaveMessageProcessor(LocaleMixin):
         if self.chat_dest_cache.get(str(tg_dest)) != chat_uid:
             self.chat_dest_cache.remove(str(tg_dest))
 
-        # A message that is about to arrive in Telegram: not an edit, one ETM rebuilt from its log, or a muted one.
-        arriving = (not msg.edit and not isinstance(msg, ETMMsg) and tg_dest is not None
-                    and self.is_silent(msg) is not None)
-        self.channel.chat_binding.sync_chat_photo(chat, with_message=arriving)
         return msg_template, (tg_dest, thread_id)
 
 

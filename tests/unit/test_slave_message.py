@@ -342,7 +342,6 @@ def test_get_slave_msg_dest_caches_known_forum_chat_info():
     processor.chat_dest_cache = SimpleNamespace(get=Mock(return_value=chat_uid), remove=Mock())
     processor.generate_message_template = Mock(return_value="template")
     processor.logger = Mock()
-    processor.is_silent = Mock(return_value=False)
     processor._known_forum_chat_ids = {}
     processor._known_forum_chat_ids_lock = threading.Lock()
 
@@ -350,13 +349,11 @@ def test_get_slave_msg_dest_caches_known_forum_chat_info():
         uid="message-1",
         chat=SimpleNamespace(module_id="tests.mocks.slave", uid="__chat_id__"),
         author=SimpleNamespace(),
-        edit=False,
     )
     message_2 = SimpleNamespace(
         uid="message-2",
         chat=SimpleNamespace(module_id="tests.mocks.slave", uid="__chat_id__"),
         author=SimpleNamespace(),
-        edit=False,
     )
 
     assert processor.get_slave_msg_dest(message_1) == ("template", (-100123, 55))
@@ -371,7 +368,6 @@ def test_get_slave_msg_dest_caches_known_forum_chat_info():
         uid="message-3",
         chat=SimpleNamespace(module_id="tests.mocks.slave", uid="__chat_id__"),
         author=SimpleNamespace(),
-        edit=False,
     )
 
     assert processor.get_slave_msg_dest(message_3) == ("template", (-100123, 55))

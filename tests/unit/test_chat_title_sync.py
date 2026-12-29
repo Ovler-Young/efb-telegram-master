@@ -1,19 +1,23 @@
 import io
 import threading
-from types import SimpleNamespace
-from unittest.mock import patch
+from types import MethodType, SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
-from ehforwarderbot import Message, MsgType
+from ehforwarderbot import Channel
 from ehforwarderbot.chat import GroupChat
 from ehforwarderbot.exceptions import EFBChatNotFound
+from ehforwarderbot.status import MessageRemoval
 from PIL import Image
 from telegram import Update
 from telegram.error import BadRequest
 
 from efb_telegram_master import utils
-from efb_telegram_master.message import ETMMsg
+from efb_telegram_master.bot_manager import TelegramBotManager
 from efb_telegram_master.utils import TelegramChatID, TelegramTopicID
+from .test_live_aggregate_runtime import runtime  # noqa: F401
+from .test_live_aggregate_source import drain, processor, queue_worker
+from .test_message_parts import change, message_of, shown  # noqa: F401
 
 FULL = "北京化工大学2023迎新交流大群"
 CUT = "北京化工大学2023迎新"
@@ -236,7 +240,7 @@ def test_quiet_topic_gets_its_new_picture_with_the_next_message(channel, slave, 
     check_photo(channel, slave, chat, "blue", with_message=False)  # the daily sweep
     bot.send.assert_not_called()  # any new message would notify
     with patch.object(slave, "get_chat_picture", side_effect=lambda _: io.BytesIO(png("blue"))):
-        channel.chat_binding.sync_chat_photo(chat, with_message=True)  # a message, well within a day
+        channel.chat_binding.new_message_sent(utils.chat_id_to_str(chat=chat))  # well within a day
         join_photo_checks()
 
     bot.send.assert_called_once()
@@ -567,18 +571,41 @@ def test_new_topic_is_named_with_the_name_asked_for_again(channel, slave, remote
     assert chat.name == FULL
 
 
-@pytest.mark.parametrize("kind,arriving", [("new", True), ("edit", False), ("rebuilt", False), ("muted", False)])
-def test_only_an_arriving_message_brings_a_topic_its_picture(channel, slave, remote, kind, arriving):
-    chat = channel.chat_manager.update_chat_obj(remote(FULL))
-    link_topic(channel, chat)
-    message = Message(chat=chat, author=chat.self, type=MsgType.Text, text="hi", uid="1", edit=kind == "edit",
-                      deliver_to=channel)
-    if kind == "rebuilt":
-        message = ETMMsg.from_efbmsg(message, channel.chat_manager)
-    with patch.object(channel.slave_messages, "is_silent", return_value=None if kind == "muted" else False), \
-            patch.object(channel.bot_manager, "edit_forum_topic"), \
-            patch.object(channel.chat_binding, "sync_chat_photo") as sync_photo:
-        channel.slave_messages.get_slave_msg_dest(message)
-        channel.chat_binding.title_sync_worker.submit(lambda: None).result(timeout=10)
+def test_only_a_message_that_really_goes_out_brings_a_topic_its_picture(runtime, shown):  # noqa: F811
+    chat_binding = runtime.channel.chat_binding = Mock()
+    runtime.record_queued_success = MethodType(TelegramBotManager.record_queued_success, runtime)
+    slave_messages = processor(runtime)
+    edits, edit = [], runtime.transport.edit_message_text
 
-    assert sync_photo.call_args.kwargs == {"with_message": arriving}
+    def edit_message_text(chat_id, message_id, text, **kwargs):
+        edits.append(message_id)
+        return edit(chat_id, message_id, text, **kwargs)
+
+    runtime.transport.edit_message_text = edit_message_text
+
+    def asked(act, waits=False):  # an edit waits for its result, so it needs the queue's worker
+        chat_binding.new_message_sent.reset_mock()
+        if waits:
+            with queue_worker(runtime):
+                act()
+        else:
+            act()
+            drain(runtime)
+        return chat_binding.new_message_sent.call_count
+
+    first = message_of("1", "hello")
+    origin = utils.chat_id_to_str(chat=first.chat)
+    assert asked(lambda: slave_messages.send_message(first)) == 1
+    chat_binding.new_message_sent.assert_called_with(origin)
+    assert asked(lambda: slave_messages.send_message(message_of("1", "hello"))) == 0  # delivered before
+    assert asked(lambda: change(slave_messages, "1", "bye"), waits=True) == 0
+
+    recall = message_of("1", "")  # as WeChat builds it: no edit, and with an author
+    assert asked(lambda: slave_messages.send_status(
+        MessageRemoval(Mock(spec=Channel), Mock(spec=Channel), recall)), waits=True) == 0
+    assert len(shown) == 1 and edits == [1, 1]  # the edit and the recall changed the one message
+
+    runtime.channel.flag.config["text_aggregation"] = True
+    assert asked(lambda: slave_messages.send_message(message_of("2", "text"))) == 1
+    assert asked(lambda: slave_messages.send_message(message_of("3", "more"))) == 0  # joins the message before it
+    assert len(shown) == 2 and edits == [1, 1, 2]

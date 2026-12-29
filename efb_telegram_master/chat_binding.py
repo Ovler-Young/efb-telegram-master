@@ -1630,8 +1630,8 @@ class ChatBindingManager(LocaleMixin):
         """Give a remote chat's picture to its topic and singly-linked group, in the background.
 
         The picture is fetched at most once per ``PHOTO_CHECK_INTERVAL``, and when a destination in ``renamed`` was
-        just renamed. A topic gets its picture posted only ``with_message``, when a new message of the chat is
-        being delivered. Returns the started check, if any.
+        just renamed. A topic gets its picture posted only ``with_message``, after a new message of the chat.
+        Returns the started check, if any.
         """
         slave_uid = utils.chat_id_to_str(chat=chat)
         now = time.monotonic()
@@ -1644,6 +1644,16 @@ class ChatBindingManager(LocaleMixin):
                                  name="ETM photo check", daemon=True)
         check.start()
         return check
+
+    def new_message_sent(self, slave_uid: EFBChannelChatIDStr) -> None:
+        """A new message of the chat has reached Telegram: a picture its topic waits for goes out now."""
+        try:
+            channel_id, chat_uid, _ = utils.chat_id_str_to_id(slave_uid)
+            chat = self.chat_manager.get_chat(channel_id, chat_uid)
+            if chat:
+                self.sync_chat_photo(chat, with_message=True)
+        except Exception:  # the caller is the send queue
+            self.logger.warning("Failed to check the picture of %s", slave_uid, exc_info=True)
 
     def _push_chat_photo(self, slave_uid: EFBChannelChatIDStr, chat: ETMChatType,
                          renamed: Collection[str] = (), with_message: bool = False) -> None:
