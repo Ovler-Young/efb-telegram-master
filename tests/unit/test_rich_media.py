@@ -313,7 +313,7 @@ def test_a_song_sent_as_a_file_stays_a_file(tmp_path, make_queue):
         'text<tg-document src="tg://document?id=0"></tg-document><img src="tg://photo?id=1"/>', ["song", "one"])]
 
 
-@pytest.mark.parametrize("text, single", [("&lt;" * 1024, True), ("&lt;" * 1025, False)])
+@pytest.mark.parametrize("text, single", [("&lt;" * 1024, True), ("&lt;" * 1025, False), ("😀" * 1024, True)])
 def test_one_picture_is_a_normal_photo_if_the_text_fits_under_it(tmp_path, make_queue, text, single):
     queue, telegram = make_queue(tmp_path), Telegram()
     _, waiter = _queue(queue, "send_message", f"<b>{text}</b>{RICH_MEDIA_SLOT}", b"one")

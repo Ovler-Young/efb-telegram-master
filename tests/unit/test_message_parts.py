@@ -14,6 +14,7 @@ from PIL import Image
 from telegram import Animation, Chat, Document, Message, PhotoSize, Sticker
 from telegram.error import RetryAfter, TimedOut
 
+from efb_telegram_master import aggregate
 from efb_telegram_master.aggregate import ANIMATION_LIMIT, member_message
 from efb_telegram_master.db import MsgLog, MsgLogMember
 from efb_telegram_master.live_aggregate import LiveTextAggregation
@@ -198,7 +199,57 @@ def test_a_message_over_the_limits_becomes_several_in_order(runtime, shown):  # 
     drain(runtime)
     messages = [re.findall(r"\d+\.png|Bob|Eve", message) for message in shown.values()]
     assert messages[:4] == [pictures[:50], pictures[50:], ["Bob", *pictures[:30]], ["Eve", *pictures[30:]]]
-    assert [len(re.findall("[xy]", message)) for message in shown.values()][4:] == [193, 0, 28000]
+    assert [len(re.findall("[xy]", message)) for message in shown.values()][4:] == [5000, 28000]
+
+
+@pytest.fixture
+def sent_html(runtime, shown):  # noqa: F811
+    """The size of the HTML of each rich message that is sent or edited. Telegram keeps 34996 bytes of it."""
+    sizes: list[int] = []
+    do_api_request = runtime.transport.do_api_request
+
+    def measure(method, api_kwargs, **kwargs):
+        if "rich_message" in api_kwargs:
+            sizes.append(len(api_kwargs["rich_message"]["html"].encode()))
+        return do_api_request(method, api_kwargs, **kwargs)
+
+    runtime.transport.do_api_request = measure
+    return sizes
+
+
+def test_a_message_with_more_bytes_than_telegram_keeps_becomes_several(runtime, shown, sent_html):  # noqa: F811
+    record = [part for number, word in enumerate("中文字", 1) for part in (f"{word * 99}\n" * 50, f"{number}.png")]
+    send(processor(runtime), "record", *record)  # 15,000 characters, 45,000 bytes
+    drain(runtime)
+    assert len(sent_html) == 2 and max(sent_html) <= aggregate.RICH_HTML_BYTES
+    # The last picture stays in its text, also when the text is longer than a caption.
+    assert [re.findall(r"\d\.png", message) for message in shown.values()] == [["1.png", "2.png"], ["3.png"]]
+    assert [sum(message.count(word) for message in shown.values()) for word in "中文字"] == [4950] * 3
+
+
+def test_a_change_that_makes_a_message_too_big_for_telegram_goes_out_on_its_own(
+        runtime, shown, sent_html):  # noqa: F811
+    slave_messages = processor(runtime)
+    send(slave_messages, "record", "中" * 4000, "1.png", "文" * 4000, "2.png")
+    drain(runtime)
+    change(slave_messages, "record_2", "字" * 12000)
+    drain(runtime)
+    assert max(sent_html) <= aggregate.RICH_HTML_BYTES
+    assert "[message moved]" in shown[1] and "2.png" in shown[1]
+    assert shown[2].count("字") > 0
+
+
+def test_a_delivered_message_with_more_bytes_than_telegram_keeps_still_changes(
+        runtime, shown, monkeypatch):  # noqa: F811
+    slave_messages = processor(runtime)
+    with monkeypatch.context() as earlier_version:  # It counted characters only.
+        earlier_version.setattr(aggregate, "RICH_HTML_BYTES", 10 ** 9)
+        send(slave_messages, "record", "old words", "1.png", "中" * 8000, "2.png", "文" * 8000)
+        drain(runtime)
+    change(slave_messages, "record", "new words")
+    drain(runtime)
+    assert "new words" in shown[1] and "old words" not in shown[1] and len(shown) == 1
+    assert not runtime._outbound_queue.has_waiting_rows()
 
 
 def refuse_next(runtime, meanwhile=lambda: None):  # noqa: F811

@@ -11,7 +11,8 @@ from ehforwarderbot.chat import ChatMember, GroupChat
 from ehforwarderbot.message import MessageCommand, MessageCommands, Substitutions
 
 from efb_telegram_master.aggregate import (
-    aggregate_fits, make_aggregate, make_source_member, member_message, render_members, utf16_length,
+    MemberEvent, aggregate_fits, apply_member_event, make_aggregate, make_source_member, member_message, render_members,
+    utf16_length,
 )
 from efb_telegram_master import migrate_db
 from efb_telegram_master.bot_manager import TelegramBotManager
@@ -275,6 +276,39 @@ def test_capacity_uses_parsed_text_and_keeps_removed_source_content():
     assert rendered.text.count("saved") == 200
     assert rendered.html.count("<s>saved</s>") == 200
     assert render_members(removed, history=True).text.count("saved") == 200
+
+
+def test_a_message_with_files_that_is_full_still_takes_removals():
+    def members(length):
+        texts = [make_source_member(source(str(number), "中" * length)) for number in range(20)]
+        for member in texts[:2]:
+            member["media"] = TGMsgType.Photo, "file"
+        return texts
+
+    fitting, too_long = 1, 2000
+    while too_long - fitting > 1:
+        middle = (fitting + too_long) // 2
+        fitting, too_long = (middle, too_long) if aggregate_fits(members(middle)) else (fitting, middle)
+    full = members(fitting)
+    removed = [apply_member_event(member, MemberEvent.REMOVE).member for member in full]
+    assert aggregate_fits(removed, include_redirected_payload=False, confirmed=make_aggregate(full, 1))
+
+
+def test_a_picture_in_a_message_with_files_that_is_full_can_be_recalled():
+    def members(length):
+        texts = [make_source_member(source(str(number), "中" * length)) for number in range(5)]
+        pictures = [make_source_member(source(f"picture {number}", "")) for number in range(4)]
+        for member in pictures:
+            member["media"] = TGMsgType.Photo, "file"
+        return texts + pictures
+
+    fitting, too_long = 1, 4000
+    while too_long - fitting > 1:
+        middle = (fitting + too_long) // 2
+        fitting, too_long = (middle, too_long) if aggregate_fits(members(middle)) else (fitting, middle)
+    full = members(fitting)
+    recalled = [*full[:6], apply_member_event(full[6], MemberEvent.REMOVE).member, *full[7:]]
+    assert aggregate_fits(recalled, include_redirected_payload=False, confirmed=make_aggregate(full, 1))
 
 
 def test_member_events_follow_the_revision_order():

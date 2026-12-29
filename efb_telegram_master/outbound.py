@@ -12,6 +12,7 @@ import math
 import numbers
 import os
 import pickle
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -145,13 +146,30 @@ class InputMediaVoiceNote(InputMediaAudio):
         object.__setattr__(self, "type", "voice_note")
 
 
-RICH_MEDIA_TAGS = {
+RICH_MEDIA_TAGS: dict[Callable[[Any], InputMedia], str] = {
     InputMediaAnimation: '<video src="tg://video?id={}"></video>',
     InputMediaDocument: '<tg-document src="tg://document?id={}"></tg-document>',
     InputMediaPhoto: '<img src="tg://photo?id={}"/>',
     InputMediaVideo: '<video src="tg://video?id={}"></video>',
     InputMediaVoiceNote: '<audio src="tg://audio?id={}"></audio>',
 }
+# The tag of a file in a text.
+RICH_FILE = re.compile("|".join(re.escape(tag).replace(r"\{\}", "[0-9]+") for tag in {*RICH_MEDIA_TAGS.values()}))
+
+
+def place_rich_files(text: str, tags: Iterable[str]) -> str:
+    """Put each file's tag into the next slot of the text, or after the text when there is none left."""
+    for tag in tags:
+        text = text.replace(RICH_MEDIA_SLOT, tag, 1) if RICH_MEDIA_SLOT in text else text + tag
+    return text
+
+
+def rich_message_html(text: str) -> str:
+    """The HTML that Telegram gets for a text with the tags of its files in it."""
+    # A picture is a block of its own, so the line breaks around it are not needed; several in a row share one.
+    text = re.sub(rf"\n?((?:{RICH_FILE.pattern})+)\n?", r"\1", text)
+    text = re.sub(r"(?:<(?:img|video) [^>]*>(?:</video>)?){2,}", r"<tg-collage>\g<0></tg-collage>", text)
+    return text.replace("\n", "<br/>")
 HISTORY_SOURCE_PREFIX = "__history__:"
 
 
