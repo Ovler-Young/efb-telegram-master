@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator
+from typing import TYPE_CHECKING, Any, Generator
 
 from peewee import Database, PostgresqlDatabase
 from playhouse.pool import PooledPostgresqlDatabase, PooledSqliteDatabase
@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 SCHEMA_LOCK = 681_774_240_616_480_001
 
 
-def postgresql_database(config: dict) -> PooledPostgresqlDatabase:
+def postgresql_database(config: Mapping[str, Any]) -> PooledPostgresqlDatabase:
     """Use the standard pool, whose import path is stable in Peewee 3 and 4."""
     return PooledPostgresqlDatabase(
         config.get("database", "efb_telegram"),
@@ -33,7 +33,7 @@ def postgresql_database(config: dict) -> PooledPostgresqlDatabase:
     )
 
 
-def postgresql_connection(config: Mapping) -> connection:
+def postgresql_connection(config: Mapping[str, Any]) -> connection:
     """One dedicated session from the same settings as the pool above.
 
     The outbound queue keeps it for its whole life and holds its owner lock on it.
@@ -50,7 +50,7 @@ def postgresql_connection(config: Mapping) -> connection:
     )
 
 
-def sqlite_database(path: Path, config: dict) -> PooledSqliteDatabase:
+def sqlite_database(path: Path, config: Mapping[str, Any]) -> PooledSqliteDatabase:
     return PooledSqliteDatabase(
         str(path),
         max_connections=config.get("max_connections", 8),
@@ -72,7 +72,7 @@ def current_schema(db: Database) -> str | None:
 
 
 @contextmanager
-def connection_scope(db: Database) -> Iterator[None]:
+def connection_scope(db: Database) -> Generator[None, None, None]:
     """Return only the connection we acquired; nested calls keep the outer lease."""
     opened = db.is_closed()
     if opened:
@@ -109,5 +109,5 @@ class DataDirectoryLock:
     def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, *exc) -> None:
+    def __exit__(self, *exc: object) -> None:
         self.close()

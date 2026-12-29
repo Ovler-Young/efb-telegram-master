@@ -24,16 +24,19 @@ from collections import Counter
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Generator, Iterable, Iterator, Optional, Sequence, cast
 
 from peewee import (
     AutoField, BigIntegerField, BlobField, BooleanField, CharField, CompositeKey, DateTimeField, DoubleField, FloatField,
-    Database, IntegerField, Model, TextField, chunked,
+    Database, Field, IntegerField, Model, TextField, chunked,
 )
 from ruamel.yaml import YAML
 
 from .db import ChatAssoc, ContentTextField, DatabaseManager, HistoryMigrationEntry, HistoryMigrationTarget, MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, replace_nul
 from .db_runtime import SCHEMA_LOCK, DataDirectoryLock, connection_scope, current_schema, postgresql_database
+
+if TYPE_CHECKING:
+    from .outbound import _StoredMediaSnapshot
 
 CORE_MODELS = (ChatAssoc, TopicAssoc, SlaveChatInfo, MsgLog, HistoryMigrationEntry)
 MODELS = CORE_MODELS + (HistoryMigrationTarget, MsgLogMember)
@@ -91,13 +94,13 @@ QUEUE_BATCH_BYTES = 4 * 1024 * 1024
 logger = logging.getLogger(__name__)
 
 
-def _json(value) -> str:
+def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
 
 
-def _fingerprint(path: Path) -> dict:
+def _fingerprint(path: Path) -> dict[str, list[int]]:
     """Conservative, cheap change detection for the retained, now-frozen source."""
-    result = {}
+    result: dict[str, list[int]] = {}
     for candidate in (path, path.with_name(path.name + "-wal")):
         if candidate.exists():
             stat = candidate.stat()
@@ -105,7 +108,7 @@ def _fingerprint(path: Path) -> dict:
     return result
 
 
-def _read_import(db: Database) -> Optional[dict]:
+def _read_import(db: Database) -> Optional[dict[str, Any]]:
     tables = set(db.get_tables(schema=current_schema(db)))
     if IMPORT_TABLE not in tables:
         return None
@@ -136,7 +139,7 @@ def _read_import(db: Database) -> Optional[dict]:
     return manifest
 
 
-def validate_runtime_cutover(directory: Path, db) -> None:
+def validate_runtime_cutover(directory: Path, db: Database | None) -> None:
     """Fail closed on a missing import, wrong target, or reused SQLite source."""
     receipt_path = directory / RECEIPT_FILE
     source_path = directory / "tgdata.db"
@@ -165,7 +168,7 @@ def validate_runtime_cutover(directory: Path, db) -> None:
         raise RuntimeError("SQLite source changed after import; refusing an ambiguous cutover. Keep both databases offline.")
 
 
-def _read_queue_import(db) -> dict | None:
+def _read_queue_import(db: Database) -> dict[str, Any] | None:
     tables = set(db.get_tables(schema=current_schema(db)))
     if QUEUE_IMPORT_TABLE not in tables:
         return None
@@ -187,7 +190,7 @@ def _read_queue_import(db) -> dict | None:
     return record
 
 
-def validate_runtime_queue(directory: Path, db) -> None:
+def validate_runtime_queue(directory: Path, db: Database) -> None:
     """On PostgreSQL, refuse a queue that is still in SQLite or whose move is unfinished."""
     from .outbound import POSTGRESQL_QUEUE_MARKER
 
@@ -209,7 +212,7 @@ def validate_runtime_queue(directory: Path, db) -> None:
 
 
 @contextmanager
-def _fence(path: Path) -> Iterator[sqlite3.Connection]:
+def _fence(path: Path) -> Generator[sqlite3.Connection, None, None]:
     # A reserved write lock also fences older clients that do not use our flock.
     connection = sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, timeout=5)
     try:
@@ -248,7 +251,7 @@ def _source_tables(source: sqlite3.Connection) -> set[str]:
     return {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 
 
-def _source_columns(source: sqlite3.Connection, table: str) -> list:
+def _source_columns(source: sqlite3.Connection, table: str) -> list[tuple[Any, ...]]:
     columns = list(source.execute(f"PRAGMA table_xinfo({_quote(table)})"))
     hidden = [row[1] for row in columns if row[6]]
     if hidden:
@@ -256,10 +259,10 @@ def _source_columns(source: sqlite3.Connection, table: str) -> list:
     return columns
 
 
-def _cache_models(source: sqlite3.Connection, manifest=None) -> tuple:
+def _cache_models(source: sqlite3.Connection, manifest: dict[str, Any] | None = None) -> tuple[type[Model], ...]:
     """Preserve only the two known historical caches, using their actual DDL."""
-    models = []
-    types = {"TEXT": TextField, "INTEGER": BigIntegerField, "INT": BigIntegerField,
+    models: list[type[Model]] = []
+    types: dict[str, type[Field[Any]]] = {"TEXT": TextField, "INTEGER": BigIntegerField, "INT": BigIntegerField,
              "BIGINT": BigIntegerField, "SMALLINT": BigIntegerField,
              "BLOB": BlobField, "DATETIME": DateTimeField, "TIMESTAMP": DateTimeField,
              "REAL": DoubleField, "DOUBLE": DoubleField, "FLOAT": DoubleField}
@@ -271,8 +274,8 @@ def _cache_models(source: sqlite3.Connection, manifest=None) -> tuple:
                 raise RuntimeError(f"Unrecorded source cache {table!r} is no longer empty; source is preserved.")
             continue
         columns = _source_columns(source, table)
-        fields = {}
-        primary = []
+        fields: dict[str, Field[Any]] = {}
+        primary: list[tuple[int, str]] = []
         for _, name, declared, not_null, default, pk, hidden in columns:
             declared = declared.upper()
             field_type = TextField if re.fullmatch(r"(?:VAR)?CHAR(?:\(\d+\))?", declared) else types.get(declared)
@@ -286,12 +289,12 @@ def _cache_models(source: sqlite3.Connection, manifest=None) -> tuple:
             raise RuntimeError(f"Unsupported foreign key in {table}; source is preserved.")
         meta = type("Meta", (), {"table_name": table, "primary_key":
                     CompositeKey(*(name for _, name in sorted(primary))) if primary else False})
-        model = type(table, (Model,), dict(fields, Meta=meta))
+        model = cast("type[Model]", type(table, (Model,), dict(fields, Meta=meta)))  # type() is only known to give a type
         models.append(model)
     return tuple(models)
 
 
-def _validate_source(source: sqlite3.Connection, models=MODELS) -> None:
+def _validate_source(source: sqlite3.Connection, models: Iterable[type[Model]] = MODELS) -> None:
     tables = _source_tables(source)
     if not {"msglog", "chatassoc", "slavechatinfo"}.issubset(tables):
         raise RuntimeError("Source is not a complete ETM database (msglog/chatassoc/slavechatinfo required).")
@@ -313,7 +316,7 @@ def _validate_source(source: sqlite3.Connection, models=MODELS) -> None:
             raise RuntimeError(f"Missing required columns in {table}: {missing}")
 
 
-def _value(field, value):
+def _value(field: Field[Any], value: Any) -> object:
     if value is None:
         if not field.null:
             raise ValueError(f"NULL in required field {field.name}")
@@ -349,13 +352,14 @@ def _value(field, value):
     raise TypeError(f"Unsupported field type: {type(field).__name__}")
 
 
-def _fields(model, columns=None):
+def _fields(model: type[Model], columns: Iterable[str] | None = None) -> list[Field[Any]]:
     fields = model._meta.sorted_fields
     return fields if columns is None else [model._meta.columns[name] for name in columns]
 
 
-def _order(model, fields, *, postgres=False) -> str:
+def _order(model: type[Model], fields: list[Field[Any]], *, postgres: bool = False) -> str:
     primary = model._meta.primary_key
+    ordered: list[Field[Any]]
     if isinstance(primary, CompositeKey):
         ordered = [model._meta.fields[name] for name in primary.field_names]
     elif primary:
@@ -373,13 +377,14 @@ def _order(model, fields, *, postgres=False) -> str:
     return ", ".join(terms)
 
 
-def _projection(source: sqlite3.Connection, table: str, fields) -> str:
+def _projection(source: sqlite3.Connection, table: str, fields: list[Field[Any]]) -> str:
     """Select ``fields``, as NULL where an older source lacks the column."""
     actual = {row[1] for row in _source_columns(source, table)}
     return ", ".join(_quote(field.column_name) if field.column_name in actual else "NULL" for field in fields)
 
 
-def _source_rows(source: sqlite3.Connection, model, columns=None, replaced=None) -> Iterator[tuple]:
+def _source_rows(source: sqlite3.Connection, model: type[Model], columns: Iterable[str] | None = None,
+                 replaced: Counter[str] | None = None) -> Iterator[tuple[object, ...]]:
     table = model._meta.table_name
     if table not in _source_tables(source):
         return
@@ -398,7 +403,7 @@ def _source_rows(source: sqlite3.Connection, model, columns=None, replaced=None)
         cursor.close()
 
 
-def _hash_row(digest: hashlib._Hash, row) -> None:
+def _hash_row(digest: hashlib._Hash, row: Iterable[object]) -> None:
     # Length-prefixed fields make boundaries unambiguous without hex/JSON copies
     # of media BLOBs. Memory is bounded by a batch, or one queue row, not a table.
     for value in row:
@@ -413,7 +418,7 @@ def _hash_row(digest: hashlib._Hash, row) -> None:
     digest.update(b"\n")
 
 
-def _digest(rows) -> dict:
+def _digest(rows: Iterable[Iterable[object]]) -> dict[str, int | str]:
     digest = hashlib.sha256()
     count = 0
     for row in rows:
@@ -422,7 +427,7 @@ def _digest(rows) -> dict:
     return {"rows": count, "sha256": digest.hexdigest()}
 
 
-def _media_directory_digest(path: Path) -> Optional[dict]:
+def _media_directory_digest(path: Path) -> Optional[dict[str, int | str]]:
     if not path.exists():
         return None
     if not path.is_dir():
@@ -466,7 +471,7 @@ def _backup_media_directory(source: Path, destination: Path) -> None:
         raise RuntimeError("Outbound media changed during backup; keep all writers stopped and retry.")
 
 
-def _media_payload(payload: bytes, visit) -> bytes:
+def _media_payload(payload: bytes, visit: Callable[[_StoredMediaSnapshot], _StoredMediaSnapshot]) -> bytes:
     """Visit references inside a v2 pickle without opening a live queue manager."""
     if not payload or payload[0] != 2:
         return payload
@@ -475,7 +480,7 @@ def _media_payload(payload: bytes, visit) -> bytes:
     changed = False
 
     class MediaPickler(pickle.Pickler):
-        def reducer_override(self, value):
+        def reducer_override(self, value: object) -> Any:
             nonlocal changed
             if isinstance(value, _StoredMediaSnapshot):
                 replacement = visit(value)
@@ -489,7 +494,7 @@ def _media_payload(payload: bytes, visit) -> bytes:
     return b"\x02" + stream.getvalue() if changed else payload
 
 
-def _external_path(reference) -> Path:
+def _external_path(reference: _StoredMediaSnapshot) -> Path:
     from .outbound import OutboundQueue
 
     path = OutboundQueue._local_media_path(reference.external_uri)
@@ -498,7 +503,7 @@ def _external_path(reference) -> Path:
     return path
 
 
-def _file_digest(path: Path) -> dict:
+def _file_digest(path: Path) -> dict[str, int | str]:
     digest = hashlib.sha256()
     size = 0
     with path.open("rb") as stream:
@@ -508,7 +513,7 @@ def _file_digest(path: Path) -> dict:
     return {"bytes": size, "sha256": digest.hexdigest()}
 
 
-def _backup_queue(source: Path, archive: Path) -> Optional[dict]:
+def _backup_queue(source: Path, archive: Path) -> Optional[dict[str, object]]:
     before = _queue_digest(source)
     if before is None:
         return None
@@ -518,7 +523,7 @@ def _backup_queue(source: Path, archive: Path) -> Optional[dict]:
     _backup_media_directory(source.parent / "outbound-media", media)
     external_index = 0
 
-    def copy_external(reference):
+    def copy_external(reference: _StoredMediaSnapshot) -> _StoredMediaSnapshot:
         nonlocal external_index
         if reference.external_uri is None:
             return reference
@@ -556,7 +561,7 @@ def _backup_queue(source: Path, archive: Path) -> Optional[dict]:
     return before
 
 
-def _queue_digest(path: Path) -> Optional[dict]:
+def _queue_digest(path: Path) -> Optional[dict[str, object]]:
     if not path.exists():
         return None
     # Include all queue tables and columns, including future retry metadata.
@@ -565,7 +570,7 @@ def _queue_digest(path: Path) -> Optional[dict]:
         external = hashlib.sha256()
         external_count = 0
 
-        def check_media(reference):
+        def check_media(reference: _StoredMediaSnapshot) -> _StoredMediaSnapshot:
             nonlocal external_count
             if reference.external_uri is None:
                 if reference.storage_name is None or not (path.parent / "outbound-media" / reference.storage_name).is_file():
@@ -584,7 +589,7 @@ def _queue_digest(path: Path) -> Optional[dict]:
                 _hash_row(digest, row)
                 if payload_index is not None:
                     _media_payload(row[payload_index], check_media)
-        result = {
+        result: dict[str, object] = {
             "sha256": digest.hexdigest(),
             "media": _media_directory_digest(path.parent / "outbound-media"),
         }
@@ -593,7 +598,8 @@ def _queue_digest(path: Path) -> Optional[dict]:
         return result
 
 
-def _queue_digest_matches(current: Optional[dict], recorded: Optional[dict], *, legacy_external=False) -> bool:
+def _queue_digest_matches(current: Optional[dict[str, object]], recorded: Optional[dict[str, object]], *,
+                          legacy_external: bool = False) -> bool:
     if current == recorded:
         return True
     # Imports committed before queue sidecars existed recorded only the SQLite
@@ -614,7 +620,8 @@ def _queue_digest_matches(current: Optional[dict], recorded: Optional[dict], *, 
     )
 
 
-def _target_digest(db, model, batch_size: int, columns=None) -> dict:
+def _target_digest(db: Database, model: type[Model], batch_size: int,
+                   columns: Iterable[str] | None = None) -> dict[str, int | str]:
     fields = _fields(model, columns)
     projection = ", ".join(_quote(field.column_name) for field in fields)
     order = _order(model, fields, postgres=True)
@@ -630,7 +637,7 @@ def _target_digest(db, model, batch_size: int, columns=None) -> dict:
         return _digest(tuple(_value(field, value) for field, value in zip(fields, row)) for row in cursor)
 
 
-def _reset_sequence(db, model) -> None:
+def _reset_sequence(db: Database, model: type[Model]) -> None:
     """Move an id sequence past the highest preserved id."""
     if isinstance(model._meta.primary_key, AutoField):
         table = model._meta.table_name
@@ -643,8 +650,9 @@ def _reset_sequence(db, model) -> None:
         )
 
 
-def _import_rows(db, source: sqlite3.Connection, batch_size: int, models=MODELS) -> dict:
-    summaries = {}
+def _import_rows(db: Database, source: sqlite3.Connection, batch_size: int,
+                 models: Iterable[type[Model]] = MODELS) -> dict[str, dict[str, int | str]]:
+    summaries: dict[str, dict[str, int | str]] = {}
     for model in models:
         count = 0
         digest = hashlib.sha256()
@@ -662,7 +670,7 @@ def _import_rows(db, source: sqlite3.Connection, batch_size: int, models=MODELS)
     return summaries
 
 
-def _recovery_columns(models, manifest):
+def _recovery_columns(models: Iterable[type[Model]], manifest: dict[str, Any]) -> dict[str, list[str]]:
     available = {model._meta.table_name: model for model in models}
     if not set(manifest["tables"]).issubset(available):
         raise RuntimeError("Source tables changed since the committed import.")
@@ -680,14 +688,16 @@ def _recovery_columns(models, manifest):
     return columns
 
 
-def _validate_recovery_extras(source: sqlite3.Connection, db, columns) -> None:
+def _validate_recovery_extras(source: sqlite3.Connection, db: Database, columns: dict[str, list[str]]) -> None:
     """Old projections may omit only empty tables and NULL added fields, on both sides."""
-    for label, tables, execute, actual_columns in (
+    # For each side: its name, its tables, how to run a query there and how to list a table's columns.
+    sides: tuple[tuple[str, set[str], Callable[[str], Any], Callable[[str], set[str]]], ...] = (
         ("Source", _source_tables(source), source.execute,
          lambda table: {row[1] for row in _source_columns(source, table)}),
         ("Target", set(db.get_tables(schema=current_schema(db))), db.execute_sql,
          lambda table: {field.name for field in db.get_columns(table, schema=current_schema(db))}),
-    ):
+    )
+    for label, tables, execute, actual_columns in sides:
         for table in tables:
             # The outbound queue has its own import record and verification.
             if table in (IMPORT_TABLE, QUEUE_IMPORT_TABLE) or table in QUEUE_COLUMNS or table.startswith("sqlite_"):
@@ -701,7 +711,7 @@ def _validate_recovery_extras(source: sqlite3.Connection, db, columns) -> None:
                     raise RuntimeError(f"{label} has unrecorded data in {table}.{name}; preserving both databases.")
 
 
-def _write_receipt(path: Path, receipt: dict) -> None:
+def _write_receipt(path: Path, receipt: dict[str, Any]) -> None:
     if path.exists() and json.loads(path.read_text()).get("import_id") != receipt["import_id"]:
         raise RuntimeError("An existing cutover receipt belongs to another import; refusing to overwrite it.")
     descriptor, name = tempfile.mkstemp(prefix=".cutover-", dir=path.parent)
@@ -717,7 +727,7 @@ def _write_receipt(path: Path, receipt: dict) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _queue_value(table: str, key: tuple, name: str, kind: str, nullable: bool, value):
+def _queue_value(table: str, key: tuple[object, ...], name: str, kind: str, nullable: bool, value: Any) -> object:
     """Return ``value`` as PostgreSQL stores it; anything else fails, naming the row."""
     if value is None:
         if nullable:
@@ -740,13 +750,13 @@ def _queue_value(table: str, key: tuple, name: str, kind: str, nullable: bool, v
     )
 
 
-def _queue_source_columns(source: sqlite3.Connection) -> dict:
+def _queue_source_columns(source: sqlite3.Connection) -> dict[str, set[str] | None]:
     """Each queue table's columns, or None when an older queue does not have the table."""
     tables = _source_tables(source)
     for table in tables - set(QUEUE_COLUMNS):
         if not table.startswith("sqlite_") and source.execute(f"SELECT 1 FROM {_quote(table)} LIMIT 1").fetchone():
             raise RuntimeError(f"Nonempty unsupported outbound queue table {table!r}; the queue was not moved.")
-    present: dict[str, set | None] = {}
+    present: dict[str, set[str] | None] = {}
     for table, columns in QUEUE_COLUMNS.items():
         if table not in tables:
             present[table] = None
@@ -762,7 +772,7 @@ def _queue_source_columns(source: sqlite3.Connection) -> dict:
     return present
 
 
-def _queue_source_rows(source: sqlite3.Connection, table: str, present) -> Iterator[tuple]:
+def _queue_source_rows(source: sqlite3.Connection, table: str, present: set[str] | None) -> Iterator[tuple[object, ...]]:
     if present is None:
         return
     columns = QUEUE_COLUMNS[table]
@@ -782,19 +792,20 @@ def _queue_source_rows(source: sqlite3.Connection, table: str, present) -> Itera
         cursor.close()
 
 
-def _queue_digest_row(row) -> tuple:
+def _queue_digest_row(row: Iterable[object]) -> tuple[object, ...]:
     # BYTEA values are compared by their SHA-256, which PostgreSQL computes
     # itself, so verification never pulls a large payload into memory.
     return tuple(hashlib.sha256(value).digest() if isinstance(value, bytes) else value for value in row)
 
 
-def _copy_queue_table(db, source: sqlite3.Connection, table: str, present, batch_size: int) -> dict:
+def _copy_queue_table(db: Database, source: sqlite3.Connection, table: str, present: set[str] | None,
+                      batch_size: int) -> dict[str, int | str]:
     names = [name for name, *_ in QUEUE_COLUMNS[table]]
     insert = f"INSERT INTO {_quote(table)} ({', '.join(_quote(name) for name in names)}) VALUES "
     placeholders = "(" + ", ".join("%s" for _ in names) + ")"
     digest = hashlib.sha256()
     count = 0
-    batch: list = []
+    batch: list[tuple[object, ...]] = []
     size = 0
     for row in _queue_source_rows(source, table, present):
         batch.append(row)
@@ -803,14 +814,15 @@ def _copy_queue_table(db, source: sqlite3.Connection, table: str, present, batch
         count += 1
         if len(batch) >= batch_size or size >= QUEUE_BATCH_BYTES:
             db.execute_sql(insert + ", ".join(placeholders for _ in batch), [value for item in batch for value in item])
-            batch, size = [], 0
+            batch = []
+            size = 0
     if batch:
         db.execute_sql(insert + ", ".join(placeholders for _ in batch), [value for item in batch for value in item])
     logger.info("Moved outbound queue %s: %d rows", table, count)
     return {"rows": count, "sha256": digest.hexdigest()}
 
 
-def _queue_target_digest(db, table: str, batch_size: int) -> dict:
+def _queue_target_digest(db: Database, table: str, batch_size: int) -> dict[str, int | str]:
     projection = ", ".join(f"sha256({_quote(name)})" if kind == "bytea" else _quote(name)
                            for name, kind, *_ in QUEUE_COLUMNS[table])
     order = ", ".join(_quote(name) + ' COLLATE "C"' if table != "outbound_queue" else _quote(name)
@@ -822,7 +834,8 @@ def _queue_target_digest(db, table: str, batch_size: int) -> dict:
                        for row in cursor)
 
 
-def _import_queue(db: Database, directory: Path, archive: Path, expected: dict, batch_size: int) -> dict:
+def _import_queue(db: Database, directory: Path, archive: Path, expected: dict[str, object],
+                  batch_size: int) -> dict[str, Any]:
     """Move the SQLite outbound queue into PostgreSQL, or verify an earlier move.
 
     Reads the live queue under the caller's write fence: its rows keep naming the
@@ -843,7 +856,7 @@ def _import_queue(db: Database, directory: Path, archive: Path, expected: dict, 
     ):
         db.execute_sql("SET LOCAL lock_timeout = '5s'")
         db.execute_sql("SELECT pg_advisory_xact_lock(%s)", (SCHEMA_LOCK,))
-        record = _read_queue_import(db)
+        record: dict[str, Any] | None = _read_queue_import(db)
         # The bot's queue holds this lock for as long as it runs.
         free = db.execute_sql(
             "SELECT pg_try_advisory_xact_lock(%s::bigint + oid::bigint) FROM pg_namespace "
@@ -894,7 +907,8 @@ def _import_queue(db: Database, directory: Path, archive: Path, expected: dict, 
     return record
 
 
-def _import_tables(db: Database, directory: Path, archive: Path, queue_summary: dict | None, batch_size: int) -> dict:
+def _import_tables(db: Database, directory: Path, archive: Path, queue_summary: dict[str, object] | None,
+                   batch_size: int) -> dict[str, Any]:
     source_path = directory / "tgdata.db"
     queue_path = directory / QUEUE_FILE
     with (
@@ -960,7 +974,7 @@ def _import_tables(db: Database, directory: Path, archive: Path, queue_summary: 
     return manifest
 
 
-def migrate(directory: Path, config: dict, batch_size: int = 500, *, queue_only: bool = False) -> dict:
+def migrate(directory: Path, config: dict[str, Any], batch_size: int = 500, *, queue_only: bool = False) -> dict[str, Any]:
     """Import an empty target, or verify/recover an already-committed import.
 
     The transaction includes all rows, indexes, sequence resets, verification
@@ -1041,7 +1055,7 @@ def migrate(directory: Path, config: dict, batch_size: int = 500, *, queue_only:
             db.close_all()
 
 
-def _read_database_config(path: Path) -> dict:
+def _read_database_config(path: Path) -> dict[str, Any]:
     with path.open() as stream:
         config = YAML(typ="safe").load(stream)
     if not isinstance(config, dict) or not isinstance(config.get("database"), dict):
@@ -1049,7 +1063,7 @@ def _read_database_config(path: Path) -> dict:
     return config["database"]
 
 
-def main(argv=None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, required=True,
                         help="Channel data directory (tgdata.db, outbound-queue.sqlite3); stop all writers first")
