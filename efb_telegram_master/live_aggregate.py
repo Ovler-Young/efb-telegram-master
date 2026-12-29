@@ -1240,7 +1240,7 @@ class LiveTextAggregation:
                     return saved
             return False
 
-    def drop_file(self, member: Mapping[str, object], other: SourceMember) -> None:
+    def drop_file(self, member: Mapping[str, object], other: Mapping[str, object]) -> None:
         """Delete the stored file of a version of a member that is not sent, unless the other version has it too."""
         if member.get("media") != other.get("media"):
             self.queue.cleanup_payload_media(self.queue.encode_payload((member.get("media"),), {}))
