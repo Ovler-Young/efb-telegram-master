@@ -56,8 +56,13 @@ def edit_message_text(chat_id, message_id, text):
     return (chat_id, message_id, text)
 
 
+def pin_chat_message(chat_id, message_id):
+    return chat_id, message_id
+
+
 def operation(name):
-    return {"send_message": send_message, "edit_message_text": edit_message_text}[name]
+    return {"send_message": send_message, "edit_message_text": edit_message_text,
+            "pin_chat_message": pin_chat_message}[name]
 
 
 def media_operation(chat_id, media=None, **kwargs):
