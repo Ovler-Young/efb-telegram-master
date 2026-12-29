@@ -15,7 +15,7 @@ from io import BytesIO
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from tempfile import NamedTemporaryFile
-from typing import Any, Dict, NamedTuple, Optional, Tuple, TYPE_CHECKING, BinaryIO, IO, cast
+from typing import Any, Dict, NamedTuple, Optional, Tuple, TYPE_CHECKING, IO, cast
 
 import ffmpeg
 import telegram
@@ -87,7 +87,7 @@ def removal_edit(media_type: str, text: str, *, prefix: str = "", link: Optional
         return "edit_message_text", dict(text=text or "[message removed]", entities=entities, parse_mode=None)
     if media_type in ("Sticker", "AnimatedSticker", "VideoSticker"):
         # A sticker has no caption: its buttons, which show the header, say that it was removed.
-        rows = [[telegram.InlineKeyboardButton(str(prefix), callback_data="void")]] if prefix else []
+        rows = [[telegram.InlineKeyboardButton(prefix, callback_data="void")]] if prefix else []
         rows.append([telegram.InlineKeyboardButton("[message removed]", callback_data="void")])
         return "edit_message_reply_markup", {"reply_markup": telegram.InlineKeyboardMarkup(rows)}
     return "edit_message_caption", dict(caption=text or "[message removed]", caption_entities=entities, parse_mode=None)
@@ -435,7 +435,7 @@ def _run_ffmpeg_command(args: list[str], *, input_data: Optional[bytes] = None) 
         raise TimeoutError(f"ffmpeg command timed out after {FFMPEG_TIMEOUT} seconds") from exc
     if completed.returncode != 0:
         raise ffmpeg.Error(args[0], completed.stdout, completed.stderr)
-    return cast(bytes, completed.stdout)
+    return completed.stdout
 
 
 PHOTO_SIDE = 2560
@@ -494,7 +494,7 @@ def video_details(path: Path) -> dict[str, Any]:
     return details
 
 
-def convert_tgs_to_gif(tgs_file: BinaryIO, gif_file: BinaryIO) -> bool:
+def convert_tgs_to_gif(tgs_file: IO[bytes], gif_file: IO[bytes]) -> bool:
     # Import only upon calling the method due to added binary dependencies
     # (libcairo)
     from lottie.exporters.cairo import export_png
@@ -503,6 +503,7 @@ def convert_tgs_to_gif(tgs_file: BinaryIO, gif_file: BinaryIO) -> bool:
     # noinspection PyBroadException
     try:
         animation = parse_tgs(tgs_file)
+        assert animation is not None  # caught below, like any other fault of the file
         # heavy_strip(animation)
         # heavy_strip(animation)
         # animation.tgs_sanitize()
@@ -522,7 +523,7 @@ def convert_tgs_to_gif(tgs_file: BinaryIO, gif_file: BinaryIO) -> bool:
         return False
 
 
-def _transparent_palette(stream):
+def _transparent_palette(stream: Any) -> Any:  # ffmpeg-python adds a stream's methods at run time
     """Keep the transparent background of a stream that becomes a GIF; ffmpeg's default GIF palette drops it."""
     frames = stream.split()
     palette = frames[0].filter("palettegen", reserve_transparent=1)

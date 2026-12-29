@@ -3,7 +3,7 @@ import mimetypes
 import os
 import tempfile
 from pathlib import Path
-from typing import Optional, TYPE_CHECKING, Dict, Any, BinaryIO
+from typing import Optional, TYPE_CHECKING, Dict, Any, BinaryIO, IO, cast
 
 import magic
 import telegram
@@ -20,7 +20,7 @@ from .chat_object_cache import ChatObjectCacheManager
 from .msg_type import TGMsgType
 
 if TYPE_CHECKING:
-    pass
+    from . import TelegramChannel
 
 logger = logging.getLogger(__name__)
 
@@ -42,15 +42,16 @@ class ETMMsg(Message):
     """Full name of the Telegram user who sent this message from Telegram."""
     type_telegram: TGMsgType
     """Type of message in Telegram Bot API"""
-    chat: ETMChatType
-    author: ETMChatMember
+    # An ETM message is in ETM chats, which EFB's mutable attributes cannot say.
+    chat: ETMChatType  # pyrefly: ignore[bad-override-mutable-attribute]
+    author: ETMChatMember  # pyrefly: ignore[bad-override-mutable-attribute]
 
     _telegram_file_size: Optional[int] = None
     """Transient attachment size used before getFile returns metadata."""
 
-    __file = None
-    __path = None
-    __filename = None
+    __file: Optional[IO[bytes]] = None
+    __path: Optional[str | Path] = None
+    __filename: Optional[str] = None
 
     def __init__(self, attributes: Optional[MessageAttribute] = None, author: Optional[ChatMember] = None,
                  chat: Optional[Chat] = None,
@@ -70,7 +71,7 @@ class ETMMsg(Message):
     def _load_file(self) -> None:
         if self.file_id:
             # noinspection PyUnresolvedReferences
-            bot_manager = coordinator.master.bot_manager
+            bot_manager = cast('TelegramChannel', coordinator.master).bot_manager
 
             try:
                 file_meta = bot_manager.get_file(
@@ -79,6 +80,7 @@ class ETMMsg(Message):
             except BadRequest:
                 logger.exception("Original bot could not resolve saved file metadata.")
                 return
+            assert file_meta.file_path is not None  # getFile gives a path; nothing below works without one
             if not self.mime:
                 ext = os.path.splitext(file_meta.file_path)[1]
                 mime = mimetypes.guess_type(file_meta.file_path, strict=False)[0]
@@ -89,10 +91,11 @@ class ETMMsg(Message):
             timeout = bot_manager.file_transfer_timeout(FILE_DOWNLOAD_TIMEOUT, file_meta.file_size)
             download_kwargs = {}
             if bot_manager._transfer_min_mbps is not None:
-                download_kwargs['read_timeout'] = bot_manager.file_transfer_timeout(
-                    bot_manager._request_kwargs.get('read_timeout'), file_meta.file_size)
+                read_timeout = cast(Optional[float], bot_manager._request_kwargs.get('read_timeout'))  # as configured
+                download_kwargs['read_timeout'] = bot_manager.file_transfer_timeout(read_timeout, file_meta.file_size)
             bot_manager._runtime.call(
-                file_meta.download_to_memory(out=file, **download_kwargs),
+                # typeshed's temporary file is no BinaryIO, though it behaves as one.
+                file_meta.download_to_memory(out=cast(BinaryIO, file), **download_kwargs),
                 timeout=timeout,
             )
             file.seek(0)
@@ -145,23 +148,23 @@ class ETMMsg(Message):
 
         self.__initialized = True
 
-    def get_file(self) -> Optional[BinaryIO]:
+    def get_file(self) -> Optional[IO[bytes]]:
         if not self.__initialized:
             self._load_file()
         return self.__file
 
-    def set_file(self, value: Optional[BinaryIO]) -> None:
+    def set_file(self, value: Optional[IO[bytes]]) -> None:
         # Stop initialization-on-demand as new file info is written
         # This is added for compatibility with middleware behaviors
         self.__initialized = True
         self.__file = value
 
-    def get_path(self) -> Optional[str]:
+    def get_path(self) -> Optional[str | Path]:
         if not self.__initialized:
             self._load_file()
         return self.__path
 
-    def set_path(self, value: Optional[str]) -> None:
+    def set_path(self, value: Optional[str | Path]) -> None:
         # Stop initialization-on-demand as new file info is written
         # This is added for compatibility with middleware behaviors
         self.__initialized = True
@@ -177,7 +180,7 @@ class ETMMsg(Message):
 
     # Override properties
     file: Optional[BinaryIO] = property(get_file, set_file)  # type: ignore
-    path: Optional[str] = property(get_path, set_path)  # type: ignore
+    path: Optional[str | Path] = property(get_path, set_path)  # type: ignore
     filename: Optional[str] = property(get_filename, set_filename)  # type: ignore
 
     @staticmethod

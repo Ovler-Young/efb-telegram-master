@@ -11,12 +11,8 @@ from telegram.request import HTTPXRequest
 FilterUserId: TypeAlias = int | Collection[int] | None
 
 
-class MessageIdentifier(Protocol):
-    message_id: int
-
-
 class SupportsSendMessage(Protocol):
-    def send_message(self, chat_id: int, text: str, **kwargs: object) -> MessageIdentifier:
+    def send_message(self, chat_id: int, text: str, **kwargs: object) -> Message:
         ...
 
 
@@ -129,7 +125,7 @@ def sync_reply_text(
     *,
     quote: bool = False,
     **kwargs: object,
-) -> MessageIdentifier:
+) -> Message:
     thread_id = getattr(message, "message_thread_id", None)
     if thread_id is not None:
         kwargs.setdefault("message_thread_id", thread_id)
@@ -145,6 +141,6 @@ def sync_reply_html(
     *,
     quote: bool = False,
     **kwargs: object,
-) -> MessageIdentifier:
+) -> Message:
     kwargs.setdefault("parse_mode", "HTML")
     return sync_reply_text(bot_manager, message, text, quote=quote, **kwargs)

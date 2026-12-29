@@ -12,6 +12,8 @@ class RPCUtilities:
     """Useful functions exposed to RPC server"""
 
     server: Optional[SimpleXMLRPCServer] = None
+    # Set whenever ``server`` is, which shutdown() looks at first.
+    _server_thread: threading.Thread  # pyrefly: ignore[possibly-uninitialized-attribute]
 
     def __init__(self, channel: 'TelegramChannel') -> None:
         self.channel = channel

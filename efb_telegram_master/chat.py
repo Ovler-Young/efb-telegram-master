@@ -44,7 +44,7 @@ class ETMBaseChatMixin(BaseChat, ABC):  # lgtm [py/missing-equals]
     chat_type_name = "BaseChat"
 
     # noinspection PyMissingConstructor
-    def __init__(self, db: 'DatabaseManager', *args, **kwargs) -> None:
+    def __init__(self, db: 'DatabaseManager', *args: Any, **kwargs: Any) -> None:
         self.db = db
         super().__init__(*args, **kwargs)
 
@@ -66,11 +66,12 @@ class ETMBaseChatMixin(BaseChat, ABC):  # lgtm [py/missing-equals]
             if isinstance(coordinator.master, TelegramChannel):
                 self.db = coordinator.master.db
 
-    def __copy__(self):
+    def __copy__(self) -> "ETMBaseChatMixin":
         rv = self.__reduce_ex__(4)
         if isinstance(rv, str):
             return self
-        obj = copy._reconstruct(self, None, *rv)
+        # What copy.copy() does with the result of __reduce_ex__; typeshed leaves it out.
+        obj = copy._reconstruct(self, None, *rv)  # pyrefly: ignore[missing-attribute]
         obj.db = self.db
         return obj
 
@@ -113,12 +114,13 @@ class ETMChatMixin(ETMBaseChatMixin, Chat, ABC):
     _linked: Optional[List[EFBChannelChatIDStr]] = None
 
     members: MutableSequence[ETMChatMember]  # type: ignore
-    self: Optional[ETMSelfChatMember]
+    # An ETM chat holds ETM members only, which EFB's mutable attributes cannot say.
+    self: Optional[ETMSelfChatMember]  # pyrefly: ignore[bad-override-mutable-attribute]
 
     chat_type_name = "Chat"
     chat_type_emoji = Emoji.UNKNOWN
 
-    def match(self, pattern: Union[Pattern, str, None]) -> bool:
+    def match(self, pattern: Union[Pattern[str], str, None]) -> bool:
         """
         Match the chat against a compiled regex pattern or string
         with a string in the following format::
@@ -306,7 +308,7 @@ class ETMPrivateChat(ETMChatMixin, PrivateChat):
     chat_type_name = "Private"
     chat_type_emoji = Emoji.USER
 
-    other: ETMChatMember
+    other: ETMChatMember  # pyrefly: ignore[bad-override-mutable-attribute]  # as ETMChatMixin.self
 
     def __init__(self, db: 'DatabaseManager', *, channel: Optional[SlaveChannel] = None,
                  middleware: Optional[Middleware] = None,
@@ -325,7 +327,7 @@ class ETMSystemChat(ETMChatMixin, SystemChat):
     chat_type_name = "System"
     chat_type_emoji = Emoji.SYSTEM
 
-    other: ETMSystemChatMember
+    other: ETMSystemChatMember  # pyrefly: ignore[bad-override-mutable-attribute]  # as ETMChatMixin.self
 
     def __init__(self, db: 'DatabaseManager', *, channel: Optional[SlaveChannel] = None,
                  middleware: Optional[Middleware] = None,
@@ -450,7 +452,7 @@ def copy_member(source: ChatMember, dest: ETMChatMember) -> None:
     dest.description = source.description
 
 
-def unpickle(data: bytes, db: 'DatabaseManager') -> ETMChatType:
+def unpickle(data: bytes | memoryview, db: 'DatabaseManager') -> ETMChatType:
     if isinstance(data, memoryview):
         data = bytes(data)
     obj = pickle.loads(data)

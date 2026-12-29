@@ -3,13 +3,18 @@
 import io
 import pickle
 from types import SimpleNamespace
-from typing import overload
+from typing import cast, overload
 
+from typing_extensions import NotRequired, TypedDict
+
+from ehforwarderbot.channel import Channel
 from ehforwarderbot.chat import Chat, ChatMember, GroupChat
 from ehforwarderbot.message import Message, Substitutions
 
+from .aggregation_states import AggregationContext
 from .custom_emoji import BODY_EMOJI_VENDOR_KEY, body_custom_emoji
 from .message import ETMMsg
+from .utils import OldMsgID
 
 
 MESSAGE_PART_VENDOR_KEY = "blueset.telegram.message_part"
@@ -22,6 +27,15 @@ REPLY_TO_VENDOR_KEY = "blueset.telegram.reply_to"
 It is only kept in the message log; with a ``target``, Telegram would show the reply a second time."""
 
 
+class MessagePart(TypedDict):
+    """The value of :data:`MESSAGE_PART_VENDOR_KEY`."""
+
+    id: object
+    number: int
+    total: int
+    rich: NotRequired[bool]
+
+
 class LogMessage(ETMMsg):
     """Only used for durable MsgLog input, never as a media delivery object."""
 
@@ -32,14 +46,15 @@ class LogMessage(ETMMsg):
         self.__dict__.update(state)
         destination = state.get("deliver_to")
         if isinstance(destination, str):
-            self.deliver_to = SimpleNamespace(channel_id=destination)
+            # A log needs the channel's ID only; the channel itself may be gone.
+            self.deliver_to = cast(Channel, SimpleNamespace(channel_id=destination))
         self._ETMMsg__initialized = True
 
 
 class LogUnpickler(pickle.Unpickler):
     """Read trusted old queue contexts without EFB's media restoration hooks."""
 
-    def find_class(self, module, name):
+    def find_class(self, module: str, name: str) -> object:
         if (module, name) in {
             ("efb_telegram_master.message", "ETMMsg"),
             ("ehforwarderbot.message", "Message"),
@@ -64,7 +79,7 @@ def _identity(chat: Chat | ChatMember) -> ChatMember | GroupChat:
     return GroupChat(module_id=chat.module_id, uid=chat.uid, with_self=False)
 
 
-def message_part(message: Message) -> dict | None:
+def message_part(message: Message) -> MessagePart | None:
     return (getattr(message, "vendor_specific", None) or {}).get(MESSAGE_PART_VENDOR_KEY)
 
 
@@ -109,14 +124,14 @@ def snapshot(message: ETMMsg) -> LogMessage:
     return result
 
 
-def encode(message: ETMMsg, old_message_id, *, names_author: bool = False) -> bytes:
+def encode(message: ETMMsg, old_message_id: OldMsgID | None, *, names_author: bool = False) -> bytes:
     saved = snapshot(message)
     if names_author:
         saved.author.name, saved.author.alias = message.author.name, message.author.alias
     return b"\x02" + pickle.dumps((saved, old_message_id), protocol=5)
 
 
-def decode(payload: bytes):
+def decode(payload: bytes) -> tuple[ETMMsg, OldMsgID | None]:
     if payload[:1] != b"\x02":
         raise ValueError("Queued database log context has an unknown version.")
     # BytesIO avoids slicing a potentially large historical context just to
@@ -132,12 +147,12 @@ def decode(payload: bytes):
 AGGREGATION_VERSION = b"\x03"
 
 
-def encode_aggregation(context: dict) -> bytes:
+def encode_aggregation(context: AggregationContext) -> bytes:
     """Persist a logical batch or frozen aggregate request explicitly."""
     return AGGREGATION_VERSION + pickle.dumps(context, protocol=5)
 
 
-def decode_aggregation(payload: bytes):
+def decode_aggregation(payload: bytes) -> AggregationContext | None:
     if not payload or payload[:1] != AGGREGATION_VERSION:
         return None
     with io.BytesIO(payload) as stream:
@@ -145,4 +160,4 @@ def decode_aggregation(payload: bytes):
         value = LogUnpickler(stream).load()
     if not isinstance(value, dict) or value.get("format_version") != 1:
         raise ValueError("Unsupported queued aggregation context.")
-    return value
+    return cast(AggregationContext, value)  # written by encode_aggregation

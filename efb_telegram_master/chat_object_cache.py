@@ -1,6 +1,6 @@
 import logging
 from contextlib import suppress
-from typing import TYPE_CHECKING, Optional, Dict, Tuple, Iterator, overload, cast, MutableSequence, Collection, TypeVar
+from typing import TYPE_CHECKING, Optional, Dict, Tuple, Iterator, overload, MutableSequence, Collection
 
 from typing_extensions import Literal
 
@@ -16,13 +16,18 @@ if TYPE_CHECKING:
 CacheKey = Tuple[ModuleID, ChatID]
 """Cache storage key: module_id, chat_id"""
 
-Name = TypeVar("Name", str, str | None)
+@overload
+def _unless_cut_short(stored: str, new: str) -> str: ...
 
 
-def _unless_cut_short(stored: str | None, new: Name) -> Name:
+@overload
+def _unless_cut_short(stored: str | None, new: str | None) -> str | None: ...
+
+
+def _unless_cut_short(stored: str | None, new: str | None) -> str | None:
     """``new``, unless it is blank or only the start of ``stored``: some channels at times report such names."""
     if new is not None and (not new.strip() or stored and stored.startswith(new)):
-        return cast(Name, stored)
+        return stored
     return new
 
 
@@ -165,7 +170,7 @@ class ChatObjectCacheManager:
             self.logger.debug("Key %s is not in cache. Do compound enrol.", key)
             return self.compound_enrol(chat)
 
-        cached = cast(ETMChatType, self.cache[key])
+        cached = self.cache[key]
         self.logger.debug("Cached object found with key %s.", key)
 
         if full_update:

@@ -36,12 +36,16 @@ class ChatDestination:
 
 
 class ChatDestinationCache:
+    # Set only when enabled; every method looks at that first.
+    weak: 'WeakValueDictionary[str, ChatDestination]'  # pyrefly: ignore[possibly-uninitialized-attribute]
+    strong: Deque[ChatDestination]  # pyrefly: ignore[possibly-uninitialized-attribute]
+
     def __init__(self, mode: str, size: int = CHAT_DEST_CACHE_SIZE) -> None:
         self.enabled = mode in ('enabled', 'warn')
         if self.enabled:
             # noinspection PyUnresolvedReferences
-            self.weak: 'WeakValueDictionary[str, ChatDestination]' = WeakValueDictionary()
-            self.strong: Deque[ChatDestination] = deque(maxlen=size)
+            self.weak = WeakValueDictionary()
+            self.strong = deque(maxlen=size)
 
     def get(self, key: str) -> Optional[EFBChannelChatIDStr]:
         if not self.enabled:
