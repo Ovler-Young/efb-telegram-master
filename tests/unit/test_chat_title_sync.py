@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from ehforwarderbot import Message, MsgType
 from ehforwarderbot.chat import GroupChat
 from ehforwarderbot.exceptions import EFBChatNotFound
 from PIL import Image
@@ -11,6 +12,7 @@ from telegram import Update
 from telegram.error import BadRequest
 
 from efb_telegram_master import utils
+from efb_telegram_master.message import ETMMsg
 from efb_telegram_master.utils import TelegramChatID, TelegramTopicID
 
 FULL = "北京化工大学2023迎新交流大群"
@@ -151,10 +153,10 @@ def png(colour, image_format="PNG"):
     return out.getvalue()
 
 
-def check_photo(channel, slave, chat, colour, image_format="PNG"):
+def check_photo(channel, slave, chat, colour, image_format="PNG", with_message=True):
     channel.chat_binding._photo_checked_at.clear()  # all a restart, or a day, leaves to do
     with patch.object(slave, "get_chat_picture", side_effect=lambda _: io.BytesIO(png(colour, image_format))):
-        channel.chat_binding.sync_chat_photo(chat)
+        channel.chat_binding.sync_chat_photo(chat, with_message=with_message)
         join_photo_checks()
 
 
@@ -227,6 +229,20 @@ def test_topic_gets_a_pinned_picture_only_when_the_picture_changes(channel, slav
     bot.edit.assert_not_called()  # the name, and the topic's icon, are left as they are
 
 
+def test_quiet_topic_gets_its_new_picture_with_the_next_message(channel, slave, topic_bot):
+    chat, bot = topic_bot
+    check_photo(channel, slave, chat, "red")
+
+    check_photo(channel, slave, chat, "blue", with_message=False)  # the daily sweep
+    bot.send.assert_not_called()  # any new message would notify
+    with patch.object(slave, "get_chat_picture", side_effect=lambda _: io.BytesIO(png("blue"))):
+        channel.chat_binding.sync_chat_photo(chat, with_message=True)  # a message, well within a day
+        join_photo_checks()
+
+    bot.send.assert_called_once()
+    bot.pin.assert_called_once()
+
+
 def test_topic_rename_posts_a_pinned_picture_as_update_info_does(channel, slave, remote, topic_bot):
     chat, bot = topic_bot
     channel.db.set_applied(chat, applied_topic_name=f"{FORUM} {THREAD} {channel.chat_binding._topic_title(chat)}")
@@ -236,7 +252,9 @@ def test_topic_rename_posts_a_pinned_picture_as_update_info_does(channel, slave,
             patch.object(slave, "get_chat_picture", side_effect=lambda _: io.BytesIO(png("red"))):
         sync(channel, channel.chat_manager.update_chat_obj(remote("新群名")))
         join_photo_checks()
-    check_photo(channel, slave, chat, "red", "JPEG")  # the next check sees the picture the rename posted
+    bot.send.assert_not_called()  # a rename seen without a message: the post waits for one
+    check_photo(channel, slave, chat, "red", "JPEG")  # the next message, the same picture
+    check_photo(channel, slave, chat, "red")
 
     bot.edit.assert_called_once()
     assert "icon_custom_emoji_id" not in bot.edit.call_args.kwargs
@@ -547,3 +565,20 @@ def test_new_topic_is_named_with_the_name_asked_for_again(channel, slave, remote
 
     assert create.call_args.kwargs["name"] == channel.chat_binding._topic_title(chat)
     assert chat.name == FULL
+
+
+@pytest.mark.parametrize("kind,arriving", [("new", True), ("edit", False), ("rebuilt", False), ("muted", False)])
+def test_only_an_arriving_message_brings_a_topic_its_picture(channel, slave, remote, kind, arriving):
+    chat = channel.chat_manager.update_chat_obj(remote(FULL))
+    link_topic(channel, chat)
+    message = Message(chat=chat, author=chat.self, type=MsgType.Text, text="hi", uid="1", edit=kind == "edit",
+                      deliver_to=channel)
+    if kind == "rebuilt":
+        message = ETMMsg.from_efbmsg(message, channel.chat_manager)
+    with patch.object(channel.slave_messages, "is_silent", return_value=None if kind == "muted" else False), \
+            patch.object(channel.bot_manager, "edit_forum_topic"), \
+            patch.object(channel.chat_binding, "sync_chat_photo") as sync_photo:
+        channel.slave_messages.get_slave_msg_dest(message)
+        channel.chat_binding.title_sync_worker.submit(lambda: None).result(timeout=10)
+
+    assert sync_photo.call_args.kwargs == {"with_message": arriving}
