@@ -22,7 +22,8 @@ import urllib.request
 from concurrent.futures import Executor, Future
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, IO, Iterable, Mapping, Optional, Protocol, TYPE_CHECKING, final
+from types import TracebackType
+from typing import Any, Callable, IO, Iterable, Iterator, Mapping, Optional, Protocol, TYPE_CHECKING, cast, final
 from urllib.parse import unquote, urlsplit
 
 from telegram import (
@@ -34,7 +35,7 @@ from telegram.error import NetworkError, RetryAfter, TelegramError
 import httpx
 
 from .aggregation_states import (
-    AggregationContext, ContextKind, ContextState, context_state,
+    AggregationContext, AggregationKey, ContextKind, ContextState, SourceSplit, context_state,
 )
 from .delivery_states import (
     FAILED_ATTEMPTS_LIMIT, HELD_STATES, QUEUED, SENT_PENDING, Event, HoldKind, RowState, backing_off_sql,
@@ -43,6 +44,10 @@ from .delivery_states import (
 from .transfer_timeout import media_size, transfer_timeout
 
 if TYPE_CHECKING:
+    import psycopg2.extensions
+    from _typeshed import SupportsRead
+    from telegram._utils.types import FileInput
+
     from .aggregate import SourceMember
 
 
@@ -134,8 +139,9 @@ RICH_MEDIA_LIMIT = 50
 class InputMediaVoiceNote(InputMediaAudio):
     """A voice in the text of a message, which python-telegram-bot has no class for."""
 
-    def __init__(self, media):
-        super().__init__(media)
+    def __init__(self, media: object) -> None:
+        # PTB keeps what it does not know as it is, such as the queue's stored file, which live aggregation passes.
+        super().__init__(cast("FileInput | Audio", media))
         object.__setattr__(self, "type", "voice_note")
 
 
@@ -174,7 +180,9 @@ def queued_thread_id(
     if value is None and log_context and log_context[:1] == b"\x03":
         from .queued_log import decode_aggregation
         try:
-            key = decode_aggregation(log_context)["key"]
+            context = decode_aggregation(log_context)
+            assert context is not None  # the marker byte says it is one
+            key = context["key"]
         except Exception:
             return None
         value = key[2] if len(key) > 2 else None
@@ -208,7 +216,7 @@ _NESTED_MEDIA_ARGUMENTS = {
     "edit_message_media": (0, "media"),
     "send_media_group": (1, "media"),
 }
-_NESTED_MEDIA_TYPES = {
+_NESTED_MEDIA_TYPES: dict[type[InputMedia], type[object]] = {
     InputMediaAnimation: Animation,
     InputMediaAudio: Audio,
     InputMediaDocument: Document,
@@ -220,7 +228,7 @@ _NESTED_MEDIA_TYPES = {
 _MEDIA_GROUP_TYPES = frozenset({
     InputMediaAudio, InputMediaDocument, InputMediaLivePhoto, InputMediaPhoto, InputMediaVideo,
 })
-_INPUT_MEDIA_ATTACHMENT_FIELDS = {
+_INPUT_MEDIA_ATTACHMENT_FIELDS: dict[type[InputMedia], tuple[str, ...]] = {
     InputMediaAnimation: ("thumbnail",),
     InputMediaAudio: ("thumbnail",),
     InputMediaDocument: ("thumbnail",),
@@ -253,7 +261,7 @@ class IllegalDeliveryTransitionError(QueuePersistenceError):
 class IllegalAggregationTransitionError(QueuePersistenceError):
     """An aggregation row's context does not accept the requested event; nothing was written."""
 
-    def __init__(self, row_id: int, kind: object, event: str, reason: str = ""):
+    def __init__(self, row_id: int, kind: object, event: str, reason: str = "") -> None:
         self.row_id, self.kind, self.event = row_id, kind, event
         message = f"Aggregation queue row {row_id} of kind {kind!r} does not accept {event}; the row was left unchanged."
         super().__init__(f"{message} {reason}" if reason else message)
@@ -316,8 +324,8 @@ def _fresh_exception(error: BaseException) -> BaseException:
 @dataclass(frozen=True)
 class QueueRequest:
     operation: str
-    args: tuple
-    kwargs: dict
+    args: tuple[object, ...]
+    kwargs: dict[str, object]
     log_context: Optional[bytes] = None
     cleanup_files: tuple[str, ...] = ()
     predecessor_id: Optional[int] = None
@@ -391,7 +399,7 @@ class QueuedCompletionDecision(Protocol):
 class SubmittedCall:
     row: QueuedCall
     selection: SenderSelection
-    future: Future
+    future: Future[object]
     dispatched_at: float
     closeables: tuple[object, ...] = ()
     completion_retry_at: float = 0
@@ -411,6 +419,30 @@ class _StoredMediaSnapshot:
     mimetype: Optional[str] = None
 
 
+# A queued request checked and encoded for its row: operation, args, kwargs, chat, priority, slave, required sender,
+# payload, log context and the media files stored for it.
+_Prepared = tuple[
+    str, tuple[object, ...], dict[str, object], int, int, Optional[str], Optional[str], bytes, Optional[bytes], set[str]
+]
+
+
+class _Cursor(Protocol):
+    """What the queue reads from a cursor of either backend. Rows are untyped, as in ``sqlite3``."""
+
+    @property
+    def rowcount(self) -> int:
+        ...
+
+    def fetchone(self) -> Any:
+        ...
+
+    def fetchall(self) -> list[Any]:
+        ...
+
+    def __iter__(self) -> Iterator[Any]:
+        ...
+
+
 class _PostgresqlConnection:
     """The part of ``sqlite3.Connection`` the queue uses, on one PostgreSQL session.
 
@@ -420,7 +452,7 @@ class _PostgresqlConnection:
     placeholders and contains no literal ``?`` or ``%``.
     """
 
-    def __init__(self, connection):
+    def __init__(self, connection: psycopg2.extensions.connection) -> None:
         import psycopg2
         import psycopg2.extensions
 
@@ -438,7 +470,7 @@ class _PostgresqlConnection:
     def _translate(sql: str) -> str:
         return sql.replace("%", "%%").replace("?", "%s")
 
-    def execute(self, sql: str, parameters: Iterable[object] = ()):
+    def execute(self, sql: str, parameters: Iterable[object] = ()) -> _Cursor:
         if sql == "BEGIN IMMEDIATE":
             # Writers are serialised by the queue owner; rows are locked explicitly.
             sql = "BEGIN"
@@ -450,7 +482,7 @@ class _PostgresqlConnection:
             cursor.execute(sql)
         return cursor
 
-    def executemany(self, sql: str, parameters: Iterable[Iterable[object]]):
+    def executemany(self, sql: str, parameters: Iterable[Iterable[object]]) -> _Cursor:
         cursor = self._connection.cursor()
         cursor.executemany(self._translate(sql), (tuple(values) for values in parameters))
         return cursor
@@ -469,12 +501,14 @@ class _PostgresqlConnection:
     def close(self) -> None:
         self._connection.close()
 
-    def __enter__(self):
+    def __enter__(self) -> _PostgresqlConnection:
         if not self._in_transaction():
             self._connection.cursor().execute("BEGIN")
         return self
 
-    def __exit__(self, exc_type, _exc, _traceback) -> None:
+    def __exit__(
+        self, exc_type: type[BaseException] | None, _exc: BaseException | None, _traceback: TracebackType | None,
+    ) -> None:
         if exc_type is None:
             self.commit()
         else:
@@ -485,12 +519,12 @@ _QueueConnection = sqlite3.Connection | _PostgresqlConnection
 
 
 class _NamedMediaFile(io.BufferedReader):
-    def __init__(self, raw, filename: Optional[str]):
+    def __init__(self, raw: io.FileIO, filename: Optional[str]) -> None:
         super().__init__(raw)
         self._filename = filename
 
     @property
-    def name(self):
+    def name(self) -> str:
         if self._filename is None:
             raise AttributeError("Unnamed media stream")
         return self._filename
@@ -513,7 +547,7 @@ class QueueAdapter(Protocol):
         ...
 
     def execute_queued_call(
-        self, row: QueuedCall, args: tuple, kwargs: dict, selection: SenderSelection
+        self, row: QueuedCall, args: tuple[object, ...], kwargs: dict[str, object], selection: SenderSelection
     ) -> object:
         ...
 
@@ -717,7 +751,7 @@ class OutboundQueue:
     MAX_INSPECT_BYTES = 1024 * 1024
 
     def __init__(self, channel_data_path: Path | str, metrics: Optional[QueueMetrics] = None,
-                 transfer_min_mbps: Optional[float] = None, database: Mapping | None = None):
+                 transfer_min_mbps: Optional[float] = None, database: Mapping[str, object] | None = None) -> None:
         """``database`` is ETM's ``database`` setting; the queue uses the same backend."""
         backend = (database or {}).get("type", "sqlite")
         if backend not in ("sqlite", "postgresql"):
@@ -732,9 +766,9 @@ class OutboundQueue:
         self._connection: _QueueConnection | None = None
         self._ownership_file: Optional[IO[bytes]] = None
         self.metrics = metrics
-        self.waiters: dict[int, Future] = {}
+        self.waiters: dict[int, Future[object]] = {}
         # What Telegram refused of each queued text with files in it, so that a retry does not ask again.
-        self.rich_media_refusals: dict[int, dict[tuple, str]] = {}
+        self.rich_media_refusals: dict[int, dict[tuple[object, ...], str]] = {}
         # How often each row was put off because Telegram refused a picture in it.
         self.refused_picture_retries: dict[int, int] = {}
         # Rows with GIFs that Telegram asked to wait.
@@ -823,7 +857,7 @@ class OutboundQueue:
             raise
         return connection
 
-    def _open_postgresql(self, config: Mapping) -> _PostgresqlConnection:
+    def _open_postgresql(self, config: Mapping[str, object]) -> _PostgresqlConnection:
         import psycopg2
 
         from .db_runtime import postgresql_connection
@@ -940,7 +974,7 @@ class OutboundQueue:
             raise QueuePersistenceError("Outbound queue is closed.")
         return self._connection
 
-    def _insert_row(self, prepared: tuple, predecessor_id: int | None, created_at: float) -> int:
+    def _insert_row(self, prepared: _Prepared, predecessor_id: int | None, created_at: float) -> int:
         """Insert one prepared request, inside the caller's transaction, and return the id of its row."""
         operation, _args, kwargs, chat_id, priority, slave_id, required_sender, payload, log_context, _media = prepared
         thread_id = queued_thread_id(kwargs, log_context)
@@ -955,6 +989,7 @@ class OutboundQueue:
         else:
             # RETURNING needs SQLite 3.35; older supported versions report lastrowid.
             row_id = connection.execute(sql, parameters).lastrowid
+            assert row_id is not None  # the INSERT made a row
         self.mark_destination_dirty(chat_id, thread_id)
         return int(row_id)
 
@@ -998,7 +1033,7 @@ class OutboundQueue:
 
     def _store_media_stream(
         self,
-        source,
+        source: SupportsRead[bytes],
         filename: Optional[str],
         *,
         attach_name: Optional[str] = None,
@@ -1105,7 +1140,8 @@ class OutboundQueue:
             seek(0)
             source_name = getattr(value, "name", None)
             filename = Path(source_name).name if isinstance(source_name, (str, Path)) else None
-            snapshot = self._store_media_stream(value, filename or None, created_media=created_media)
+            snapshot = self._store_media_stream(
+                cast("SupportsRead[bytes]", value), filename or None, created_media=created_media)
         except Exception as error:
             raise QueueEnqueueError("Unable to serialize queued Telegram call.") from error
         finally:
@@ -1181,9 +1217,9 @@ class OutboundQueue:
         return normalized
 
     def _normalize_direct_media(
-        self, operation: str, args: tuple, kwargs: dict, cleanup_files: frozenset[str],
+        self, operation: str, args: tuple[object, ...], kwargs: dict[str, object], cleanup_files: frozenset[str],
         created_media: Optional[set[str]] = None,
-    ) -> tuple[tuple, dict]:
+    ) -> tuple[tuple[object, ...], dict[str, object]]:
         argument = _DIRECT_MEDIA_ARGUMENTS.get(operation)
         if argument is None:
             return args, kwargs
@@ -1210,9 +1246,9 @@ class OutboundQueue:
         return args, normalized_kwargs
 
     def _normalize_nested_media(
-        self, operation: str, args: tuple, kwargs: dict, cleanup_files: frozenset[str],
+        self, operation: str, args: tuple[object, ...], kwargs: dict[str, object], cleanup_files: frozenset[str],
         created_media: Optional[set[str]] = None,
-    ) -> tuple[tuple, dict]:
+    ) -> tuple[tuple[object, ...], dict[str, object]]:
         argument = _NESTED_MEDIA_ARGUMENTS.get(operation)
         if argument is None:
             return args, kwargs
@@ -1241,9 +1277,9 @@ class OutboundQueue:
         return args, normalized_kwargs
 
     def _normalize_thumbnail(
-        self, operation: str, kwargs: dict, cleanup_files: frozenset[str],
+        self, operation: str, kwargs: dict[str, object], cleanup_files: frozenset[str],
         created_media: Optional[set[str]] = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         thumbnail = kwargs.get("thumbnail")
         if operation not in _THUMBNAIL_OPERATIONS or thumbnail is None:
             return kwargs
@@ -1261,9 +1297,9 @@ class OutboundQueue:
         return normalized_kwargs
 
     def _normalize_keyword_media(
-        self, operation: str, kwargs: dict, cleanup_files: frozenset[str],
+        self, operation: str, kwargs: dict[str, object], cleanup_files: frozenset[str],
         created_media: Optional[set[str]] = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         keywords = _KEYWORD_MEDIA_ARGUMENTS.get(operation, ())
         normalized_kwargs = kwargs
         for keyword in keywords:
@@ -1280,7 +1316,7 @@ class OutboundQueue:
         return normalized_kwargs
 
     @staticmethod
-    def encode_payload(args: tuple, kwargs: dict) -> bytes:
+    def encode_payload(args: tuple[object, ...], kwargs: dict[str, object]) -> bytes:
         try:
             return b"\x02" + pickle.dumps((args, kwargs), protocol=5)
         except Exception as error:
@@ -1368,7 +1404,7 @@ class OutboundQueue:
             return None
 
     @staticmethod
-    def decode_payload_raw(payload: bytes) -> tuple[tuple, dict]:
+    def decode_payload_raw(payload: bytes) -> tuple[tuple[object, ...], dict[str, object]]:
         if not payload or payload[0] != 2:
             raise InvalidQueuedPayloadError(
                 f"Queued payload has version {payload[0] if payload else None}; only version 2 can be read."
@@ -1384,7 +1420,7 @@ class OutboundQueue:
             raise InvalidQueuedPayloadError("Queued payload has invalid arguments.")
         return args, kwargs
 
-    def decode_payload(self, payload: bytes) -> tuple[tuple, dict]:
+    def decode_payload(self, payload: bytes) -> tuple[tuple[object, ...], dict[str, object]]:
         args, kwargs = self.decode_payload_raw(payload)
         opened: list[object] = []
         try:
@@ -1585,7 +1621,9 @@ class OutboundQueue:
                 pass
 
     @staticmethod
-    def _validate_metadata(operation: str, kwargs: Mapping[str, object]) -> tuple[dict, int, Optional[str], Optional[str]]:
+    def _validate_metadata(
+        operation: str, kwargs: Mapping[str, object]
+    ) -> tuple[dict[str, object], int, Optional[str], Optional[str]]:
         if operation not in QUEUED_OPERATIONS:
             raise QueueEnqueueError(f"Unsupported queued operation: {operation}")
         telegram_kwargs = dict(kwargs)
@@ -1613,7 +1651,7 @@ class OutboundQueue:
         return telegram_kwargs, priority, slave_id, required_sender
 
     @staticmethod
-    def _destination(operation: Callable[..., object], args: tuple, kwargs: dict) -> int:
+    def _destination(operation: Callable[..., object], args: tuple[object, ...], kwargs: dict[str, object]) -> int:
         try:
             bound = inspect.signature(operation).bind(*args, **kwargs)
         except (TypeError, ValueError) as error:
@@ -1625,7 +1663,7 @@ class OutboundQueue:
             raise QueueEnqueueError("chat_id must be a non-Boolean integral value.")
         return int(chat_id)
 
-    def _prepare(self, request: QueueRequest, operation: Callable[..., object]) -> tuple[str, tuple, dict, int, int, Optional[str], Optional[str], bytes, Optional[bytes], set[str]]:
+    def _prepare(self, request: QueueRequest, operation: Callable[..., object]) -> _Prepared:
         if not isinstance(request.operation, str) or not isinstance(request.args, tuple) or not isinstance(request.kwargs, dict):
             raise QueueEnqueueError("Queue request must be (operation: str, args: tuple, kwargs: dict).")
         cleanup_files = frozenset(
@@ -1660,16 +1698,20 @@ class OutboundQueue:
             if supplement:
                 telegram_kwargs[SUPPLEMENTAL_KEY] = True
             if picture is not None:
-                picture_operation, picture_args, picture_kwargs = picture
+                picture_operation, picture_args, picture_kwargs = cast(
+                    "tuple[str, tuple[object, ...], dict[str, object]]", picture)
                 telegram_kwargs[STICKER_PICTURE_KEY] = (picture_operation, *self._normalize_direct_media(
                     picture_operation, picture_args, picture_kwargs, cleanup_files, created_media))
             if rich_media is not None:
+                rich_media = cast("list[InputMedia]", rich_media)
                 if (request.operation not in {"send_message", "edit_message_text"} or len(rich_media) > RICH_MEDIA_LIMIT
                         or not all(type(item) in RICH_MEDIA_TAGS for item in rich_media)):
                     raise QueueEnqueueError("Unsupported files in the text of a queued Telegram call.")
                 telegram_kwargs[RICH_MEDIA_KEY] = [
                     self._normalize_input_media(
-                        type(item)(item.media, **video_shape(item)), cleanup_files, created_media)
+                        # A fresh copy with only the file and its shape: each kind takes the file first.
+                        cast("Callable[..., InputMedia]", type(item))(item.media, **video_shape(item)),
+                        cleanup_files, created_media)
                     for item in rich_media]
             payload = self.encode_payload(telegram_args, telegram_kwargs)
             if request.log_context is not None and not isinstance(request.log_context, bytes):
@@ -1693,8 +1735,8 @@ class OutboundQueue:
 
     def enqueue_many(
         self, requests: Iterable[QueueRequest], operation_resolver: Callable[[str], Callable[..., object]],
-        *, history_keys: Iterable[str] = (), logical_split: Optional[dict] = None,
-    ) -> tuple[int, Future]:
+        *, history_keys: Iterable[str] = (), logical_split: Optional[SourceSplit] = None,
+    ) -> tuple[int, Future[object]]:
         request_list = list(requests)
         if not request_list and not (logical_split and logical_split.get("after")):
             raise QueueEnqueueError("Queued request sequence cannot be empty.")
@@ -1719,6 +1761,9 @@ class OutboundQueue:
                 for item in prepared:
                     self._cleanup_created_media(item[9])
                 raise QueueEnqueueError("Queued request sequence must share chat_id and priority.")
+            original: Any = None  # the row of the batch that is split
+            before: Optional[AggregationContext] = None
+            predecessor: Optional[int] = None
             try:
                 self.connection.execute("BEGIN")
                 if logical_split:
@@ -1769,11 +1814,12 @@ class OutboundQueue:
                 for operation, _args, _kwargs, _chat_id, priority, _slave_id, _required_sender, _payload, _log_context, _created_media in prepared:
                     self.observe_metrics(lambda metrics: metrics.record_enqueued(priority, operation))
             if logical_split and not before:
+                assert original is not None  # read in the transaction above
                 self._observe_removed(original[2], original[3], original[4], "replaced")
                 self.fail_waiter(logical_split["row_id"], QueueError(
                     f"Queue row {logical_split['row_id']} was replaced by its split before it was sent."))
             self.refresh_depth()
-            waiter: Future = Future()
+            waiter: Future[object] = Future()
             self.waiters[identifiers[0]] = waiter
             return identifiers[0], waiter
 
@@ -1852,9 +1898,10 @@ class OutboundQueue:
                 logging.getLogger(__name__).warning("Queue row %s does not say which message it is: %s", row_id, error)
         return sources
 
-    def _record_source_cancellation(self, key: tuple, member: SourceMember) -> None:
+    def _record_source_cancellation(self, key: AggregationKey, member: SourceMember) -> None:
         from .queued_log import encode_aggregation
-        context = encode_aggregation(dict(format_version=1, kind=ContextKind.CANCELLATION, key=tuple(key), member=member))
+        context = encode_aggregation(AggregationContext(
+            format_version=1, kind=ContextKind.CANCELLATION, key=tuple(key), member=member))
         self.connection.execute(
             "INSERT INTO source_cancellations (origin_uid, source_id, source_revision, log_context) "
             "VALUES (?, ?, ?, ?) ON CONFLICT (origin_uid, source_id) DO UPDATE SET "
@@ -1874,6 +1921,7 @@ class OutboundQueue:
             ).fetchall()
             for row_id, payload in rows:
                 context = decode_aggregation(payload)
+                assert context is not None  # the query selects aggregation contexts
                 key = context.get("key")
                 if not key or int(key[1]) != chat_id or key[2] != topic:
                     continue
@@ -1898,6 +1946,7 @@ class OutboundQueue:
             for row in self.aggregation_rows():
                 assert row.log_context is not None
                 context = decode_aggregation(row.log_context)
+                assert context is not None  # aggregation_rows() selects aggregation contexts
                 if context.get("replaces") == master_msg_id:
                     context["keep_replaced"] = True
                     if context.get("retry_context"):
@@ -1912,7 +1961,7 @@ class OutboundQueue:
                     self.delete(row_id)
             self.refresh_depth()
 
-    def batch_waiting_photo(self, row_id: int, batch: Callable[[dict], bytes | None]) -> bool:
+    def batch_waiting_photo(self, row_id: int, batch: Callable[[dict[str, object]], bytes | None]) -> bool:
         """Turn a photo that nobody tried to send yet into a batch, with the context ``batch`` makes of its request."""
         with self._lock, self.connection:
             row = self.connection.execute(
@@ -1931,21 +1980,27 @@ class OutboundQueue:
                 "WHERE id=?", (self.encode_payload((), {"chat_id": request["chat_id"], "text": ""}), context, row_id))
             return True
 
-    def replace_logical_aggregation(self, row_id: int, context: bytes, *, cancelled_member=None) -> bool:
+    def replace_logical_aggregation(
+        self, row_id: int, context: bytes, *, cancelled_member: Optional[SourceMember] = None,
+    ) -> bool:
         from .queued_log import decode_aggregation
         with self._lock, self.connection:
             self._mark_row_destinations_dirty(row_id)
             row = self.connection.execute(
                 "SELECT log_context FROM outbound_queue WHERE id=? AND " + waiting_sql(), (row_id,),
             ).fetchone()
-            if row is None or decode_aggregation(row[0]).get("kind") not in {ContextKind.LOGICAL, ContextKind.MEMBER_UPDATE}:
+            if row is None:
+                return False
+            previous = decode_aggregation(row[0])
+            assert previous is not None  # callers replace a context that they read from this row
+            if previous.get("kind") not in {ContextKind.LOGICAL, ContextKind.MEMBER_UPDATE}:
                 return False
             if cancelled_member is not None:
-                self._record_source_cancellation(tuple(decode_aggregation(row[0])["key"]), cancelled_member)
+                self._record_source_cancellation(previous["key"], cancelled_member)
             self.connection.execute("UPDATE outbound_queue SET log_context=? WHERE id=?", (context, row_id))
             return True
 
-    def materialize_aggregation(self, row_id: int, operation: str, kwargs: dict,
+    def materialize_aggregation(self, row_id: int, operation: str, kwargs: dict[str, object],
                                 context: bytes, selection: SenderSelection) -> QueuedCall:
         """Freeze the selected operation and sender before executor submission."""
         payload = self.encode_payload((), kwargs)
@@ -1964,7 +2019,9 @@ class OutboundQueue:
 
     def handoff_aggregation(self, row_id: int, parent_context: bytes,
                             update_successor: Callable[[bytes], bytes], *,
-                            requests: Iterable[QueueRequest] = (), operation_resolver=None) -> tuple[list[int], bool]:
+                            requests: Iterable[QueueRequest] = (),
+                            operation_resolver: Optional[Callable[[str], Callable[..., object]]] = None,
+                            ) -> tuple[list[int], bool]:
         """Publish the confirmed base and parent handoff in one queue transaction."""
         from .queued_log import decode_aggregation
         with self._lock:
@@ -1976,13 +2033,15 @@ class OutboundQueue:
                     # Applied already; a retry after a failed row removal changes nothing.
                     return [], False
                 self._mark_row_destinations_dirty(row_id, dependents=True)
-                identifiers = []
-                inserted = []
+                identifiers: list[int] = []
+                inserted: list[tuple[int, str]] = []
                 for request in requests:
+                    assert operation_resolver is not None  # given with the requests
                     item = self._prepare(request, operation_resolver(request.operation))
                     identifiers.append(self._insert_row(item, request.predecessor_id, time.time()))
                     inserted.append((item[4], item[0]))
                 parent = decode_aggregation(parent_context)
+                assert parent is not None  # the caller encoded an aggregation context
                 rows = self.connection.execute(
                     "SELECT id, log_context FROM outbound_queue WHERE predecessor_id=? OR predecessor_id=?",
                     (row_id, parent.get("supplement_id")),
@@ -1991,7 +2050,9 @@ class OutboundQueue:
                     self._mark_row_destinations_dirty(identifier)
                     if context and context[:1] == b"\x03":
                         updated = update_successor(context)
-                        owner = decode_aggregation(updated).get("required_sender")
+                        successor = decode_aggregation(updated)
+                        assert successor is not None  # update_successor encodes the context again
+                        owner = successor.get("required_sender")
                         self.connection.execute("UPDATE outbound_queue SET log_context=? WHERE id=?",
                                                 (updated, identifier))
                         if owner is not None:
@@ -2004,7 +2065,9 @@ class OutboundQueue:
             self.refresh_depth()
         return identifiers, True
 
-    def cancel_logical_aggregation(self, row_id: int, *, cancelled_member=None) -> Optional[int]:
+    def cancel_logical_aggregation(
+        self, row_id: int, *, cancelled_member: Optional[SourceMember] = None,
+    ) -> Optional[int]:
         """Remove an unsubmitted empty batch while retaining its predecessor barrier."""
         with self._lock:
             with self.connection:
@@ -2015,7 +2078,9 @@ class OutboundQueue:
                     raise QueuePersistenceError("The logical batch was already submitted.")
                 if cancelled_member is not None:
                     from .queued_log import decode_aggregation
-                    self._record_source_cancellation(tuple(decode_aggregation(row[1])["key"]), cancelled_member)
+                    context = decode_aggregation(row[1])
+                    assert context is not None  # only a logical batch is cancelled
+                    self._record_source_cancellation(context["key"], cancelled_member)
                 self.connection.execute("UPDATE outbound_queue SET predecessor_id=? WHERE predecessor_id=?", (row[0], row_id))
                 self.connection.execute("DELETE FROM outbound_queue WHERE id=?", (row_id,))
             self._observe_removed(row[2], row[3], row[4], "cancelled")
@@ -2023,7 +2088,7 @@ class OutboundQueue:
             self.refresh_depth()
         return row[0]
 
-    def cancel_pending_source(self, key: tuple, member: SourceMember) -> dict[int, Optional[int]]:
+    def cancel_pending_source(self, key: AggregationKey, member: SourceMember) -> dict[int, Optional[int]]:
         """Withdraw unsubmitted standalone versions and preserve successor ordering."""
         from .aggregate import member_identity
         from .queued_log import decode_aggregation
@@ -2035,6 +2100,7 @@ class OutboundQueue:
             matching = []
             for row in rows:
                 context = decode_aggregation(row[1])
+                assert context is not None  # the query selects aggregation contexts
                 if (tuple(context["key"]) == tuple(key)
                         and context["kind"] in {ContextKind.SOURCE, ContextKind.REDIRECT}
                         and member_identity(context["member"]) == member_identity(member)):
@@ -2501,7 +2567,7 @@ class OutboundQueue:
                    telegram_error_text(error))
 
     @classmethod
-    def edited_message_id(cls, operation: str, payload) -> int | None:
+    def edited_message_id(cls, operation: str, payload: bytes | memoryview) -> int | None:
         try:
             args, kwargs = cls.decode_payload_raw(bytes(payload))
         except InvalidQueuedPayloadError:
@@ -2514,7 +2580,7 @@ class OutboundQueue:
         return message_id if isinstance(message_id, int) else None
 
     @classmethod
-    def carries_rich_media(cls, payload) -> bool:
+    def carries_rich_media(cls, payload: bytes | memoryview) -> bool:
         """Whether the call has files in its text; an edit that has may be the only copy of a picture."""
         try:
             return RICH_MEDIA_KEY in cls.decode_payload_raw(bytes(payload))[1]
@@ -2522,7 +2588,7 @@ class OutboundQueue:
             return False
 
     @classmethod
-    def carries_gif(cls, operation: str, payload) -> bool:
+    def carries_gif(cls, operation: str, payload: bytes | memoryview) -> bool:
         """Whether the call uploads a GIF, alone or in a message. One sent by its file ID does not count for the limit."""
         if operation == "send_animation":
             return True
@@ -2531,7 +2597,7 @@ class OutboundQueue:
         except InvalidQueuedPayloadError:
             return False
         return any(isinstance(item, InputMediaAnimation) and not isinstance(item.media, str)
-                   for item in (*args, kwargs.get("media"), *kwargs.get(RICH_MEDIA_KEY, ())))
+                   for item in (*args, kwargs.get("media"), *cast("Iterable[object]", kwargs.get(RICH_MEDIA_KEY, ()))))
 
     def earlier_try_unconfirmed(self, row_id: int) -> bool:
         """Whether Telegram did not confirm an earlier try of this row."""
@@ -2766,7 +2832,7 @@ class OutboundQueue:
         with self._lock:
             row = self.load_queued(row_id)
             args, kwargs = self.decode_payload_raw(row.payload)
-            replay = dict(kwargs[HISTORY_REPLAY_KEY])
+            replay = dict(cast("dict[str, object]", kwargs[HISTORY_REPLAY_KEY]))
             if operation is None:
                 replay.pop("attempted_fallback", None)
             else:
@@ -2774,7 +2840,7 @@ class OutboundQueue:
             kwargs[HISTORY_REPLAY_KEY] = replay
             self.retarget(row_id, row.telegram_chat_id, args, kwargs)
 
-    def retarget(self, row_id: int, new_chat_id: int, args: tuple, kwargs: dict) -> None:
+    def retarget(self, row_id: int, new_chat_id: int, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
         """Persist queued arguments and destination without changing durable media references."""
         with self._lock:
             try:
@@ -2992,7 +3058,7 @@ class OutboundQueueScheduler:
     # In a chat that is always busy, one low row goes ahead of the others this often.
     LOW_PATIENCE_SECONDS = 60.0
 
-    def __init__(self, queue: OutboundQueue, adapter: QueueAdapter, executor: Executor, worker_count: int):
+    def __init__(self, queue: OutboundQueue, adapter: QueueAdapter, executor: Executor, worker_count: int) -> None:
         self.queue = queue
         self.adapter = adapter
         self.executor = executor
@@ -3007,7 +3073,7 @@ class OutboundQueueScheduler:
         self.in_flight: dict[int, SubmittedCall] = {}
         # One in-flight call per Telegram topic. Topics of the same group keep
         # their own order but must not block each other. A low row blocks nothing.
-        self.in_flight_destinations: set[tuple] = set()
+        self.in_flight_destinations: set[tuple[int | None, ...]] = set()
         self.quarantined_rows: dict[int, str] = {}
         self._row_not_before: dict[int, float] = {}
         # When the last low row of each chat was sent, in Unix time.
@@ -3016,7 +3082,7 @@ class OutboundQueueScheduler:
         self._reconciliation_not_before = 0.0
         # Rows whose receipt their aggregation kind cannot take; reported once each.
         self._illegal_receipt_rows: set[int] = set()
-        self._head_rows: dict[tuple[int, Optional[int]], QueuedCall] = {}
+        self._head_rows: dict[tuple[int | None, ...], QueuedCall] = {}
         # Rows that need a predecessor which keeps failing on Telegram first. They
         # are left out of head election until it stops failing, so the rest of
         # their destination is sent meanwhile.
@@ -3101,7 +3167,7 @@ class OutboundQueueScheduler:
                 self.queue.mark_destination_dirty(chat_id, thread_id)
 
     @staticmethod
-    def _destination_key(row: QueuedCall) -> tuple:
+    def _destination_key(row: QueuedCall) -> tuple[int | None, ...]:
         """Serialization unit: one Telegram topic, not one whole group. A low row is one by itself."""
         return (row.telegram_chat_id, row.thread_id, *((row.id,) if row.priority < 0 else ()))
 
@@ -3205,11 +3271,11 @@ class OutboundQueueScheduler:
     def _schedule_retry(self, retry_at: float) -> None:
         self.next_deadline = min(self.next_deadline, retry_at) if self.next_deadline else retry_at
 
-    def _wake_on_future_completion(self, _future: Future) -> None:
+    def _wake_on_future_completion(self, _future: Future[object]) -> None:
         self.wake_event.set()
 
     def _close_payload_on_future_completion(
-        self, _future: Future, *, closeables: tuple[object, ...]
+        self, _future: Future[object], *, closeables: tuple[object, ...]
     ) -> None:
         self.queue.close_payload_resources(closeables)
 

@@ -507,6 +507,7 @@ class Metrics:
             if network_io_counters is not None:
                 try:
                     network_counters = network_io_counters()
+                    assert network_counters is not None  # psutil's None without interfaces is reported as no metric
                     network_receive = CounterMetricFamily(
                         f"{self.namespace}_host_network_receive_bytes_total",
                         "Cumulative network bytes received by the host.",
@@ -645,7 +646,7 @@ def start_metrics_server(host: str, port: int, registry: CollectorRegistry) -> M
     from wsgiref.simple_server import WSGIRequestHandler, make_server
 
     class QuietHandler(WSGIRequestHandler):
-        def log_message(self, *_args: object) -> None:
+        def log_message(self, format: str, *args: object) -> None:
             return
 
     server = make_server(host, port, make_wsgi_app(registry), handler_class=QuietHandler)

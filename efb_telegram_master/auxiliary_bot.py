@@ -14,6 +14,7 @@ from .ptb_compat import build_request
 
 if TYPE_CHECKING:
     from .bot_manager import AsyncTelegramRuntime, SyncBotFacade
+    from .etm_metrics import Metrics
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +50,10 @@ class AuxiliaryBot:
     MEMBERSHIP_TTL_NOT_MEMBER = 300.0   # 5 min for non-member (re-check sooner)
 
     def __init__(self, token: str, *,
-                 request_kwargs: Optional[dict] = None,
+                 request_kwargs: Optional[Dict[str, object]] = None,
                  base_url: Optional[str] = None,
                  base_file_url: Optional[str] = None,
-                 local_mode: bool = False):
+                 local_mode: bool = False) -> None:
         self._token = token
         self._request_kwargs = dict(request_kwargs or {})
         self._base_kwargs: Dict[str, Any] = {}
@@ -63,7 +64,7 @@ class AuxiliaryBot:
         self._local_mode = local_mode
 
         self.async_bot: telegram.Bot = self._create_bot()
-        self.bot: telegram.Bot | 'SyncBotFacade' = self.async_bot
+        self.bot: 'telegram.Bot | SyncBotFacade' = self.async_bot
 
         # Identity (populated by initialize())
         self.bot_id: int = 0
@@ -80,7 +81,7 @@ class AuxiliaryBot:
         self._membership_lock = threading.Lock()
         self._pending_probes: set[int] = set()
         self._membership_generation: Dict[int, int] = {}
-        self._metrics = None
+        self._metrics: Optional['Metrics'] = None
         self._membership_changed_callback: Optional[Callable[['AuxiliaryBot', int, bool], None]] = None
 
     def _create_bot(self) -> telegram.Bot:
@@ -134,7 +135,7 @@ class AuxiliaryBot:
             "unknown_probe_pending": pending_count,
         }
 
-    def bind_metrics(self, metrics) -> None:
+    def bind_metrics(self, metrics: 'Metrics') -> None:
         self._metrics = metrics
 
     def _record_membership_probe(self, outcome: str) -> None:

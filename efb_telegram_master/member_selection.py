@@ -21,7 +21,7 @@ from .selection_session import (
     is_owner,
 )
 from . import utils
-from .utils import EFBChannelChatIDStr
+from .utils import EFBChannelChatIDStr, TelegramChatID, TgChatMsgIDStr
 
 if TYPE_CHECKING:
     from . import TelegramChannel
@@ -42,7 +42,7 @@ def _whole_messages(children: list[SourceMember]) -> dict[object, list[SourceMem
 
 def current_source_route(channel: 'TelegramChannel', origin: str) -> Tuple[int, Optional[str]]:
     """Read the current source association without creating a topic."""
-    associations = channel.db.get_chat_assoc(slave_uid=origin)
+    associations = channel.db.get_chat_assoc(slave_uid=EFBChannelChatIDStr(origin))
     forum = None
     if channel.topic_group:
         module_id, chat_id, _ = utils.chat_id_str_to_id(EFBChannelChatIDStr(origin))
@@ -52,7 +52,8 @@ def current_source_route(channel: 'TelegramChannel', origin: str) -> Tuple[int, 
                                       utils.chat_type_of(chat) if chat else None, channel.db)
     target = int(utils.chat_id_str_to_id(associations[0])[1]) if associations else int(
         forum or channel.config['admins'][0])
-    topic = channel.db.get_topic_thread_id(slave_uid=origin, topic_chat_id=target) if forum else None
+    topic = channel.db.get_topic_thread_id(
+        slave_uid=EFBChannelChatIDStr(origin), topic_chat_id=TelegramChatID(target)) if forum else None
     return target, str(topic) if topic is not None else None
 
 
@@ -219,7 +220,7 @@ class SourceMemberSelector:
                 return self.processor.bot.answer_callback_query(query.id, text=self.processor._(
                     'This selection has expired or belongs to another user. Please retry the reply or /rm.'))
             token, action, argument = parts[1:]
-            target = self.processor.db.get_msg_log(master_msg_id=session.target_id)
+            target = self.processor.db.get_msg_log(master_msg_id=TgChatMsgIDStr(session.target_id))
             if target is None or not target.aggregate or not argument.isdecimal():
                 return self.processor.bot.answer_callback_query(query.id, text=self.processor._(
                     'This selection has expired. Please retry the reply or /rm.'))
