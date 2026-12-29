@@ -273,4 +273,4 @@ class ShopStickerPacks:
                 else:
                     missing[ids[0]] = f"Telegram refused it: {error}"
                     del stickers[ids[0]]
-        return bot, name
+        return bot, name  # pyrefly: ignore[unbound-name]  # calls starts with one batch

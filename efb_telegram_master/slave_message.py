@@ -63,7 +63,7 @@ from .utils import TelegramChatID, TelegramTopicID, TelegramMessageID, OldMsgID,
 if TYPE_CHECKING:
     from . import TelegramChannel
     from .bot_manager import SentMessage, TelegramBotManager
-    from .db import DatabaseManager
+    from .db import DatabaseManager, MsgLog
     from .live_aggregate import LiveTextAggregation
 
 
@@ -196,7 +196,7 @@ class SlaveMessageProcessor(LocaleMixin):
         of them can have the same text.
         Outside private chats, a shop sticker is known by its ID: it can come as a picture first and as its name later.
         """
-        def content(msg_type: str, text: str | None, attributes: MessageAttribute | None) -> tuple:
+        def content(msg_type: str, text: str | None, attributes: MessageAttribute | None) -> tuple[str, str, object]:
             return msg_type, text or "", getattr(attributes, "url", None)
 
         own_part = ((message_part(msg) or self._run_time(msg) is not None)
@@ -207,13 +207,14 @@ class SlaveMessageProcessor(LocaleMixin):
         oldest = (datetime.datetime.min if sent_time is None
                   else datetime.datetime.fromtimestamp(sent_time) - self.REUSED_ID_AGE)
 
-        def in_container(row) -> bool:
+        def in_container(row: 'MsgLog') -> bool:
+            assert row.aggregate is not None  # asked for only rows that have one
             return any(
                 member_identity(child) == key and child["received_time"] >= oldest and (not own_part or (
                     member_message(child).text == msg.text and child.get("digest") == digest))
                 for child in row.aggregate["children"])
 
-        def source_type(row) -> str:
+        def source_type(row: 'MsgLog') -> str:
             # A text sent as a video sticker is logged as an animation. A picture sent as one never has a text.
             return MsgType.Text.name if row.media_type == TGMsgType.VideoSticker.value and row.text else row.msg_type
 
@@ -268,7 +269,7 @@ class SlaveMessageProcessor(LocaleMixin):
         return is_forum
 
     @staticmethod
-    def _get_edit_kwargs(msg: Message):
+    def _get_edit_kwargs(msg: Message) -> dict[str, object]:
         """Forward sender bot metadata so edit wrappers reserve the matching quota."""
         _sender_bot_id = (msg.vendor_specific or {}).get('_sender_bot_id')
         if _sender_bot_id:
@@ -302,8 +303,9 @@ class SlaveMessageProcessor(LocaleMixin):
             # An earlier try did it. This answer does not tell the ID of the file.
             file = SimpleNamespace(file_id=None, file_unique_id=None, file_size=None, mime_type=None)
             shown: dict[str, Any] = {media.type: [file] if media.type == "photo" else file}
-            return SendReceipt(telegram.Message(message_id, datetime.datetime.now(datetime.timezone.utc),
-                                                telegram.Chat(chat_id, "supergroup"), **shown), sender)
+            return cast("SentMessage", SendReceipt(telegram.Message(
+                message_id, datetime.datetime.now(datetime.timezone.utc), telegram.Chat(chat_id, "supergroup"),
+                **shown), sender))
         except Exception as e:
             raise PictureFillError(f"The picture is not in message {chat_id}.{message_id} yet: {e!r}") from e
 
@@ -518,7 +520,9 @@ class SlaveMessageProcessor(LocaleMixin):
                             topic_chat_id=tg_dest,
                             message_thread_id=thread_id,
                         )
-                elif e.message != "Chat not found" or slave_origin_uid not in self._missing_chat_logged:
+                elif (e.message != "Chat not found"
+                      # Set before anything that can raise BadRequest.
+                      or slave_origin_uid not in self._missing_chat_logged):  # pyrefly: ignore[unbound-name]
                     if e.message == "Chat not found":
                         self._missing_chat_logged.add(slave_origin_uid)
                     # No tg_dest yet: looking up the linked chat, or else the topic group, failed.
@@ -561,7 +565,8 @@ class SlaveMessageProcessor(LocaleMixin):
             member["sent_time"] = sent_time
         return member
 
-    def _part_member(self, msg: Message, msg_template: str, **saved) -> SourceMember:
+    def _part_member(self, msg: Message, msg_template: str, *, source_time: datetime.datetime | None,
+                     source_revision: int, received_time: datetime.datetime | None = None) -> SourceMember:
         """The source member for a part, with its file stored for the queue."""
         source = ETMMsg.from_efbmsg(msg, self.chat_manager)
         media = None
@@ -572,7 +577,8 @@ class SlaveMessageProcessor(LocaleMixin):
                 source.type, source.text = MsgType.Text, too_large
             else:
                 media = self._store_part_file(msg)
-        member = make_source_member(source, display_prefix=msg_template.removesuffix(":"), **saved)
+        member = make_source_member(source, display_prefix=msg_template.removesuffix(":"), source_time=source_time,
+                                    source_revision=source_revision, received_time=received_time)
         if media:
             member["media"], member["digest"] = media, self._file_digest(msg)
         return member
@@ -798,8 +804,8 @@ class SlaveMessageProcessor(LocaleMixin):
             with aggregation.source_delivery(key, member,
                     old_container_id=log.master_msg_id if log and log.aggregate else None,
                     old_message_id=canonical_old_id, predecessor=predecessor):
-                self.dispatch_message(msg, msg_template, old_id, key[1],
-                                      int(key[2]) if key[2] is not None else None, silent)
+                self.dispatch_message(msg, msg_template, old_id, TelegramChatID(key[1]),
+                                      TelegramTopicID(int(key[2])) if key[2] is not None else None, silent)
             return True
 
     def dispatch_message(self, msg: Message, msg_template: str,
@@ -1074,7 +1080,8 @@ class SlaveMessageProcessor(LocaleMixin):
             utils.chat_id_to_str(chat=msg.chat), tg_dest, quote.body,
             datetime.datetime.now() - self.QUOTE_LOOKUP_WINDOW)
         if len(candidates) > 1 and quote.sender:
-            members = {utils.chat_id_to_str(chat=member): member for member in getattr(msg.chat, "members", [])}
+            members: dict[str, ChatMember] = {
+                utils.chat_id_to_str(chat=member): member for member in getattr(msg.chat, "members", [])}
             candidates = [candidate for candidate in candidates
                           if quote.sender in self._quote_author_names(candidate, members)]
         if len(candidates) != 1:
@@ -1088,12 +1095,13 @@ class SlaveMessageProcessor(LocaleMixin):
             return None
 
     @staticmethod
-    def _quote_author_names(candidate: tuple, members: dict) -> set:
+    def _quote_author_names(candidate: tuple[str, str, str | None, str | None],
+                            members: dict[str, ChatMember]) -> set[str]:
         """Names the author of a quoted message can be shown under."""
         _origin_uid, _source_id, author_uid, author_name = candidate
         if author_name is not None:
             return {author_name}
-        member = members.get(author_uid)
+        member = members.get(author_uid or "")
         if member is None:
             return set()
         return {name for name in (member.name, member.alias, member.long_name) if name}
@@ -1148,7 +1156,7 @@ class SlaveMessageProcessor(LocaleMixin):
                           old_msg_id: Optional[OldMsgID] = None,
                           *,
                           mode: Optional[str] = None,
-                          on_complete: object = _NO_DB_CALLBACK) -> dict:
+                          on_complete: object = _NO_DB_CALLBACK) -> dict[str, object]:
         if mode is not None:
             send_mode = mode
         else:
@@ -1615,7 +1623,9 @@ class SlaveMessageProcessor(LocaleMixin):
         """
         # A long name would push the date out of a shared button.
         headers = (msg_template.header, msg_template.timestamp) if isinstance(msg_template, DatedHeader) else (msg_template,)
-        description = [[InlineKeyboardButton(str(header), callback_data="void")] for header in headers if header]
+        description = [[InlineKeyboardButton(
+            # A str subclass must become a plain str.
+            str(header), callback_data="void")] for header in headers if header]  # pyrefly: ignore[unnecessary-type-conversion]
         if msg.text and qq_sticker.STICKER_KEY not in (msg.vendor_specific or {}):
             description.append([InlineKeyboardButton(msg.text, callback_data="void")])
         if reactions:
@@ -1750,11 +1760,13 @@ class SlaveMessageProcessor(LocaleMixin):
             if not old_msg_id:
                 assert msg.file is not None
                 import pydub
+                import pydub.exceptions
 
                 with tempfile.NamedTemporaryFile(suffix=".ogg", dir=utils.ExperimentalFlagsManager.get_temp_dir(self.channel)) as f:
                     try:
-                        pydub.AudioSegment.from_file(msg.file).export(f.name, format="ogg", codec="libopus",
-                                                                      parameters=['-vbr', 'on'])
+                        # A generator only comes from slicing with a step, which from_file does not do.
+                        audio = cast(pydub.AudioSegment, pydub.AudioSegment.from_file(msg.file))
+                        audio.export(f.name, format="ogg", codec="libopus", parameters=['-vbr', 'on'])
                         processed_path = self.process_file_obj(f, f.name, msg.filename)
                         tg_msg = self.bot.send_voice(tg_dest, processed_path, prefix=msg_template, suffix=reactions,
                                                      caption=text, parse_mode="HTML",
@@ -1971,6 +1983,7 @@ class SlaveMessageProcessor(LocaleMixin):
                     for row in aggregation.queue.aggregation_rows():
                         from .queued_log import decode_aggregation
                         saved = decode_aggregation(row.log_context)
+                        assert saved is not None  # aggregation_rows() reads only aggregation rows.
                         members = saved.get("members", []) + saved.get("updates", [])
                         if saved.get("member"):
                             members.append(saved["member"])
@@ -2061,7 +2074,7 @@ class SlaveMessageProcessor(LocaleMixin):
         return result
 
     @staticmethod
-    def _reaction_target_message_id(old_msg: ETMMsg, old_msg_db) -> utils.TgChatMsgIDStr:
+    def _reaction_target_message_id(old_msg: ETMMsg, old_msg_db: 'MsgLog') -> str:
         """Choose which Telegram message should surface a reaction update.
 
         Most slave-originated text/link messages should edit the primary
@@ -2074,7 +2087,7 @@ class SlaveMessageProcessor(LocaleMixin):
             if old_msg.deliver_to and old_msg.deliver_to.channel_id == old_msg.chat.module_id:
                 return old_msg_db.master_msg_id_alt
         if old_msg.type in (MsgType.Text, MsgType.Link):
-            return old_msg_db.master_msg_id or old_msg_db.master_msg_id_alt
+            return cast(str, old_msg_db.master_msg_id or old_msg_db.master_msg_id_alt)  # the primary key is set
         return old_msg_db.master_msg_id_alt or old_msg_db.master_msg_id
 
     @staticmethod
@@ -2141,7 +2154,7 @@ class SlaveMessageProcessor(LocaleMixin):
             return
 
         effective_msg = self._reaction_target_message_id(old_msg, old_msg_db)
-        chat_id, msg_id = utils.message_id_str_to_id(effective_msg)
+        chat_id, msg_id = utils.message_id_str_to_id(utils.TgChatMsgIDStr(effective_msg))
 
         telegram_origin = bool(
             old_msg.deliver_to and old_msg.deliver_to.channel_id == old_msg.chat.module_id

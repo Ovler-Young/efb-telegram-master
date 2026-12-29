@@ -108,10 +108,10 @@ class CustomEmojiConfig:
 
     @classmethod
     def from_channel_config(cls, config: Mapping[str, Any]) -> 'CustomEmojiConfig':
-        section = config.get("user_emoji")
+        section: Any = config.get("user_emoji")
         present = isinstance(section, Mapping)
         if not isinstance(section, Mapping):
-            section = {}
+            section = dict[str, object]()
         name = section.get("sticker_set_name", DEFAULT_STICKER_SET_NAME)
         if not isinstance(name, str) or not name:
             name = DEFAULT_STICKER_SET_NAME
@@ -199,7 +199,7 @@ class CustomEmojiStore:
         rows = self._db.read_custom_emoji_rows()
         user_rows = rows.get(USER_EMOJI_TABLE, [])
         topic_rows = rows.get(TOPIC_ICON_TABLE, [])
-        counts: dict[str, Counter] = {USER_EMOJI_TABLE: Counter(), TOPIC_ICON_TABLE: Counter()}
+        counts: dict[str, Counter[str]] = {USER_EMOJI_TABLE: Counter(), TOPIC_ICON_TABLE: Counter()}
         # uid -> (rank, -timestamp, saved emoji); the smallest rank and newest row win.
         best: dict[str, tuple[int, float, SavedEmoji]] = {}
         set_names: set[str] = set()
