@@ -31,7 +31,7 @@ from .outbound import (
     QueueRequest, SchedulerStoppedError, _StoredMediaSnapshot, check_receipt,
 )
 from .queued_log import decode_aggregation, encode, encode_aggregation
-from .utils import removal_edit
+from .utils import TgChatMsgIDStr, removal_edit
 
 if TYPE_CHECKING:
     import telegram
@@ -631,7 +631,8 @@ class LiveTextAggregation:
                         row.id, context["kind"], "materialize",
                         "Deferred source update requires its confirmed container.")
                 context["container_id"] = resolved[0].master_msg_id
-            log = self.manager.channel.db.get_msg_log(master_msg_id=context["container_id"], include_managed_alt=True)
+            log = self.manager.channel.db.get_msg_log(
+                master_msg_id=TgChatMsgIDStr(context["container_id"]), include_managed_alt=True)
             assert log is not None
             # A photo that the new message went out without shows its change itself.
             saved = log.aggregate or self._photo_aggregate({**context["updates"][0], "source_revision": 0}, log)
@@ -665,7 +666,8 @@ class LiveTextAggregation:
             base = context.get("base")
             if base:
                 # An update confirmed after this batch was queued is the state to build on.
-                log = self.manager.channel.db.get_msg_log(master_msg_id=f"{context['key'][1]}.{base['message_id']}")
+                log = self.manager.channel.db.get_msg_log(
+                    master_msg_id=TgChatMsgIDStr(f"{context['key'][1]}.{base['message_id']}"))
                 if log and log.aggregate and log.aggregate["revision"] > base["aggregate"]["revision"]:
                     base = AggregateBase({**base, "aggregate": log.aggregate})
             elif context.get("lead") and not context.get("incoming_boundary"):
@@ -735,12 +737,14 @@ class LiveTextAggregation:
         Telegram cannot add a picture to a photo. None if the photo stays: one that is older, that somebody
         reacted to, or that gets only text.
         """
-        log = self.manager.channel.db.get_msg_log(master_msg_id=f"{key[1]}.{base['message_id']}")
+        log = self.manager.channel.db.get_msg_log(master_msg_id=TgChatMsgIDStr(f"{key[1]}.{base['message_id']}"))
         children = _in_order(copy.deepcopy(base["aggregate"]["children"]), members)
         return children if (
             log and base["aggregate"].get("caption") and not log._misc().get("reactions")
             and any("media" in member for member in members)
-            and (datetime.datetime.now() - log.time).total_seconds() <= REPLACEMENT_SECONDS and self.fits(children)) else None
+            # The photo's row has just been written, with its time.
+            and (datetime.datetime.now() - cast("datetime.datetime", log.time)).total_seconds() <= REPLACEMENT_SECONDS
+            and self.fits(children)) else None
 
     def _send_removal(self, row: QueuedCall, context: AggregationContext, log: MsgLog, member: SourceMember,
                       selection: SenderSelection) -> QueuedCall:
@@ -764,7 +768,7 @@ class LiveTextAggregation:
         args, kwargs = self.queue.decode_payload_raw(row.payload)
         quoted = kwargs.get("reply_to_message_id")
         log = self.manager.channel.db.get_msg_log(
-            master_msg_id=f"{row.telegram_chat_id}.{quoted}", include_managed_alt=True) if quoted else None
+            master_msg_id=TgChatMsgIDStr(f"{row.telegram_chat_id}.{quoted}"), include_managed_alt=True) if quoted else None
         if log is None or not log.aggregate or log.master_msg_id.endswith(f".{quoted}"):
             return row
         kwargs["reply_to_message_id"] = int(log.master_msg_id.rsplit(".", 1)[1])
@@ -854,7 +858,8 @@ class LiveTextAggregation:
         db = self.manager.channel.db
         saved = db.finalize_aggregate_message(receipt, context["aggregate"], sender_bot_id, replaces=replaces,
                                               keep_replaced=keep_replaced)
-        base = AggregateBase(message_id=receipt.message_id, owner=sender_bot_id, aggregate=saved.aggregate)
+        confirmed = cast("AggregatePayload", saved.aggregate)  # finalize_aggregate_message has just written it.
+        base = AggregateBase(message_id=receipt.message_id, owner=sender_bot_id, aggregate=confirmed)
 
         def update_successor(payload: bytes) -> bytes:
             successor = _context(payload)
@@ -863,7 +868,7 @@ class LiveTextAggregation:
                 successor["inherit"] = False
             if successor["kind"] == ContextKind.MEMBER_UPDATE and not successor.get("container_id"):
                 container, identity = saved, member_identity(successor["updates"][0])
-                if identity not in map(member_identity, saved.aggregate["children"]):
+                if identity not in map(member_identity, confirmed["children"]):
                     # Its member is in an earlier message if the batch was split meanwhile, or in a photo that stayed.
                     resolved = db.resolve_source_member(*identity, str(context["key"][1]), context["key"][2])
                     container = resolved[0] if resolved else saved
@@ -894,7 +899,7 @@ class LiveTextAggregation:
                     self.queue.observe_metrics(lambda metrics: metrics.record_aggregation_confirmation(
                         max(0.0, confirmed_at - member["received_time"].timestamp())))
             self.queue.observe_metrics(lambda metrics: metrics.record_aggregation_payload(
-                len(pickle.dumps(saved.aggregate["children"], protocol=5))))
+                len(pickle.dumps(confirmed["children"], protocol=5))))
         stream = self.streams.get(tuple(context["key"]))
         if stream and context.get("appendable", True) and stream.generation == context["generation"]:
             stream.base = base
@@ -954,13 +959,15 @@ class LiveTextAggregation:
             member["snapshot"] = encode(source, None)
         db = self.manager.channel.db
         if context["kind"] == ContextKind.REDIRECT:
-            saved = db.finalize_member_redirect(context["old_container_id"], member, message, receipt, sender_bot_id)
+            saved = db.finalize_member_redirect(cast("str", context["old_container_id"]), member, message, receipt,
+                                                sender_bot_id)
         else:
             saved = db.finalize_source_message(message, receipt, member, sender_bot_id,
                                                old_message_id=context.get("old_message_id"))
         requests = []
         if context["kind"] == ContextKind.REDIRECT:
-            old = db.get_msg_log(master_msg_id=context["old_container_id"])
+            old = db.get_msg_log(master_msg_id=TgChatMsgIDStr(cast("str", context["old_container_id"])))
+            assert old is not None and old.aggregate is not None  # finalize_member_redirect requires it.
             redirected = next(child for child in old.aggregate["children"] if member_identity(child) == member_identity(member))
             chat_id, message_id = old.master_msg_id.rsplit(".", 1)
             hint = AggregationContext(
@@ -1241,7 +1248,7 @@ class LiveTextAggregation:
                                key: AggregationKey | None = None) -> int:
         """Queue merged source changes with the container's fixed Telegram owner."""
         with self.scheduler._lock:
-            log = self.manager.channel.db.get_msg_log(master_msg_id=container_id)
+            log = self.manager.channel.db.get_msg_log(master_msg_id=TgChatMsgIDStr(container_id))
             if not log or not log.aggregate:
                 raise ValueError("A container update requires an existing aggregate.")
             chat_id, message_id = container_id.rsplit(".", 1)
