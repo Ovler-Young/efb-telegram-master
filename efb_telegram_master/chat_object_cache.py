@@ -1,6 +1,6 @@
 import logging
 from contextlib import suppress
-from typing import TYPE_CHECKING, Optional, Dict, Tuple, Iterator, overload, cast, MutableSequence, Collection, TypeVar
+from typing import TYPE_CHECKING, Optional, Dict, Tuple, Iterator, overload, MutableSequence, Collection
 
 from typing_extensions import Literal
 
@@ -16,13 +16,18 @@ if TYPE_CHECKING:
 CacheKey = Tuple[ModuleID, ChatID]
 """Cache storage key: module_id, chat_id"""
 
-Name = TypeVar("Name", str, str | None)
+@overload
+def _unless_cut_short(stored: str, new: str) -> str: ...
 
 
-def _unless_cut_short(stored: str | None, new: Name) -> Name:
+@overload
+def _unless_cut_short(stored: str | None, new: str | None) -> str | None: ...
+
+
+def _unless_cut_short(stored: str | None, new: str | None) -> str | None:
     """``new``, unless it is blank or only the start of ``stored``: some channels at times report such names."""
     if new is not None and (not new.strip() or stored and stored.startswith(new)):
-        return cast(Name, stored)
+        return stored
     return new
 
 
@@ -31,7 +36,7 @@ class ChatObjectCacheManager:
     middlewares.
     """
 
-    def __init__(self, channel: 'TelegramChannel'):
+    def __init__(self, channel: 'TelegramChannel') -> None:
         self.channel = channel
         self.db = channel.db
         self.logger = logging.getLogger(__name__)
@@ -71,7 +76,7 @@ class ChatObjectCacheManager:
 
         return etm_chat
 
-    def enrol(self, chat: ETMChatType):
+    def enrol(self, chat: ETMChatType) -> None:
         """Add a chat object to the cache storage *for the first time*.
 
         This would not update the cached object upon conflicting.
@@ -165,7 +170,7 @@ class ChatObjectCacheManager:
             self.logger.debug("Key %s is not in cache. Do compound enrol.", key)
             return self.compound_enrol(chat)
 
-        cached = cast(ETMChatType, self.cache[key])
+        cached = self.cache[key]
         self.logger.debug("Cached object found with key %s.", key)
 
         if full_update:
@@ -250,14 +255,14 @@ class ChatObjectCacheManager:
                 cached.description = member.description
         return cached
 
-    def delete_chat_object(self, module_id: ModuleID, chat_id: ChatID):
+    def delete_chat_object(self, module_id: ModuleID, chat_id: ChatID) -> None:
         """Remove chat object from cache."""
         key = (module_id, chat_id)
         if key not in self.cache:
             return
         self.cache.pop(key)
 
-    def delete_chat_members(self, module_id: ModuleID, chat_id: ChatID, member_ids: Collection[ChatID]):
+    def delete_chat_members(self, module_id: ModuleID, chat_id: ChatID, member_ids: Collection[ChatID]) -> None:
         """Remove chat member objects from cache."""
         key = (module_id, chat_id)
         if key not in self.cache:

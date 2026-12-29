@@ -5,16 +5,17 @@ With a PostgreSQL queue, pass the same ``database`` settings the bot uses
 (``--config``) and the tool refuses while a bot owns the queue.
 """
 import argparse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
 import sqlite3
+from typing import Any
 
 from .db_runtime import DataDirectoryLock, postgresql_connection
 from .delivery_states import OPERATOR_HOLD, Event, RowState, classify, next_state
 
 
-def _check_holdable(row) -> tuple:
+def _check_holdable(row: Sequence[Any] | None) -> tuple[str, int]:
     """The row's operation and chat; raises if the hold must not be written."""
     if row is None:
         raise ValueError("Queue row not found; no data changed")
@@ -27,7 +28,7 @@ def _check_holdable(row) -> tuple:
     return operation, chat_id
 
 
-def _hold_sqlite(directory: Path, row_id: int, apply: bool) -> tuple:
+def _hold_sqlite(directory: Path, row_id: int, apply: bool) -> tuple[str, int]:
     from .outbound import POSTGRESQL_QUEUE_MARKER
 
     if (directory / POSTGRESQL_QUEUE_MARKER).exists():
@@ -61,7 +62,7 @@ def _hold_sqlite(directory: Path, row_id: int, apply: bool) -> tuple:
             raise
 
 
-def _hold_postgresql(config: Mapping, row_id: int, apply: bool) -> tuple:
+def _hold_postgresql(config: Mapping[str, object], row_id: int, apply: bool) -> tuple[str, int]:
     # The key the queue takes for as long as it is open.
     from .outbound import _POSTGRESQL_OWNER_LOCK
 
@@ -95,7 +96,9 @@ def _hold_postgresql(config: Mapping, row_id: int, apply: bool) -> tuple:
         connection.close()
 
 
-def hold(directory: Path, row_id: int, *, apply: bool = False, database: Mapping | None = None) -> dict:
+def hold(
+    directory: Path, row_id: int, *, apply: bool = False, database: Mapping[str, object] | None = None,
+) -> dict[str, object]:
     """``database`` is ETM's ``database`` setting; the hold goes to the queue of that backend."""
     directory = directory.resolve()
     if row_id <= 0:
@@ -111,7 +114,7 @@ def hold(directory: Path, row_id: int, *, apply: bool = False, database: Mapping
     return {"row_id": row_id, "operation": operation, "telegram_chat_id": chat_id, "held": apply}
 
 
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--row-id", type=int, required=True)
@@ -119,7 +122,7 @@ def main(argv=None) -> int:
                         help="YAML with the database mapping the bot uses; needed only for a PostgreSQL queue")
     parser.add_argument("--apply", action="store_true", help="Persist hold for this operator-confirmed duplicate")
     args = parser.parse_args(argv)
-    errors: tuple = (OSError, ImportError, RuntimeError, ValueError, sqlite3.Error)
+    errors: tuple[type[BaseException], ...] = (OSError, ImportError, RuntimeError, ValueError, sqlite3.Error)
     try:
         database = None
         if args.config is not None:

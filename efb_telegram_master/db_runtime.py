@@ -1,18 +1,24 @@
 """Small connection/ownership helpers shared by the runtime and offline importer."""
 
+from __future__ import annotations
+
 from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import TYPE_CHECKING, Any, Generator
 
 from peewee import Database, PostgresqlDatabase
 from playhouse.pool import PooledPostgresqlDatabase, PooledSqliteDatabase
+from typing_extensions import Self
+
+if TYPE_CHECKING:
+    from psycopg2.extensions import connection
 
 # Both schema initialization and offline import use this transaction-scoped lock.
 SCHEMA_LOCK = 681_774_240_616_480_001
 
 
-def postgresql_database(config: dict) -> PooledPostgresqlDatabase:
+def postgresql_database(config: Mapping[str, Any]) -> PooledPostgresqlDatabase:
     """Use the standard pool, whose import path is stable in Peewee 3 and 4."""
     return PooledPostgresqlDatabase(
         config.get("database", "efb_telegram"),
@@ -27,7 +33,7 @@ def postgresql_database(config: dict) -> PooledPostgresqlDatabase:
     )
 
 
-def postgresql_connection(config: Mapping):
+def postgresql_connection(config: Mapping[str, Any]) -> connection:
     """One dedicated session from the same settings as the pool above.
 
     The outbound queue keeps it for its whole life and holds its owner lock on it.
@@ -44,7 +50,7 @@ def postgresql_connection(config: Mapping):
     )
 
 
-def sqlite_database(path: Path, config: dict) -> PooledSqliteDatabase:
+def sqlite_database(path: Path, config: Mapping[str, Any]) -> PooledSqliteDatabase:
     return PooledSqliteDatabase(
         str(path),
         max_connections=config.get("max_connections", 8),
@@ -66,7 +72,7 @@ def current_schema(db: Database) -> str | None:
 
 
 @contextmanager
-def connection_scope(db: Database) -> Iterator[None]:
+def connection_scope(db: Database) -> Generator[None, None, None]:
     """Return only the connection we acquired; nested calls keep the outer lease."""
     opened = db.is_closed()
     if opened:
@@ -85,7 +91,7 @@ class DataDirectoryLock:
     not participate in this lock and must also be stopped before migration.
     """
 
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path) -> None:
         import fcntl
 
         directory.mkdir(parents=True, exist_ok=True)
@@ -100,8 +106,8 @@ class DataDirectoryLock:
         # close() releases flock, including when called from a different thread.
         self._file.close()
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, *exc):
+    def __exit__(self, *exc: object) -> None:
         self.close()

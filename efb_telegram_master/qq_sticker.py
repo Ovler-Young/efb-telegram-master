@@ -200,7 +200,7 @@ def sticker_digest(file: IO[bytes]) -> tuple[str, bytes]:
 class _SetFailed(Exception):
     """No sticker set can be written now; stickers are sent without one and a later copy tries again."""
 
-    def __init__(self, reason: object, seconds: float = SET_RETRY_SECONDS):
+    def __init__(self, reason: object, seconds: float = SET_RETRY_SECONDS) -> None:
         super().__init__(reason)
         self.seconds = seconds
 
@@ -213,7 +213,7 @@ class QQStickers:
     """
 
     def __init__(self, db: 'DatabaseManager', bot_factory: Callable[[], telegram.Bot],
-                 bot_username: str | None, owner_user_id: int, wake: Callable[[], object]):
+                 bot_username: str | None, owner_user_id: int, wake: Callable[[], object]) -> None:
         self._db = db
         self._bot_factory = bot_factory
         self._bot_username = bot_username

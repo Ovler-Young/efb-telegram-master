@@ -1029,6 +1029,10 @@ For details on how to setup a webhook, please visit this `wiki article`_.
 Development notes (CI and tooling)
 ----------------------------------
 
+- **Development**: ``uv sync --all-extras`` sets up ``.venv`` from ``uv.lock``.
+  ``uv run pytest --mode=unit`` runs the unit tests (those that need Telegram are
+  skipped without a test bot's ``TOKEN``), ``uv run pyrefly check`` checks the
+  types, and ``uv run doit`` runs the tasks in ``dodo.py``.
 - **CI Python versions**: GitHub Actions workflows in this branch run tests on
   Python 3.10+ (and use Python 3.10 for Crowdin tasks).
 - **Media sending with local Bot API**: when ``local_tdlib_api`` is enabled,

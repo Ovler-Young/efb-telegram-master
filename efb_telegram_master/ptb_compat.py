@@ -11,12 +11,8 @@ from telegram.request import HTTPXRequest
 FilterUserId: TypeAlias = int | Collection[int] | None
 
 
-class MessageIdentifier(Protocol):
-    message_id: int
-
-
 class SupportsSendMessage(Protocol):
-    def send_message(self, chat_id: int, text: str, **kwargs: object) -> MessageIdentifier:
+    def send_message(self, chat_id: int, text: str, **kwargs: object) -> Message:
         ...
 
 
@@ -27,7 +23,7 @@ UPLOAD_NOTE: ContextVar[Callable[[bool], None] | None] = ContextVar("upload_note
 class _NotedUpload(httpx.AsyncByteStream):
     """The body of an upload. The server does nothing with a request before it has its last piece."""
 
-    def __init__(self, body: httpx.AsyncByteStream, note: Callable[[bool], None]):
+    def __init__(self, body: httpx.AsyncByteStream, note: Callable[[bool], None]) -> None:
         self._body = body
         self._note = note
 
@@ -99,11 +95,11 @@ class _FiltersCompat:
     status_update = _StatusUpdateFilters()
 
     @staticmethod
-    def regex(pattern: str):
+    def regex(pattern: str) -> filters.Regex:
         return filters.Regex(pattern)
 
     @staticmethod
-    def user(*, user_id: FilterUserId):
+    def user(*, user_id: FilterUserId) -> filters.User:
         return filters.User(user_id=user_id)
 
 
@@ -129,7 +125,7 @@ def sync_reply_text(
     *,
     quote: bool = False,
     **kwargs: object,
-) -> MessageIdentifier:
+) -> Message:
     thread_id = getattr(message, "message_thread_id", None)
     if thread_id is not None:
         kwargs.setdefault("message_thread_id", thread_id)
@@ -145,6 +141,6 @@ def sync_reply_html(
     *,
     quote: bool = False,
     **kwargs: object,
-) -> MessageIdentifier:
+) -> Message:
     kwargs.setdefault("parse_mode", "HTML")
     return sync_reply_text(bot_manager, message, text, quote=quote, **kwargs)

@@ -1,10 +1,10 @@
 # coding=utf-8
 import html
 import logging
-from typing import Tuple, Dict, TYPE_CHECKING, List, Any, Union, Optional, cast
+from typing import Tuple, Dict, TYPE_CHECKING, List, Union, Optional, cast
 
 from telegram import Message, Update
-from telegram.ext import CommandHandler, ConversationHandler, CallbackQueryHandler, MessageHandler, CallbackContext
+from telegram.ext import CommandHandler, ConversationHandler, CallbackQueryHandler, MessageHandler, ContextTypes
 from telegram.ext._utils.types import ConversationDict
 
 from ehforwarderbot import coordinator, Channel, Middleware
@@ -21,13 +21,13 @@ if TYPE_CHECKING:
 
 class ETMCommandMsgStorage:
     def __init__(self, commands: List[MessageCommand], module: Union[Channel, Middleware],
-                 prefix: str, body: str):
+                 prefix: str, body: str) -> None:
         self.commands = commands
         self.module = module
         self.prefix = prefix
         self.body = body
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"ETMCommandMsgStorage({self.commands!r}, {self.module!r}, {self.prefix!r}, {self.body!r})"
 
 
@@ -37,7 +37,7 @@ class CommandsManager(LocaleMixin):
     Additional features of slave channels.
     """
 
-    def __init__(self, channel: 'TelegramChannel'):
+    def __init__(self, channel: 'TelegramChannel') -> None:
         self.channel: 'TelegramChannel' = channel
         self.bot = channel.bot_manager
         self.msg_storage: Dict[Tuple[int, int], ETMCommandMsgStorage] = dict()
@@ -65,12 +65,12 @@ class CommandsManager(LocaleMixin):
 
         self.bot.dispatcher.add_handler(self.command_conv)
 
-        self.modules_list: List[Any[SlaveChannel, Middleware]] = []
+        self.modules_list: List[Union[SlaveChannel, Middleware]] = []
         for i in sorted(coordinator.slaves.keys()):
             self.modules_list.append(coordinator.slaves[i])
         self.modules_list.extend(coordinator.middlewares)
 
-    def register_command(self, message: Message, commands: ETMCommandMsgStorage):
+    def register_command(self, message: Message, commands: ETMCommandMsgStorage) -> None:
         message_identifier = (message.chat.id, message.message_id)
         conversations = getattr(self.command_conv, "_conversations", None)
         if conversations is None:
@@ -79,7 +79,7 @@ class CommandsManager(LocaleMixin):
         conversations[cast(Tuple[int, ...], message_identifier)] = Flags.COMMAND_PENDING
         self.msg_storage[message_identifier] = commands
 
-    def command_exec(self, update: Update, context: CallbackContext) -> Optional[int]:
+    def command_exec(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> Optional[int]:
         """
         Run a command from a command message.
         Triggered by callback message with status `Flags.COMMAND_PENDING`.
@@ -156,7 +156,7 @@ class CommandsManager(LocaleMixin):
         )
         return ConversationHandler.END
 
-    def extra_listing(self, update: Update, context: CallbackContext):
+    def extra_listing(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """
         Show list of additional features and their usage.
         Triggered by `/extra`.
@@ -189,14 +189,15 @@ class CommandsManager(LocaleMixin):
                     fn_name = f"/h_{idx}_{fn}"
                     # noinspection PyUnresolvedReferences
                     msg += "\n- <b>{}</b> {}".format(
-                        html.escape(extra_fns[fn].name),
+                        # EFB's @extra sets the name on the function.
+                        html.escape(extra_fns[fn].name),  # pyrefly: ignore[missing-attribute]
                         html.escape(fn_name)
                     )
             else:
                 msg += "\n" + self._("No command found.")
         self.bot.send_message(update.effective_chat.id, msg, parse_mode="HTML")
 
-    def extra_usage(self, update: Update, context: CallbackContext):
+    def extra_usage(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> Optional[Message]:
         assert context.match
         assert isinstance(update, Update)
         assert update.effective_chat
@@ -210,6 +211,8 @@ class CommandsManager(LocaleMixin):
 
         if groupdict['command'] not in functions:
             return self.bot.reply_error(update, self._("Command not found in selected module. (XC04)"))
+        # EFB loads the middlewares after this channel, so modules_list has none.
+        assert isinstance(channel, SlaveChannel)
 
         command = getattr(channel, groupdict['command'])
 
@@ -227,7 +230,7 @@ class CommandsManager(LocaleMixin):
             html.escape(command.desc.format(function_name=fn_name)))
         self.bot.send_message(update.effective_chat.id, msg, parse_mode="HTML")
 
-    def extra_call(self, update: Update, context: CallbackContext):
+    def extra_call(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> Optional[Message]:
         """
         Invoke an additional feature from slave channel.
         """
@@ -262,7 +265,7 @@ class CommandsManager(LocaleMixin):
         self.bot.edit_message_text(prefix=header, text=result,
                                    chat_id=update.message.chat.id, message_id=msg.message_id)
 
-    def _command_fallback(self, *args, __channel_id: str, __callable: str, **kwargs) -> str:
+    def _command_fallback(self, *args: object, __channel_id: str, __callable: str, **kwargs: object) -> str:
         return self._("Error: Command is not found in the channel.\n"
                       "Function: {channel_id}.{callable}\n"
                       "Arguments: {args!r}\nKeyword Arguments: {kwargs!r}").format(channel_id=__channel_id,

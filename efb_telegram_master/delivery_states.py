@@ -13,6 +13,7 @@ defined here too, as SQL fragments. ``queue_report.py`` runs without the
 package and keeps a copy of the builders it needs; a unit test keeps those
 copies identical to these.
 """
+from collections.abc import Collection
 from enum import Enum
 
 # Persisted ``delivery_state`` values.
@@ -96,7 +97,7 @@ class Event(Enum):
     RESEND = "resend"
 
 
-def _from(states, event: Event, target: RowState) -> dict:
+def _from(states: Collection[RowState], event: Event, target: RowState) -> dict[tuple[RowState, Event], RowState]:
     return {(state, event): target for state in states}
 
 

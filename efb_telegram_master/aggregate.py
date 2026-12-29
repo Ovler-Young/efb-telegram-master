@@ -183,6 +183,7 @@ def make_source_member(message: ETMMsg, *, received_time: Optional[datetime.date
     """Capture full source content without media handles or recursive replies."""
     if not message.uid:
         raise ValueError("A source member requires a source message ID.")
+    substitutions: Mapping[tuple[int, int], Chat | ChatMember] = message.substitutions or {}
     reply = None
     if message.target:
         reply = SourceReply(
@@ -195,7 +196,7 @@ def make_source_member(message: ETMMsg, *, received_time: Optional[datetime.date
         origin_uid=str(chat_id_to_str(chat=message.chat)), source_id=str(message.uid),
         author_uid=str(chat_id_to_str(chat=message.author)), author_name=message.author.long_name,
         snapshot=queued_log.encode(message, None), source_time=source_time, display_prefix=display_prefix,
-        self_mentions=[key for key, chat in (message.substitutions or {}).items()
+        self_mentions=[key for key, chat in substitutions.items()
                        if isinstance(chat, SelfChatMember) or (isinstance(chat, Chat) and chat.has_self)],
         received_time=received_time or datetime.datetime.now(), reply=reply,
         source_revision=source_revision, status=MemberStatus.ACTIVE, replacement_master_msg_id=None,
@@ -291,7 +292,7 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
     pictures = [file is not None and file[0] != TGMsgType.Voice for file in files]
     wholes = [whole_message(member, message) for member, message in zip(members, messages)]
     worded = {whole for whole, message in zip(wholes, messages) if message.text}
-    removed_displays = {}
+    removed_displays: dict[tuple[str, str], str] = {}
     if confirmed and not history:
         removed = {member_identity(child) for child in confirmed["children"] if child["status"] == MemberStatus.REMOVED}
         encoded = confirmed["confirmed_text"].encode("utf-16-le")
@@ -362,7 +363,8 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
             media.append(shown)
             visible_html += RICH_MEDIA_SLOT
         previous_display = removed_displays.get(member_identity(member))
-        if not whole and member["status"] == MemberStatus.REMOVED and previous_display not in (None, visible):
+        if (not whole and member["status"] == MemberStatus.REMOVED
+                and previous_display is not None and previous_display != visible):
             # Older containers already replaced these sources with a removal marker.
             visible, visible_html = previous_display, html.escape(previous_display)
         if text_parts and not continues:

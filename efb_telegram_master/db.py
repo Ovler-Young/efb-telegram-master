@@ -1,5 +1,7 @@
 # coding=utf-8
 
+from __future__ import annotations
+
 import datetime
 import logging
 import pickle
@@ -11,7 +13,10 @@ import threading
 from contextlib import nullcontext, suppress
 from enum import Enum
 from functools import wraps
-from typing import Any, Callable, Collection, Dict, Iterable, List, Optional, Protocol, Tuple, TYPE_CHECKING, Union
+from typing import (
+    Any, Callable, Collection, Concatenate, Dict, Iterable, List, Mapping, Optional, ParamSpec, Protocol, Tuple, TYPE_CHECKING,
+    TypeVar, Union, cast, overload,
+)
 
 from peewee import (
     AutoField,
@@ -42,6 +47,7 @@ from typing_extensions import TypedDict
 
 from ehforwarderbot import Message as EFBMessage
 from ehforwarderbot import utils, Channel, coordinator, MsgType
+from ehforwarderbot.chat import BaseChat, Chat, ChatMember
 from ehforwarderbot.message import Substitutions, MessageCommands, MessageAttribute
 from ehforwarderbot.types import ModuleID, ChatID, MessageID, ReactionName, Reactions
 from .chat_object_cache import ChatObjectCacheManager
@@ -51,15 +57,22 @@ from .aggregate import (
     AggregatePayload, MemberEvent, MemberStatus, SourceMember, apply_member_event, member_identity, member_message,
     shown_media,
 )
-from .queued_log import MESSAGE_PART_VENDOR_KEY, REPLY_TO_VENDOR_KEY, message_part, reply_to
+from .queued_log import MESSAGE_PART_VENDOR_KEY, REPLY_TO_VENDOR_KEY, MessagePart, message_part, reply_to
 from .utils import TelegramChatID, EFBChannelChatIDStr, TgChatMsgIDStr, message_id_to_str, \
     chat_id_to_str, OldMsgID, chat_id_str_to_id, TelegramMessageID, TelegramTopicID, message_id_str_to_id, quote_text_key
 
 if TYPE_CHECKING:
+    from peewee import Database, Expression, Field, ModelCompoundSelectQuery, ModelSelect
     from . import TelegramChannel
     from .chat import ETMChatMember, ETMChatType
 
 database = DatabaseProxy()
+
+# peewee's stubs declare the query operators (& | > >= in_) as ClassVar[Callable], which pyrefly does not bind
+# to their left side. The errors it then reports on them are false; each such line carries an ignore.
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
 
 
 def replace_nul(text: str) -> str:
@@ -70,7 +83,7 @@ def replace_nul(text: str) -> str:
 class ContentTextField(TextField):
     """Message and chat text. On PostgreSQL, U+0000 is stored as U+FFFD; SQLite keeps it."""
 
-    def db_value(self, value):
+    def db_value(self, value: object) -> object:
         value = super().db_value(value)
         if isinstance(value, str) and "\x00" in value:
             db = self.model._meta.database
@@ -90,11 +103,12 @@ class DatabaseMetrics(Protocol):
         ...
 
 
-def observe_database_method(method: str):
+def observe_database_method(method: str) -> Callable[
+        [Callable[Concatenate[DatabaseManager, _P], _R]], Callable[Concatenate[DatabaseManager, _P], _R]]:
     """Measure one public database operation with a statically bounded method label."""
-    def decorate(call: Callable):
+    def decorate(call: Callable[Concatenate[DatabaseManager, _P], _R]) -> Callable[Concatenate[DatabaseManager, _P], _R]:
         @wraps(call)
-        def wrapped(manager: 'DatabaseManager', *args, **kwargs):
+        def wrapped(manager: DatabaseManager, *args: _P.args, **kwargs: _P.kwargs) -> _R:
             started = time.perf_counter()
             outcome = "success"
             try:
@@ -125,7 +139,7 @@ PickledDict = TypedDict('PickledDict', {
     "is_system": bool,
     "attributes": MessageAttribute,
     "commands": MessageCommands,
-    "message_part": Dict[str, Any],
+    "message_part": MessagePart,
     "reply_to": str,
     "substitutions": Dict[Tuple[int, int], EFBChannelChatIDStr],
     "reactions": Dict[ReactionName, Collection[EFBChannelChatIDStr]]
@@ -157,6 +171,8 @@ class TopicAssoc(BaseModel):
 
 
 class ChatAssoc(BaseModel):
+    if TYPE_CHECKING:
+        id = AutoField()  # peewee adds this column itself
     master_uid = TextField()
     slave_uid = TextField()
 
@@ -231,7 +247,15 @@ class MsgLog(BaseModel):
 
     def build_source_member(self, member: SourceMember, chat_manager: ChatObjectCacheManager) -> ETMMsg:
         """Restore a selected real source without treating the container as a source."""
-        def restore_chat(identity):
+        @overload
+        def restore_chat(identity: ChatMember) -> ETMChatMember:
+            ...
+
+        @overload
+        def restore_chat(identity: Chat) -> ETMChatType:
+            ...
+
+        def restore_chat(identity: BaseChat) -> ETMChatMember | ETMChatType:
             module_id, chat_id, group_id = chat_id_str_to_id(chat_id_to_str(chat=identity))
             if group_id:
                 return chat_manager.get_chat_member(module_id, group_id, chat_id, build_dummy=True)
@@ -332,7 +356,7 @@ class MsgLogMember(BaseModel):
     slave_origin_uid = TextField()
     slave_message_id = TextField()
 
-    class Meta:
+    class Meta:  # pyrefly: ignore[bad-override]  # peewee's options class
         primary_key = CompositeKey("master_msg_id", "slave_origin_uid", "slave_message_id")
         indexes = ((("slave_origin_uid", "slave_message_id"), False),)
 
@@ -355,7 +379,7 @@ class HistoryMigrationEntry(BaseModel):
     def ownership_key(self) -> str:
         return f"{self.generation}:{self.id}"
 
-    class Meta:
+    class Meta:  # pyrefly: ignore[bad-override]  # peewee's options class
         indexes = (
             (("slave_chat_id", "target_chat_id", "message_thread_id", "position"), False),
         )
@@ -367,7 +391,7 @@ class HistoryMigrationTarget(BaseModel):
     message_thread_id = TextField(default="")
     generation = TextField()
 
-    class Meta:
+    class Meta:  # pyrefly: ignore[bad-override]  # peewee's options class
         indexes = ((("slave_chat_id", "target_chat_id", "message_thread_id"), True),)
 
 
@@ -432,7 +456,7 @@ class DatabaseManager:
     _assoc_lock = threading.Lock()
     _assoc_cache: tuple[dict[str, list[str]], dict[str, list[str]], dict[tuple[str, str | None], str]] | None = None
 
-    def __init__(self, channel: 'TelegramChannel'):
+    def __init__(self, channel: 'TelegramChannel') -> None:
         self._metrics: Optional[DatabaseMetrics] = None
         self._chat_settings_lock = threading.RLock()
         self._text_aggregation_overrides: Dict[Tuple[str, str], bool] = {}
@@ -482,6 +506,7 @@ class DatabaseManager:
                     for row in SlaveChatInfo.select(
                         SlaveChatInfo.slave_channel_id, SlaveChatInfo.slave_chat_uid,
                         SlaveChatInfo.text_aggregation_enabled
+                    # pyrefly: ignore[unsupported-operation]  # peewee operator
                     ).where(SlaveChatInfo.slave_chat_group_id.is_null() &
                             SlaveChatInfo.text_aggregation_enabled.is_null(False))
                 }
@@ -520,7 +545,7 @@ class DatabaseManager:
         self._metrics = metrics
 
     @observe_database_method("stop_worker")
-    def stop_worker(self):
+    def stop_worker(self) -> None:
         current_db = getattr(self, "_managed_database", database.obj)
         try:
             close_all = getattr(current_db, "close_all", None)
@@ -534,14 +559,14 @@ class DatabaseManager:
                 data_lock.close()
 
     @staticmethod
-    def _create_missing_tables():
+    def _create_missing_tables() -> None:
         """Create tables introduced after the original schema without touching existing data."""
         database.create_tables([
             ChatAssoc, MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, HistoryMigrationEntry, HistoryMigrationTarget,
             UserEmojiCache, QQStickerCache,
         ], safe=True)
 
-    def _check_and_run_migrations(self):
+    def _check_and_run_migrations(self) -> None:
         """Upgrade missing nullable columns independently, then add lookup indexes.
 
         The caller holds the schema transaction. Unlike a version cascade, this
@@ -557,7 +582,7 @@ class DatabaseManager:
         self._create_lookup_indexes(database.obj)
         self._create_unique_association_indexes()
 
-    def _create_unique_association_indexes(self):
+    def _create_unique_association_indexes(self) -> None:
         """Keep one row per chat and per topic, then enforce it with unique indexes.
 
         Duplicates are removed first: the oldest row wins for a chat link
@@ -572,6 +597,7 @@ class DatabaseManager:
              "topicassoc_topic_unique", "topic_chat_id, message_thread_id"),
         ):
             kept = model.select(keep(model.id)).group_by(*key)
+            # pyrefly: ignore[bad-argument-count, bad-argument-type]  # peewee operator
             deleted = model.delete().where(model.id.not_in(kept)).execute()
             if deleted:
                 self.logger.warning("Removed %d duplicate rows from %s.", deleted, model._meta.table_name)
@@ -579,7 +605,7 @@ class DatabaseManager:
                 f"CREATE UNIQUE INDEX IF NOT EXISTS {index} ON {model._meta.table_name} ({columns})")
 
     @staticmethod
-    def _create_lookup_indexes(db):
+    def _create_lookup_indexes(db: Database) -> None:
         time_order = "time DESC NULLS LAST" if isinstance(db, PostgresqlDatabase) else "time DESC"
         for name, table, columns in (
             ("msglog_slave_lookup", "msglog", f"slave_origin_uid, slave_message_id, {time_order}"),
@@ -693,7 +719,7 @@ class DatabaseManager:
     @observe_database_method("add_chat_assoc")
     def add_chat_assoc(self, master_uid: EFBChannelChatIDStr,
                        slave_uid: EFBChannelChatIDStr,
-                       multiple_slave: bool = False):
+                       multiple_slave: bool = False) -> ChatAssoc:
         """
         Add chat associations (chat links).
         One Master channel with many Slave channel.
@@ -714,7 +740,7 @@ class DatabaseManager:
     @observe_database_method("relink_forum_binding")
     def relink_forum_binding(self, master_uid: EFBChannelChatIDStr,
                               topic_chat_id: TelegramChatID, message_thread_id: TelegramTopicID,
-                              slave_uid: EFBChannelChatIDStr):
+                              slave_uid: EFBChannelChatIDStr) -> None:
         """Atomically move one remote chat into a newly-created forum topic."""
         try:
             with database.atomic():
@@ -745,6 +771,7 @@ class DatabaseManager:
                 ]
                 result = ChatAssoc.delete().where(ChatAssoc.master_uid == master_uid).execute()
                 if slave_uids:
+                    # pyrefly: ignore[bad-argument-count, bad-argument-type]  # peewee operator
                     TopicAssoc.delete().where(TopicAssoc.slave_uid.in_(slave_uids)).execute()
                 return result
             elif slave_uid:
@@ -757,7 +784,7 @@ class DatabaseManager:
             self._drop_assoc_links()
 
     @observe_database_method("get_master_msg_id")
-    def get_master_msg_id(self, message: EFBMessage, target_chat_id=None, topic=None) -> Optional[TgChatMsgIDStr]:
+    def get_master_msg_id(self, message: EFBMessage, target_chat_id: int | None = None, topic: int | None = None) -> Optional[TgChatMsgIDStr]:
         """Get master message ID from a message object."""
         if target_chat_id is not None:
             resolved = self.resolve_source_member(str(chat_id_to_str(chat=message.chat)), str(message.uid),
@@ -771,7 +798,7 @@ class DatabaseManager:
             return TgChatMsgIDStr(log.master_msg_id)
         return None
 
-    def pickle_misc_msg(self, message: EFBMessage, target_chat_id=None, topic=None) -> Optional[bytes]:
+    def pickle_misc_msg(self, message: EFBMessage, target_chat_id: int | None = None, topic: int | None = None) -> Optional[bytes]:
         """Pickle miscellaneous information of a message.
 
         Since 2.0.0b34, this would be a dict that reflects the following
@@ -850,7 +877,7 @@ class DatabaseManager:
     @observe_database_method("add_topic_assoc")
     def add_topic_assoc(self, topic_chat_id: TelegramChatID,
                        message_thread_id: TelegramTopicID,
-                       slave_uid: EFBChannelChatIDStr, ):
+                       slave_uid: EFBChannelChatIDStr, ) -> TopicAssoc:
         """
         Add topic associations (topic links).
         One Master channel with many Slave channel.
@@ -955,6 +982,7 @@ class DatabaseManager:
                 raise ValueError("Please provide either topic_chat_id and message_thread_id or slave_uid.")
             elif topic_chat_id and message_thread_id:
                 return TopicAssoc.delete().where(
+                    # pyrefly: ignore[unsupported-operation]  # peewee operator
                     (TopicAssoc.topic_chat_id == str(topic_chat_id)) &
                     (TopicAssoc.message_thread_id == str(message_thread_id))
                 ).execute()
@@ -970,7 +998,7 @@ class DatabaseManager:
                                   msg: ETMMsg,
                                   master_message: Message,
                                   old_message_id: Optional[OldMsgID] = None,
-                                  sender_bot_id: Union[str, None, _SenderDefault] = _SenderDefault.INHERIT):
+                                  sender_bot_id: Union[str, None, _SenderDefault] = _SenderDefault.INHERIT) -> None:
         """Inherit an omitted sender from msg; explicit None identifies main."""
         if sender_bot_id is _SenderDefault.INHERIT:
             sender_bot_id = msg.sender_bot_id
@@ -985,6 +1013,7 @@ class DatabaseManager:
         if old_message_id is not None:
             old_message_id_str = message_id_to_str(*old_message_id)
             row = MsgLog.get_or_none(
+                # pyrefly: ignore[unsupported-operation]  # peewee operator
                 (MsgLog.master_msg_id == old_message_id_str) |
                 (MsgLog.master_msg_id_alt == old_message_id_str)
             )
@@ -1050,6 +1079,7 @@ class DatabaseManager:
     def _locked_message_log(master_msg_id: str, *, include_alt: bool = False) -> Optional[MsgLog]:
         condition = MsgLog.master_msg_id == master_msg_id
         if include_alt:
+            # pyrefly: ignore[unsupported-operation]  # peewee operator
             condition |= MsgLog.master_msg_id_alt == master_msg_id
         query = MsgLog.select().where(condition)
         if isinstance(database.obj, PostgresqlDatabase):
@@ -1110,7 +1140,7 @@ class DatabaseManager:
             misc = pickle.loads(bytes(row.pickle)) if row.pickle else {}
             misc["aggregate"] = saved
             row.text = aggregate["confirmed_text"]
-            columns = [MsgLog.pickle, MsgLog.text]
+            columns: list[Field[Any]] = [MsgLog.pickle, MsgLog.text]
             picture = next((message for member in saved["children"]
                             if shown_media(member, message := member_message(member))), None)
             if picture:
@@ -1189,7 +1219,7 @@ class DatabaseManager:
                 raise ValueError("The source member does not belong to this container.")
             change = apply_member_event(previous, MemberEvent.REDIRECT, member)
             if not change.changed:
-                replacement = self.get_msg_log(master_msg_id=previous["replacement_master_msg_id"])
+                replacement = self.get_msg_log(master_msg_id=cast("TgChatMsgIDStr | None", previous["replacement_master_msg_id"]))
                 if replacement is None:
                     raise ValueError("The confirmed replacement is missing.")
                 return replacement
@@ -1235,7 +1265,7 @@ class DatabaseManager:
 
     @observe_database_method("get_container_members")
     def get_container_members(self, master_msg_id: str) -> List[SourceMember]:
-        row = self.get_msg_log(master_msg_id=master_msg_id)
+        row = self.get_msg_log(master_msg_id=TgChatMsgIDStr(master_msg_id))
         if row is None:
             return []
         if row.aggregate:
@@ -1245,19 +1275,22 @@ class DatabaseManager:
     @observe_database_method("get_source_message_logs")
     def get_source_message_logs(self, origin_uid: str, source_id: str) -> List[MsgLog]:
         """Read saved source snapshots so status-only events can resolve their current destination."""
+        # pyrefly: ignore[bad-argument-count, bad-argument-type]  # peewee operator
         return list(MsgLog.select().where(MsgLog.master_msg_id.in_(self._source_message_ids(origin_uid, source_id)))
             .order_by(MsgLog.time.desc(nulls="LAST")))
 
     @staticmethod
-    def _source_message_ids(origin_uid: str, source_id: str):
+    def _source_message_ids(origin_uid: str, source_id: str) -> ModelCompoundSelectQuery:
         """Ids of the logs for one source message, found through the source indexes only.
 
         Matching both sources in one OR condition forces PostgreSQL to scan every log row,
         so each source is searched on its own and the ids are merged.
         """
         mapped = MsgLogMember.select(MsgLogMember.master_msg_id).where(
+            # pyrefly: ignore[unsupported-operation]  # peewee operator
             (MsgLogMember.slave_origin_uid == origin_uid) & (MsgLogMember.slave_message_id == source_id))
         direct = MsgLog.select(MsgLog.master_msg_id).where(
+            # pyrefly: ignore[unsupported-operation]  # peewee operator
             (MsgLog.slave_origin_uid == origin_uid) & (MsgLog.slave_message_id == source_id))
         return mapped | direct
 
@@ -1269,6 +1302,7 @@ class DatabaseManager:
         Legacy independent messages return a None member and keep their ordinary
         restoration path. Ambiguous active mappings require explicit selection.
         """
+        # pyrefly: ignore[bad-argument-count, bad-argument-type]  # peewee operator
         rows = MsgLog.select().where(MsgLog.master_msg_id.in_(self._source_message_ids(slave_origin_uid, slave_msg_id)))
         candidates = []
         topic = str(message_thread_id) if message_thread_id is not None else None
@@ -1331,6 +1365,7 @@ class DatabaseManager:
                 return next((row for row in self.get_source_message_logs(replaced.slave_origin_uid, replaced.slave_message_id)
                              if row.aggregate and row.master_msg_id.rsplit(".", 1)[0] == chat_id), None) if replaced else None
             else:
+                # pyrefly: ignore[unsupported-operation]  # peewee operator
                 return MsgLog.select().where((MsgLog.slave_message_id == slave_msg_id) &
                                              (MsgLog.slave_origin_uid == slave_origin_uid)
                                              ).order_by(MsgLog.time.desc(nulls="LAST")).first()
@@ -1352,7 +1387,7 @@ class DatabaseManager:
             raise ValueError("Both slave_channel_id and slave_chat_id should be provided.")
         try:
             return SlaveChatInfo.select() \
-                .where((SlaveChatInfo.slave_channel_id == slave_channel_id) &
+                .where((SlaveChatInfo.slave_channel_id == slave_channel_id) &  # pyrefly: ignore[unsupported-operation]  # peewee operator
                        (SlaveChatInfo.slave_chat_uid == slave_chat_uid) &
                        (SlaveChatInfo.slave_chat_group_id == slave_chat_group_id)).first()
         except DoesNotExist:
@@ -1409,7 +1444,7 @@ class DatabaseManager:
     def delete_slave_chat_info(self, slave_channel_id: ModuleID, slave_chat_uid: ChatID, slave_chat_group_id: Optional[ChatID] = None):
         with self._chat_settings_lock:
             deleted = SlaveChatInfo.delete() \
-                .where((SlaveChatInfo.slave_channel_id == slave_channel_id) &
+                .where((SlaveChatInfo.slave_channel_id == slave_channel_id) &  # pyrefly: ignore[unsupported-operation]  # peewee operator
                        (SlaveChatInfo.slave_chat_uid == slave_chat_uid) &
                        (SlaveChatInfo.slave_chat_group_id == slave_chat_group_id)).execute()
             if slave_chat_group_id is None:
@@ -1427,6 +1462,7 @@ class DatabaseManager:
             if self.get_slave_chat_info(chat.module_id, chat.uid) is None:
                 self.set_slave_chat_info(chat)
             SlaveChatInfo.update(text_aggregation_enabled=enabled).where(
+                # pyrefly: ignore[unsupported-operation]  # peewee operator
                 (SlaveChatInfo.slave_channel_id == chat.module_id) &
                 (SlaveChatInfo.slave_chat_uid == chat.uid) &
                 SlaveChatInfo.slave_chat_group_id.is_null()
@@ -1444,13 +1480,14 @@ class DatabaseManager:
             if self.get_slave_chat_info(chat.module_id, chat.uid) is None:
                 self.set_slave_chat_info(chat)
             SlaveChatInfo.update(**applied).where(
+                # pyrefly: ignore[unsupported-operation]  # peewee operator
                 (SlaveChatInfo.slave_channel_id == chat.module_id) &
                 (SlaveChatInfo.slave_chat_uid == chat.uid) &
                 SlaveChatInfo.slave_chat_group_id.is_null()
             ).execute()
 
     @observe_database_method("get_recent_slave_chats")
-    def get_recent_slave_chats(self, master_chat_id: TelegramChatID, limit=5) -> List[EFBChannelChatIDStr]:
+    def get_recent_slave_chats(self, master_chat_id: TelegramChatID, limit: int = 5) -> List[EFBChannelChatIDStr]:
         query = MsgLog \
             .select(MsgLog.slave_origin_uid, fn.MAX(MsgLog.time)) \
             .where(MsgLog.master_msg_id.startswith("{}.".format(master_chat_id))) \
@@ -1488,7 +1525,9 @@ class DatabaseManager:
         """
         rows = MsgLog.select(MsgLog.master_msg_id, MsgLog.slave_origin_uid, MsgLog.slave_message_id,
                              MsgLog.slave_member_uid, MsgLog.text) \
-            .where((MsgLog.slave_origin_uid == slave_origin_uid) & (MsgLog.time >= since)) \
+            .where(
+                # pyrefly: ignore[unsupported-operation]  # peewee operator
+                (MsgLog.slave_origin_uid == slave_origin_uid) & (MsgLog.time >= since)) \
             .order_by(MsgLog.time.desc(nulls="LAST")).limit(limit)
         found: dict[tuple[str, str], tuple[str, str, str | None, str | None]] = {}
         containers: list[str] = []
@@ -1503,6 +1542,7 @@ class DatabaseManager:
                 containers.append(row.master_msg_id)
         if containers:
             combined = {member.master_msg_id for member in MsgLogMember.select(MsgLogMember.master_msg_id).where(
+                # pyrefly: ignore[bad-argument-count, bad-argument-type]  # peewee operator
                 MsgLogMember.master_msg_id.in_(containers)).distinct()}
             containers = [master_msg_id for master_msg_id in containers if master_msg_id in combined]
         if len(containers) > 5:
@@ -1543,6 +1583,7 @@ class DatabaseManager:
         if after is None or after[0] is None:
             unknown = base.where(MsgLog.time.is_null(True)).order_by(MsgLog.master_msg_id)
             if after is not None:
+                # pyrefly: ignore[unsupported-operation]  # peewee operator
                 unknown = unknown.where(MsgLog.master_msg_id > after[1])
             pages.append(unknown)
         known = base.where(MsgLog.time.is_null(False)).order_by(MsgLog.time, MsgLog.master_msg_id)
@@ -1563,14 +1604,17 @@ class DatabaseManager:
         slave_chat_id: EFBChannelChatIDStr,
         target_chat_id: int,
         message_thread_id: Optional[TelegramTopicID] = None,
-    ):
+    ) -> Expression:
         thread_value = str(message_thread_id) if message_thread_id is not None else None
         base_filter = (
+            # pyrefly: ignore[unsupported-operation]  # peewee operator
             (HistoryMigrationEntry.slave_chat_id == str(slave_chat_id)) &
             (HistoryMigrationEntry.target_chat_id == str(target_chat_id))
         )
         if thread_value is None:
+            # pyrefly: ignore[unsupported-operation]  # peewee operator
             return base_filter & HistoryMigrationEntry.message_thread_id.is_null(True)
+        # pyrefly: ignore[unsupported-operation]  # peewee operator
         return base_filter & (HistoryMigrationEntry.message_thread_id == thread_value)
 
     @observe_database_method("replace_history_migration_entries")
@@ -1579,7 +1623,7 @@ class DatabaseManager:
         slave_chat_id: EFBChannelChatIDStr,
         target_chat_id: int,
         message_thread_id: Optional[TelegramTopicID],
-        entries: Iterable[Dict[str, object]],
+        entries: Iterable[Mapping[str, object]],
     ) -> int:
         target_filter = self._history_migration_target_filter(
             slave_chat_id,
@@ -1641,6 +1685,7 @@ class DatabaseManager:
             for batch in chunked(positions, 32):
                 with database.atomic():
                     HistoryMigrationEntry.update(position=Case(HistoryMigrationEntry.id, batch)).where(
+                        # pyrefly: ignore[bad-argument-count, bad-argument-type]  # peewee operator
                         HistoryMigrationEntry.id.in_([identifier for identifier, _ in batch]),
                     ).execute()
             # Publishing one pointer makes the entire replacement visible.
@@ -1655,39 +1700,46 @@ class DatabaseManager:
                                      HistoryMigrationTarget.message_thread_id],
                     update={HistoryMigrationTarget.generation: generation},
                 ).execute()
+        # pyrefly: ignore[unsupported-operation]  # peewee operator
         obsolete = target_filter & (HistoryMigrationEntry.generation != generation)
         after_id = 0
         while True:
             ids = [row.id for row in HistoryMigrationEntry.select(HistoryMigrationEntry.id)
+                   # pyrefly: ignore[unsupported-operation]  # peewee operator
                    .where(obsolete & (HistoryMigrationEntry.id > after_id))
                    .order_by(HistoryMigrationEntry.id).limit(32)]
             if not ids:
                 break
+            # pyrefly: ignore[bad-argument-count, bad-argument-type]  # peewee operator
             HistoryMigrationEntry.delete().where(HistoryMigrationEntry.id.in_(ids)).execute()
             after_id = ids[-1]
         return count
 
     @staticmethod
-    def _history_entry_target():
+    def _history_entry_target() -> ModelSelect[HistoryMigrationTarget]:
         return HistoryMigrationTarget.select(HistoryMigrationTarget.generation).where(
+            # pyrefly: ignore[unsupported-operation]  # peewee operator
             (HistoryMigrationTarget.slave_chat_id == HistoryMigrationEntry.slave_chat_id) &
             (HistoryMigrationTarget.target_chat_id == HistoryMigrationEntry.target_chat_id) &
             (HistoryMigrationTarget.message_thread_id == fn.COALESCE(HistoryMigrationEntry.message_thread_id, ""))
         )
 
-    def _reclaim_inactive_history_at_startup(self):
+    def _reclaim_inactive_history_at_startup(self) -> None:
         # The data-directory lock is held and this manager has not been exposed
         # to preparation workers yet. Never run this sweep during preparation.
         after_id = 0
         while True:
-            rows = list(HistoryMigrationEntry.select(
+            # The stubs say dicts() still yields models.
+            rows = cast("list[dict[str, Any]]", list(HistoryMigrationEntry.select(
                 HistoryMigrationEntry.id, HistoryMigrationEntry.generation,
                 self._history_entry_target().alias("published_generation"),
-            ).where(HistoryMigrationEntry.id > after_id).order_by(HistoryMigrationEntry.id).limit(256).dicts())
+            # pyrefly: ignore[unsupported-operation]  # peewee operator
+            ).where(HistoryMigrationEntry.id > after_id).order_by(HistoryMigrationEntry.id).limit(256).dicts()))
             if not rows:
                 return
             obsolete = [row["id"] for row in rows if row["generation"] != row["published_generation"]]
             if obsolete:
+                # pyrefly: ignore[bad-argument-count, bad-argument-type]  # peewee operator
                 HistoryMigrationEntry.delete().where(HistoryMigrationEntry.id.in_(obsolete)).execute()
             after_id = rows[-1]["id"]
 
@@ -1719,14 +1771,14 @@ class DatabaseManager:
         return HistoryMigrationEntry.get_by_id(published_id) if published_id is not None else None
 
     @observe_database_method("get_pending_history_migration_targets")
-    def get_pending_history_migration_targets(self) -> List[Tuple[int, Optional[int]]]:
+    def get_pending_history_migration_targets(self) -> List[Tuple[int, Optional[TelegramTopicID]]]:
         """Return every (target chat, topic) pair that still has unpublished entries.
 
         Replay is serialized per topic, not per chat, so this is the set that
         deserves its own replay lane.
         """
         pairs = {
-            (int(row.target_chat_id), int(row.message_thread_id) if row.message_thread_id else None)
+            (int(row.target_chat_id), TelegramTopicID(int(row.message_thread_id)) if row.message_thread_id else None)
             for row in HistoryMigrationTarget.select(
                 HistoryMigrationTarget.target_chat_id, HistoryMigrationTarget.message_thread_id,
             )
@@ -1751,12 +1803,14 @@ class DatabaseManager:
             message_thread_id,
         )
         generation = HistoryMigrationTarget.select(HistoryMigrationTarget.generation).where(
+            # pyrefly: ignore[unsupported-operation]  # peewee operator
             (HistoryMigrationTarget.slave_chat_id == str(slave_chat_id)) &
             (HistoryMigrationTarget.target_chat_id == str(target_chat_id)) &
             (HistoryMigrationTarget.message_thread_id == (str(message_thread_id) if message_thread_id is not None else ""))
         )
         query = (
             HistoryMigrationEntry.select()
+            # pyrefly: ignore[unsupported-operation]  # peewee operator
             .where(target_filter & (HistoryMigrationEntry.generation == generation))
             .order_by(HistoryMigrationEntry.position.asc(), HistoryMigrationEntry.id.asc())
         )
@@ -1775,6 +1829,7 @@ class DatabaseManager:
             for batch in chunked(entry_ids, 100):
                 for entry in HistoryMigrationEntry.select(
                     HistoryMigrationEntry.id, HistoryMigrationEntry.generation,
+                # pyrefly: ignore[bad-argument-count, bad-argument-type]  # peewee operator
                 ).where(HistoryMigrationEntry.id.in_(batch)):
                     keys[entry.id] = entry.ownership_key
         return [keys[identifier] for identifier in entry_ids]
@@ -1784,6 +1839,7 @@ class DatabaseManager:
         with connection_scope(self._managed_database):
             return {entry.ownership_key for entry in HistoryMigrationEntry.select(
                 HistoryMigrationEntry.id, HistoryMigrationEntry.generation,
+            # pyrefly: ignore[bad-argument-count, bad-argument-type]  # peewee operator
             ).where(HistoryMigrationEntry.id.in_(ids))} & set(keys)
 
     @observe_database_method("delete_history_migration_entry")

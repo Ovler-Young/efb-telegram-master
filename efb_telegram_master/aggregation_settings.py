@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Optional
 
 from ehforwarderbot.types import ChatID
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
-from telegram.ext import CallbackContext, CallbackQueryHandler, CommandHandler
+from telegram.ext import ContextTypes, CallbackQueryHandler, CommandHandler
 
 from . import utils
 from .locale_mixin import LocaleMixin
@@ -19,7 +19,7 @@ from .selection_session import (
     find_session,
     is_owner,
 )
-from .utils import EFBChannelChatIDStr
+from .utils import EFBChannelChatIDStr, TelegramChatID, TelegramTopicID
 
 if TYPE_CHECKING:
     from . import TelegramChannel
@@ -40,7 +40,7 @@ class ChatSelection:
 class AggregationSettings(LocaleMixin):
     PAGE_SIZE = 8
 
-    def __init__(self, channel: 'TelegramChannel'):
+    def __init__(self, channel: 'TelegramChannel') -> None:
         self.channel = channel
         self.bot = channel.bot_manager
         self.sessions: dict[str, ChatSelection] = {}
@@ -55,10 +55,11 @@ class AggregationSettings(LocaleMixin):
         if message.chat.type not in ('group', 'supergroup'):
             return []
         if message.is_topic_message or message.message_thread_id is not None:
-            origin = self.channel.db.get_topic_slave(message.chat.id, message.message_thread_id or 1)
+            origin = self.channel.db.get_topic_slave(
+                TelegramChatID(message.chat.id), TelegramTopicID(message.message_thread_id or 1))
             return [origin] if origin else []
         if message.chat.is_forum:
-            origin = self.channel.db.get_topic_slave(message.chat.id, 1)
+            origin = self.channel.db.get_topic_slave(TelegramChatID(message.chat.id), TelegramTopicID(1))
             return [origin] if origin else []
         return list(dict.fromkeys(self.channel.db.get_chat_assoc(
             master_uid=utils.chat_id_to_str(self.channel.channel_id, ChatID(str(message.chat.id))))))
@@ -98,7 +99,7 @@ class AggregationSettings(LocaleMixin):
             rows.append(navigation)
         return InlineKeyboardMarkup(rows)
 
-    def command(self, update: Update, context: CallbackContext):
+    def command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> Message | None:
         user, message = update.effective_user, update.effective_message
         if user is None or user.id not in self.channel.config['admins'] or message is None:
             return
@@ -121,7 +122,7 @@ class AggregationSettings(LocaleMixin):
             selection.message_id = sent.message_id
             self.sessions[token] = selection
 
-    def callback(self, update: Update, context: CallbackContext):
+    def callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool | None:
         query, user, message = update.callback_query, update.effective_user, update.effective_message
         if query is None or user is None or message is None:
             return

@@ -6,8 +6,8 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Tuple
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.ext import CallbackContext, CallbackQueryHandler
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram.ext import ContextTypes, CallbackQueryHandler
 
 from .aggregate import (
     MemberStatus, SourceMember, member_identity, member_message, shown_media, utf16_length, whole_message,
@@ -21,7 +21,7 @@ from .selection_session import (
     is_owner,
 )
 from . import utils
-from .utils import EFBChannelChatIDStr
+from .utils import EFBChannelChatIDStr, TelegramChatID, TgChatMsgIDStr
 
 if TYPE_CHECKING:
     from . import TelegramChannel
@@ -42,7 +42,7 @@ def _whole_messages(children: list[SourceMember]) -> dict[object, list[SourceMem
 
 def current_source_route(channel: 'TelegramChannel', origin: str) -> Tuple[int, Optional[str]]:
     """Read the current source association without creating a topic."""
-    associations = channel.db.get_chat_assoc(slave_uid=origin)
+    associations = channel.db.get_chat_assoc(slave_uid=EFBChannelChatIDStr(origin))
     forum = None
     if channel.topic_group:
         module_id, chat_id, _ = utils.chat_id_str_to_id(EFBChannelChatIDStr(origin))
@@ -52,14 +52,15 @@ def current_source_route(channel: 'TelegramChannel', origin: str) -> Tuple[int, 
                                       utils.chat_type_of(chat) if chat else None, channel.db)
     target = int(utils.chat_id_str_to_id(associations[0])[1]) if associations else int(
         forum or channel.config['admins'][0])
-    topic = channel.db.get_topic_thread_id(slave_uid=origin, topic_chat_id=target) if forum else None
+    topic = channel.db.get_topic_thread_id(
+        slave_uid=EFBChannelChatIDStr(origin), topic_chat_id=TelegramChatID(target)) if forum else None
     return target, str(topic) if topic is not None else None
 
 
 @dataclass
 class MemberSelection:
     update: Update
-    context: CallbackContext
+    context: ContextTypes.DEFAULT_TYPE
     destination: str
     method: str
     target_id: str
@@ -73,7 +74,7 @@ class MemberSelection:
 class SourceMemberSelector:
     PAGE_SIZE = 8
 
-    def __init__(self, processor: 'MasterMessageProcessor'):
+    def __init__(self, processor: 'MasterMessageProcessor') -> None:
         self.processor = processor
         self.sessions: dict[str, MemberSelection] = {}
         self.lock = threading.RLock()
@@ -130,7 +131,7 @@ class SourceMemberSelector:
                    if item['start'] <= start and end <= item['end']]
         return (matches[0]['origin_uid'], matches[0]['source_id']) if len(matches) == 1 else None
 
-    def select(self, update: Update, context: CallbackContext, target: 'MsgLog', destination: str,
+    def select(self, update: Update, context: ContextTypes.DEFAULT_TYPE, target: 'MsgLog', destination: str,
                method: str, selected_identity: Optional[SourceIdentity] = None) -> Optional['ETMMsg']:
         if selected_identity is None and target.source_member:
             selected_identity = member_identity(target.source_member)
@@ -156,7 +157,7 @@ class SourceMemberSelector:
         self.show(update, context, target, destination, method)
         return None
 
-    def show(self, update: Update, context: CallbackContext, target: 'MsgLog', destination: str, method: str):
+    def show(self, update: Update, context: ContextTypes.DEFAULT_TYPE, target: 'MsgLog', destination: str, method: str) -> Message | None:
         user = update.effective_user
         if user is None or user.id not in self.processor.channel.config['admins']:
             return
@@ -185,7 +186,7 @@ class SourceMemberSelector:
                 self.sessions.pop(token, None)
                 raise
 
-    def keyboard(self, token: str, session: MemberSelection, target: 'MsgLog', page: int):
+    def keyboard(self, token: str, session: MemberSelection, target: 'MsgLog', page: int) -> InlineKeyboardMarkup:
         aggregate = target.aggregate
         assert aggregate is not None
         wholes = {member_identity(parts[0]): parts for parts in _whole_messages(aggregate['children']).values()}
@@ -204,7 +205,7 @@ class SourceMemberSelector:
         rows.append(navigation)
         return InlineKeyboardMarkup(rows)
 
-    def callback(self, update: Update, context: CallbackContext):
+    def callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         query = update.callback_query
         user = update.effective_user
         if query is None:
@@ -219,7 +220,7 @@ class SourceMemberSelector:
                 return self.processor.bot.answer_callback_query(query.id, text=self.processor._(
                     'This selection has expired or belongs to another user. Please retry the reply or /rm.'))
             token, action, argument = parts[1:]
-            target = self.processor.db.get_msg_log(master_msg_id=session.target_id)
+            target = self.processor.db.get_msg_log(master_msg_id=TgChatMsgIDStr(session.target_id))
             if target is None or not target.aggregate or not argument.isdecimal():
                 return self.processor.bot.answer_callback_query(query.id, text=self.processor._(
                     'This selection has expired. Please retry the reply or /rm.'))

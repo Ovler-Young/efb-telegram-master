@@ -16,12 +16,16 @@ jobs:
       uses: actions/setup-python@v1
       with:
         python-version: "3.10"
+    - name: Set up uv
+      uses: astral-sh/setup-uv@v10.4.2
     - name: Install dependencies
+      # Outside the checkout, which "Setup directories" moves.
+      env:
+        UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/venv
       run: |
-        python -m pip install --upgrade pip
-        pip install '.[test]'
-        pip install sphinx sphinx-intl pandoc doit
-        pip install https://github.com/blueset/restbuilder/archive/master.zip
+        uv sync --locked --no-install-project
+        uv pip install --python "$RUNNER_TEMP/venv/bin/python" sphinx-intl pandoc https://github.com/blueset/restbuilder/archive/master.zip
+        echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
     - name: Install binary dependencies
       run: |
         wget https://artifacts.crowdin.com/repo/deb/crowdin.deb -O crowdin.deb
