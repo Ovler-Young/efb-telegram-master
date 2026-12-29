@@ -41,7 +41,7 @@ class SourceSplit(TypedDict):
     row_id: int
     before: AggregationContext | None
     after: AggregationContext | None
-    tail: int | None
+    tail: NotRequired[int | None]  # Only source_split() sets it.
 
 
 class AggregationContext(TypedDict):
