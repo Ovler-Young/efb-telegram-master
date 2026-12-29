@@ -433,7 +433,7 @@ With `TEST_POSTGRES_HOST`, `TEST_POSTGRES_PORT`, `TEST_POSTGRES_DB`,
 `TEST_POSTGRES_USER` and `TEST_POSTGRES_PASSWORD` pointing at a test server:
 
 ```sh
-python -m pytest --mode=unit \
+uv run pytest --mode=unit \
   tests/unit/test_database_safety.py \
   tests/unit/test_database_performance.py \
   tests/unit/test_db_migrations.py \
@@ -445,8 +445,8 @@ python -m pytest --mode=unit \
 The CI job's full file list is in `.github/workflows/tests.yml`; it adds the delivery,
 history, scheduler, aggregation and queue report tests to the files above.
 
-Alternatively, on a supported development platform, install the optional test
-utility `pgserver` along with `.[tests,tgs,postgresql]`; the acceptance fixtures
+Alternatively, on a supported development platform, run `uv sync --all-extras`
+and install the optional test utility with `uv pip install pgserver`; the acceptance fixtures
 start an isolated PostgreSQL server automatically. Every test uses its own target
 schema. Coverage includes forced process death before and after commit, active
 WAL, old archive preservation, divergent recovery, missing historical columns,

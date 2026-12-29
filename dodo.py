@@ -119,12 +119,12 @@ def task_bump_version():
                 ]
             }
         ],
-        "task_dep": ["test", "mypy", "commit_lang_file"]
+        "task_dep": ["test", "pyrefly", "commit_lang_file"]
     }
 
 
-def task_mypy():
-    actions = [f"mypy -p {PACKAGE} --ignore-missing-imports"]
+def task_pyrefly():
+    actions = ["pyrefly check"]
     sources = glob.glob(f"./{PACKAGE}/**/*.py", recursive=True)
     sources = [i for i in sources if "__version__.py" not in i]
     return {
@@ -147,12 +147,7 @@ def task_test():
 
 def task_build():
     return {
-        "actions": [
-            f"mv {PACKAGE}.egg-info {PACKAGE}.egg-info.bak",
-            "python setup.py sdist bdist_wheel",
-            f"rm -rf build {PACKAGE}.egg-info",
-            f"mv {PACKAGE}.egg-info.bak {PACKAGE}.egg-info",
-        ],
+        "actions": ["uv build"],
         "task_dep": ["test", "msgfmt", "bump_version"]
     }
 
