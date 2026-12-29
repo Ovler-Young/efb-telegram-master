@@ -152,7 +152,7 @@ def encode_aggregation(context: AggregationContext) -> bytes:
     return AGGREGATION_VERSION + pickle.dumps(context, protocol=5)
 
 
-def decode_aggregation(payload: bytes) -> AggregationContext | None:
+def decode_aggregation(payload: bytes | None) -> AggregationContext | None:
     if not payload or payload[:1] != AGGREGATION_VERSION:
         return None
     with io.BytesIO(payload) as stream:
