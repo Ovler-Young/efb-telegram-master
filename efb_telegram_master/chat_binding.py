@@ -1666,7 +1666,7 @@ class ChatBindingManager(LocaleMixin):
                 if not picture or outline is None:
                     continue
                 # Setting even an identical photo posts a service message in the group.
-                changed = self._picture_changed(info and info.applied_group_photo, str(tg_chat_id), outline)
+                changed = self._picture_changed(info.applied_group_photo if info else None, str(tg_chat_id), outline)
                 if changed is None:
                     self.db.set_applied(chat, applied_group_photo=f"{tg_chat_id} {outline.hex()}")
                 elif changed:
@@ -1674,7 +1674,7 @@ class ChatBindingManager(LocaleMixin):
             if forum_id is not None:
                 thread_id = self.db.get_topic_thread_id(slave_uid, forum_id)
                 topic = f"{forum_id} {thread_id}"
-                changed = self._picture_changed(info and info.applied_topic_photo, topic, outline) if outline else False
+                changed = self._picture_changed(info.applied_topic_photo if info else None, topic, outline) if outline else False
                 if thread_id is not None and (changed or topic in renamed):
                     self._update_single_topic_info(forum_id, thread_id, slave_uid, rename=False, paced=True)
                 elif changed is None and outline:
@@ -2227,7 +2227,7 @@ class ChatBindingManager(LocaleMixin):
             'Sticker': ('send_sticker', 'sticker'), 'AnimatedSticker': ('send_sticker', 'sticker'),
             'VideoSticker': ('send_sticker', 'sticker'),
         }
-        media_call = media_arguments.get(source.media_type)
+        media_call = media_arguments.get(source.media_type or "")
         if media_call is not None and source.file_id:
             operation, argument = media_call
             fallback = {argument: source.file_id}

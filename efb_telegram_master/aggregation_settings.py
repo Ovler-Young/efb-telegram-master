@@ -19,7 +19,7 @@ from .selection_session import (
     find_session,
     is_owner,
 )
-from .utils import EFBChannelChatIDStr
+from .utils import EFBChannelChatIDStr, TelegramChatID, TelegramTopicID
 
 if TYPE_CHECKING:
     from . import TelegramChannel
@@ -55,10 +55,11 @@ class AggregationSettings(LocaleMixin):
         if message.chat.type not in ('group', 'supergroup'):
             return []
         if message.is_topic_message or message.message_thread_id is not None:
-            origin = self.channel.db.get_topic_slave(message.chat.id, message.message_thread_id or 1)
+            origin = self.channel.db.get_topic_slave(
+                TelegramChatID(message.chat.id), TelegramTopicID(message.message_thread_id or 1))
             return [origin] if origin else []
         if message.chat.is_forum:
-            origin = self.channel.db.get_topic_slave(message.chat.id, 1)
+            origin = self.channel.db.get_topic_slave(TelegramChatID(message.chat.id), TelegramTopicID(1))
             return [origin] if origin else []
         return list(dict.fromkeys(self.channel.db.get_chat_assoc(
             master_uid=utils.chat_id_to_str(self.channel.channel_id, ChatID(str(message.chat.id))))))

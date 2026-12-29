@@ -67,7 +67,7 @@ def link_text(attributes: LinkAttribute, body: str, *, as_html: bool = False) ->
     return text + ("\n\n" + body if body else "")
 
 
-def removal_edit(media_type: str, text: str, *, prefix: str = "", link: Optional[LinkAttribute] = None) -> tuple[str, dict[str, object]]:
+def removal_edit(media_type: Optional[str], text: str, *, prefix: str = "", link: Optional[LinkAttribute] = None) -> tuple[str, dict[str, object]]:
     """Retain the Telegram message and edit its text, its media caption, or a sticker's buttons."""
     if link is not None:
         text = link_text(link, text)
