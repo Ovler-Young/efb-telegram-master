@@ -17,14 +17,17 @@ from . import queued_log
 from .custom_emoji import AuthorEmojiHeader, UserEmoji, body_custom_emoji, custom_emoji_tag
 from .message import ETMMsg
 from .msg_type import TGMsgType
-from .outbound import RICH_MEDIA_LIMIT, RICH_MEDIA_SLOT
+from .outbound import RICH_MEDIA_LIMIT, RICH_MEDIA_SLOT, RICH_MEDIA_TAGS
 from .queued_log import message_part
 from .utils import (
     DEFAULT_TIMEZONE, EFBChannelChatIDStr, chat_id_str_to_id, chat_id_to_str, format_message_time, removed_text,
 )
 
 
-RICH_TEXT_LENGTH = 32768  # Telegram's limit for a text with files in it.
+RICH_TEXT_LENGTH = 32768  # Telegram refuses a text with files in it that shows more characters.
+# The Bot API server cuts the HTML of such a message to this many bytes of UTF-8, tags and all, and says nothing;
+# the files after the cut are lost (TDLib's clean_input_string).
+RICH_HTML_BYTES = 34996
 # A bot can send about 10 GIFs in five minutes, and Telegram refuses a message with more of them every time.
 # The number is measured, Telegram does not publish it. 5 also go through if the bot sent a few GIFs just before.
 # Only uploads count, not a GIF that is sent by its file ID.
@@ -270,6 +273,23 @@ def length_limit(confirmed: Optional[AggregatePayload], files: int, rich: bool =
     return RICH_TEXT_LENGTH if files else int(MessageLimit.MAX_TEXT_LENGTH)
 
 
+def rich_html_bytes(text_html: str, files: int) -> int:
+    """The size of the HTML that goes to Telegram for a text with files in it, at most.
+
+    As it is sent, a line break is "<br/>", each slot holds the tag of its file or less, and an edit may add a
+    three-byte character in front.
+    """
+    tag = max(len(tag.format(RICH_MEDIA_LIMIT - 1)) for tag in RICH_MEDIA_TAGS.values())
+    return len(text_html.encode()) + 4 * text_html.count("\n") + (tag - len(RICH_MEDIA_SLOT)) * files + 3
+
+
+def within_length(rendered: RenderedAggregate, confirmed: Optional[AggregatePayload], spare_bytes: int = 0) -> bool:
+    """Whether Telegram takes the whole text, leaving ``spare_bytes`` of the HTML of a text with files unused."""
+    files = len(rendered.media)
+    return (len(rendered.text) <= length_limit(confirmed, files, rendered.rich)
+            and (not files or rich_html_bytes(rendered.html, files) + spare_bytes <= RICH_HTML_BYTES))
+
+
 def render_members(members: List[SourceMember], *, admin_id: Optional[int] = None,
                    history: bool = False, display_timezone: ZoneInfo = DEFAULT_TIMEZONE,
                    confirmed: Optional[AggregatePayload] = None,
@@ -380,18 +400,20 @@ def render_members(members: List[SourceMember], *, admin_id: Optional[int] = Non
             html_parts.append(visible_html)
     if not text_parts:
         return RenderedAggregate("[message removed]", "[message removed]", [], [])
-    if (not history and not _compact_status and
-            len("\n\n".join(text_parts)) > length_limit(confirmed, len(media), rich) and
+    rendered = RenderedAggregate("\n\n".join(html_parts), "\n\n".join(text_parts), ranges, media, rich)
+    if (not history and not _compact_status and not within_length(rendered, confirmed) and
             any(member["status"] == MemberStatus.REDIRECTED for member in members)):
         return render_members(members, admin_id=admin_id, display_timezone=display_timezone,
                               confirmed=confirmed, author_emoji=author_emoji, _compact_status=True)
-    return RenderedAggregate("\n\n".join(html_parts), "\n\n".join(text_parts), ranges, media, rich)
+    return rendered
 
 
 def make_aggregate(members: List[SourceMember], revision: int, *,
                    admin_id: Optional[int] = None, display_timezone: ZoneInfo = DEFAULT_TIMEZONE,
-                   confirmed: Optional[AggregatePayload] = None) -> AggregatePayload:
-    rendered = render_members(members, admin_id=admin_id, display_timezone=display_timezone, confirmed=confirmed)
+                   confirmed: Optional[AggregatePayload] = None,
+                   author_emoji: Callable[[str], UserEmoji | None] | None = None) -> AggregatePayload:
+    rendered = render_members(members, admin_id=admin_id, display_timezone=display_timezone, confirmed=confirmed,
+                              author_emoji=author_emoji)
     aggregate = AggregatePayload(format_version=1, revision=revision, children=members,
                                  confirmed_text=rendered.text, confirmed_ranges=rendered.ranges)
     if confirmed and confirmed.get("caption"):
@@ -403,20 +425,36 @@ def aggregate_fits(members: List[SourceMember], *, max_members: int = 200,
                    max_payload_bytes: int = 256 * 1024, max_animations: int = ANIMATION_LIMIT,
                    admin_id: Optional[int] = None,
                    include_redirected_payload: bool = True, display_timezone: ZoneInfo = DEFAULT_TIMEZONE,
-                   confirmed: Optional[AggregatePayload] = None) -> bool:
+                   confirmed: Optional[AggregatePayload] = None,
+                   author_emoji: Callable[[str], UserEmoji | None] | None = None) -> bool:
     """Enforce display/member limits and saved payload capacity.
 
     Redirected members retain their full snapshots after replacement confirmation;
     fixed-container updates can omit them from payload capacity.
+
+    ``include_redirected_payload`` is False for such an update of a message that is in the chat already.
     """
     payload_members = members if include_redirected_payload else [
         member for member in members if member["status"] != MemberStatus.REDIRECTED]
-    rendered = render_members(members, admin_id=admin_id, display_timezone=display_timezone, confirmed=confirmed)
+
+    def render(shown: List[SourceMember]) -> RenderedAggregate:
+        return render_members(shown, admin_id=admin_id, display_timezone=display_timezone, confirmed=confirmed,
+                              author_emoji=author_emoji)
+
+    rendered = render(members)
     files = len(rendered.media)
+    updating = not include_redirected_payload
+    # A message keeps room for every text to be struck through, as a removal cannot go anywhere else.
+    fits_length = within_length(rendered, confirmed, 0 if updating else len("<s></s>") * len(members))
+    if not fits_length and updating and confirmed:
+        # An older version of ETM could deliver one with more HTML than Telegram keeps; it still takes changes.
+        saved = render(confirmed["children"])
+        fits_length = (not within_length(saved, confirmed) and
+                       len(rendered.text) <= length_limit(confirmed, files, rendered.rich))
     return (len(members) <= max_members and
             # Telegram cannot turn a photo with a caption into a text with files in it.
             files <= (1 if confirmed and confirmed.get("caption") else RICH_MEDIA_LIMIT) and
             sum(kind == TGMsgType.Animation and not isinstance(file, str) for kind, file in rendered.media)
             <= max_animations and
-            len(rendered.text) <= length_limit(confirmed, files, rendered.rich) and
+            fits_length and
             len(pickle.dumps(payload_members, protocol=5)) <= max_payload_bytes)

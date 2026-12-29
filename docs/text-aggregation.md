@@ -149,9 +149,12 @@ part is a member under one shared header.
   file goes out like one with several, with the file in its text, also if the
   text is longer than a caption. Telegram can add files to such a message later,
   but not to a photo.
-- Parts that exceed Telegram's limits (50 files or 32,768 characters) go out as
-  several messages in order. The cut is between two senders of a forwarded
-  record where possible.
+- Parts that exceed Telegram's limits (see [below](#how-long-a-message-with-files-can-be))
+  go out as several messages in order. The cut is between two senders of a
+  forwarded record where possible. When a source message with several files is
+  cut for its length, each piece keeps its files in its text, also a piece with
+  a single one. A single part that is too long for any such message is sent on
+  its own, shortened, with the whole text attached as a file.
 - The same happens to parts with more GIFs than `ANIMATION_LIMIT` in
   `aggregate.py`. A bot can send about 10 GIFs in five minutes, and Telegram
   refuses a message with more of them every time. A message that is already in
@@ -166,6 +169,23 @@ part is a member under one shared header.
   goes out on its own and its part shows `[message moved]`.
 - A reply in Telegram goes to the first part, without a menu, if everything in
   the message is from one sender.
+
+### How long a message with files can be
+
+Telegram has two limits for a text with files in it:
+
+| Limit | What happens above it |
+|---|---|
+| 32,768 characters of visible text. Tags and link addresses do not count, a line break counts as one. | Telegram refuses the message. |
+| 34,996 bytes of HTML in UTF-8, with every tag, link address and custom emoji, and `<br/>` for each line break. | The Bot API server cuts the HTML there without an error. Files after the cut are lost, and ETM holds the message as delivery unconfirmed. |
+
+ETM keeps every such message under both: a message that is full takes no more
+parts, texts or pictures, and an edit that no longer fits makes its member a
+message of its own. A Chinese character takes 3 bytes, so Chinese text reaches
+the second limit at about 11,000 characters.
+
+A message can also have 50 files. The limits of a text without files (4096
+characters) and of a caption (1024) count characters.
 
 ## Pictures in a row
 
@@ -194,7 +214,8 @@ as before.
   and ETM does not try again.
 - A message of another sender, a sticker, a file, a new Telegram message in the
   chat or a restart of ETM ends the run. A message that is full (50 files or
-  32,768 characters) does not: the next picture starts another message.
+  [too long](#how-long-a-message-with-files-can-be)) does not: the next picture
+  starts another message.
 - One call uploads at most `ANIMATION_LIMIT` GIFs. If more of them wait, the
   others join the message by the next edit. GIFs that Telegram already has do
   not count, so a run can have any number of them up to the 50 files.

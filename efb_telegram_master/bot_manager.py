@@ -37,7 +37,6 @@ from telegram import Message as TelegramMessage
 from telegram.ext import Application, ContextTypes, MessageHandler, TypeHandler, _jobqueue
 from telegram.request import HTTPXRequest
 
-from .aggregate import utf16_length
 from .auxiliary_bot import AuxiliaryBot
 from .aggregation_states import ContextKind
 from .bot_pool import BotPool
@@ -1591,7 +1590,7 @@ class TelegramBotManager(LocaleMixin):
         parse_mode = request.pop("parse_mode", None)
         caption = lead + _RICH_FILE.sub("", text)
         if (captioned and len(entries) == 1 and entries[0]["media"]["type"] != "voice_note"
-                and utf16_length(html.unescape(re.sub(r"<[^>]*>", "", caption))) <= _CAPTION_LIMIT):
+                and len(html.unescape(re.sub(r"<[^>]*>", "", caption))) <= _CAPTION_LIMIT):
             file = {**entries[0]["media"], "caption": caption, "parse_mode": parse_mode}
             if operation == "send_message":
                 kind, source = file.pop("type"), file.pop("media")
