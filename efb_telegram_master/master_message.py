@@ -13,7 +13,7 @@ import humanize
 from telegram import Update, Message, Chat, Contact, File
 from telegram.constants import FileSizeLimit
 from telegram.error import TelegramError
-from telegram.ext import MessageHandler, CallbackContext, CommandHandler
+from telegram.ext import MessageHandler, ContextTypes, CommandHandler
 from telegram.helpers import escape_markdown
 
 from ehforwarderbot import coordinator
@@ -35,7 +35,7 @@ from .queued_log import message_part
 from .utils import EFBChannelChatIDStr, TelegramChatID, TelegramMessageID, removal_edit
 
 ForumRoute = Tuple[Optional[EFBChannelChatIDStr]]
-QueuedMessage = Tuple[Update, CallbackContext, Optional[ForumRoute]]
+QueuedMessage = Tuple[Update, ContextTypes.DEFAULT_TYPE, Optional[ForumRoute]]
 
 if TYPE_CHECKING:
     from . import TelegramChannel
@@ -188,7 +188,7 @@ class MasterMessageProcessor(LocaleMixin):
         except Exception:
             self.logger.exception("The chats were not told of all messages that the stop cut off.")
 
-    def enqueue_message(self, update: Update, context: CallbackContext) -> None:
+    def enqueue_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         assert isinstance(update, Update)
 
         forum_route: Optional[ForumRoute] = None
@@ -212,7 +212,7 @@ class MasterMessageProcessor(LocaleMixin):
                         "ETM message worker is not running due to unforeseen reason. This might be a bug. Please see log for details."),
                 )
 
-    def msg(self, update: Update, context: CallbackContext,
+    def msg(self, update: Update, context: ContextTypes.DEFAULT_TYPE,
             forum_route: Optional[ForumRoute] = None) -> Message | None:
         """
         Process, wrap and dispatch messages from user.
@@ -341,7 +341,7 @@ class MasterMessageProcessor(LocaleMixin):
         else:
             return self.process_telegram_message(update, context, destination, quote=quote, edited=edited)
 
-    def process_telegram_message(self, update: Update, context: CallbackContext,
+    def process_telegram_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE,
                                  destination: EFBChannelChatIDStr, quote: bool = False,
                                  edited: Optional["MsgLog"] = None,
                                  selected_identity: Optional[SourceIdentity] = None) -> Message | None:
@@ -664,7 +664,7 @@ class MasterMessageProcessor(LocaleMixin):
                     "Attachment is too large ({size}). Maximum allowed by Telegram Bot API is {max_size}. (AT01)").format(
                     size=size_str, max_size=max_size_str))
 
-    def delete_message(self, update: Update, context: CallbackContext,
+    def delete_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE,
                        selected_identity: Optional[SourceIdentity] = None) -> Message | None:
         """Remove an arbitrary message from its remote chat.
         Triggered by command ``/rm``.
@@ -734,7 +734,8 @@ class MasterMessageProcessor(LocaleMixin):
         if part:
             # The remote chat removed the whole message, not only this part of it.
             first = copy.copy(etm_msg)
-            first.author = None  # Read from the log which message this is.
+            # None: read from the log which message this is. EFB types the author as always set.
+            first.author = None  # pyrefly: ignore[bad-assignment]
             if part["number"] > 1:
                 first.uid = MessageID(str(etm_msg.uid).rsplit("_", 1)[0])
             self.channel.slave_messages.send_status(MessageRemoval(dest_channel, self.channel, first))
@@ -755,7 +756,7 @@ class MasterMessageProcessor(LocaleMixin):
         except TelegramError:
             sync_reply_text(self.bot, reply, self._("Message is removed in remote chat."))
 
-    def unsupported_message(self, update: Update, context: CallbackContext) -> None:
+    def unsupported_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         assert isinstance(update, Update)
         assert update.effective_message
 

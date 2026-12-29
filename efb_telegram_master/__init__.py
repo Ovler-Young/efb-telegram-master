@@ -8,7 +8,7 @@ import time
 import gettext
 import shlex
 from gettext import NullTranslations, translation
-from typing import Optional, List, Callable
+from typing import Any, Optional, List, Callable
 from xmlrpc.server import SimpleXMLRPCServer
 
 import telegram  # lgtm [py/import-and-import-from]
@@ -19,7 +19,7 @@ from PIL import Image, WebPImagePlugin
 from ruamel.yaml import YAML
 from telegram import Update, Message
 from telegram.constants import ChatType
-from telegram.ext import CommandHandler, CallbackQueryHandler, CallbackContext, TypeHandler
+from telegram.ext import CommandHandler, CallbackQueryHandler, ContextTypes, TypeHandler
 
 import ehforwarderbot  # lgtm [py/import-and-import-from]
 from ehforwarderbot import Channel, coordinator
@@ -90,7 +90,7 @@ class TelegramChannel(MasterChannel):
     START_WAIT = 30  # seconds that a slave's message waits at most for the bot manager to start
 
     # Constants
-    config: dict
+    config: dict[str, Any]  # read from YAML
 
     # Translator
     translator: NullTranslations = translation("efb_telegram_master",
@@ -193,7 +193,7 @@ class TelegramChannel(MasterChannel):
 
         self.rpc_utilities = RPCUtilities(self)
 
-    def observe_aggregation_boundary(self, update: Update, context: CallbackContext) -> None:
+    def observe_aggregation_boundary(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Close text append eligibility when a new Telegram message arrives."""
         message = update.message or update.channel_post
         if message is None:
@@ -264,7 +264,7 @@ class TelegramChannel(MasterChannel):
 
             self.config = data.copy()
 
-    def info(self, update: Update, context: CallbackContext) -> None:
+    def info(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """
         Show info of the current telegram conversation.
         Triggered by `/info`.
@@ -352,9 +352,10 @@ class TelegramChannel(MasterChannel):
 
     def info_channel(self, update: Update) -> str:
         """Generate string for chat linking info of a channel."""
+        assert update.effective_message
         chat = get_forwarded_chat(update.effective_message)
         assert chat is not None
-        links = self.db.get_chat_assoc(master_uid=etm_utils.chat_id_to_str(self.channel_id, chat.id))
+        links = self.db.get_chat_assoc(master_uid=etm_utils.chat_id_to_str(self.channel_id, ChatID(str(chat.id))))
         if links:  # Linked chat
             # TRANSLATORS: ‘channel’ here refers to a Telegram channel.
             msg = self._("The channel {group_name} ({group_id}) is linked to:") \
@@ -371,7 +372,9 @@ class TelegramChannel(MasterChannel):
 
     def info_group(self, update: Update) -> str:
         """Generate string for chat linking info of a group."""
-        links = self.db.get_chat_assoc(master_uid=etm_utils.chat_id_to_str(self.channel_id, update.message.chat_id))
+        assert update.message  # channel posts stop at the handler for non-admins
+        links = self.db.get_chat_assoc(
+            master_uid=etm_utils.chat_id_to_str(self.channel_id, ChatID(str(update.message.chat_id))))
         if links:  # Linked chat
             msg = self._("The group {group_name} ({group_id}) is linked to:").format(
                 group_name=update.message.chat.title,
@@ -416,7 +419,7 @@ class TelegramChannel(MasterChannel):
                     )
         return msg
 
-    def update_locale(self, update: Update, context: CallbackContext) -> None:
+    def update_locale(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.flag('auto_locale'):
             return
         if not update.effective_user or not update.effective_user.language_code:
@@ -442,7 +445,7 @@ class TelegramChannel(MasterChannel):
             fallback=True,
         )
 
-    def start(self, update: Update, context: CallbackContext) -> None:
+    def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """
         Process bot command `/start`.
         """
@@ -480,7 +483,7 @@ class TelegramChannel(MasterChannel):
             return raw_args
         return args
 
-    def confirm_send(self, update: Update, context: CallbackContext) -> None:
+    def confirm_send(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """An admin may confirm a held send by replying to its actual Telegram message."""
         user, message = update.effective_user, update.effective_message
         if user is None or user.id not in self.config["admins"] or message is None:
@@ -502,7 +505,7 @@ class TelegramChannel(MasterChannel):
                         "Delivery confirmed; stored message log retained. No resend was made." if complete else
                         "Telegram receipt saved; MsgLog reconciliation remains pending. No resend will be made.")
 
-    def react(self, update: Update, context: CallbackContext) -> None:
+    def react(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """React to a message."""
         assert isinstance(update, Update)
         assert isinstance(update.effective_message, Message)
@@ -600,7 +603,7 @@ class TelegramChannel(MasterChannel):
             sync_reply_text(self.bot_manager, message, prompt)
             return
 
-    def help(self, update: Update, context: CallbackContext) -> None:
+    def help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         assert isinstance(update, Update)
         assert isinstance(update.message, Message)
         txt = self._("EFB Telegram Master Channel\n"
@@ -645,7 +648,7 @@ class TelegramChannel(MasterChannel):
         self.chat_binding.start_chat_sweep()
         self.bot_manager.polling()
 
-    def error(self, update: object, context: CallbackContext) -> None:
+    def error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         """
         Print error to console, and send error message to first admin.
         Triggered by python-telegram-bot error callback.
@@ -789,7 +792,7 @@ class TelegramChannel(MasterChannel):
             return msg_log.build_etm_msg(self.chat_manager)
         return None
 
-    def void_callback_handler(self, update: Update, context: CallbackContext) -> None:
+    def void_callback_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         assert isinstance(update, Update)
         assert update.effective_message
         assert update.effective_chat
