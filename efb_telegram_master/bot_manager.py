@@ -1362,7 +1362,8 @@ class TelegramBotManager(LocaleMixin):
         from .queued_log import decode_aggregation
         payload = None if row.log_context is None else self._outbound_queue.aggregation_context(row.id)
         context = decode_aggregation(payload) if payload else None
-        return (context is not None and context["kind"] == ContextKind.LOGICAL and not context.get("base")
+        return (context is not None and context["kind"] == ContextKind.LOGICAL
+                and not (context.get("base") and self.live_aggregation.base_to_join(row.id))
                 and any("media" in member and member["media"][0] == TGMsgType.Animation for member in context["members"]))
 
     @staticmethod

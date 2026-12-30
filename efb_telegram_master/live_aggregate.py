@@ -514,6 +514,7 @@ class LiveTextAggregation:
         try:
             stream = self.streams.setdefault(key, _Stream())
             stream.low_delivery = low
+            stream.digest = None
             if not low:
                 self.close(key, CloseReason.INDEPENDENT_DELIVERY)
             token = self._independent.set((key, self._existing_tail(stream), reserved))

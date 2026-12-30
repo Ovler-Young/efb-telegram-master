@@ -94,20 +94,43 @@ def test_a_text_joins_the_photo_unless_a_sticker_stands_between(runtime, chat, s
     assert shown(runtime) == (["photo", "sticker", ["text"]] if sticker_is_sent else [["photo", "text"], "sticker"])
 
 
-def test_a_large_file_parts_texts_only_where_it_stands(runtime, chat, monkeypatch, tmp_path):
+@pytest.fixture
+def send_large_file(runtime, chat, monkeypatch, tmp_path):
     monkeypatch.setattr(SlaveMessageProcessor, "LOW_FILE_BYTES", 1)
     runtime.transport.send_document = lambda chat_id, document, caption, **_: runtime.transport.send_sticker(chat_id, "f")
+    path = tmp_path / "a.bin"
+    path.write_bytes(b"content")
+
+    def send():
+        message = message_of("file", "text")
+        message.type, message.text, message.filename, message.mime = MsgType.File, "", "a.bin", "application/octet-stream"
+        message.path = path
+        with path.open("rb") as message.file:
+            chat.send_message(message)
+
+    return send
+
+
+def test_a_large_file_parts_texts_only_where_it_stands(runtime, chat, send_large_file):
     text(chat, "one")
     complete(runtime)
-    message = message_of("file", "text")
-    message.type, message.text, message.filename, message.mime = MsgType.File, "", "a.bin", "application/octet-stream"
-    message.path = tmp_path / "a.bin"
-    message.path.write_bytes(b"content")
-    with message.path.open("rb") as message.file:
-        chat.send_message(message)
+    send_large_file()
     text(chat, "two")
     drain(runtime)
     assert shown(runtime) == [["one", "two"], "file"]
+
+
+@pytest.mark.parametrize("file_is_sent", [True, False])
+def test_a_picture_posted_again_after_a_large_file_is_shown(runtime, chat, send_large_file, file_is_sent):
+    send_picture(runtime, chat, "picture")
+    complete(runtime)
+    send_large_file()
+    if file_is_sent:
+        drain(runtime)
+    send_picture(runtime, chat, "again")
+    drain(runtime)
+    assert [call[0] for call in runtime.transport.calls].count("send_photo") == 2
+    assert sorted(shown(runtime)) == ["again", "file", "picture"]
 
 
 def test_the_bot_of_a_message_adds_to_it_while_it_can(runtime):
