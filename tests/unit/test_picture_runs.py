@@ -198,10 +198,9 @@ def telegram_message(manager, replied_to=None):
 @pytest.mark.parametrize("between", [
     lambda runtime, slave_messages: post(slave_messages, "x", 1, "a text", author="Bob"),
     lambda runtime, slave_messages: post(slave_messages, "x", 1, author="Bob"),
-    lambda runtime, slave_messages: post(slave_messages, "x", 1, **{VENDOR_KEY: True}),
     lambda runtime, slave_messages: telegram_message(runtime),
     lambda runtime, slave_messages: telegram_message(runtime, replied_to=1),
-], ids=["text", "picture", "sticker", "from Telegram", "reply from Telegram"])
+], ids=["text", "picture", "from Telegram", "reply from Telegram"])
 @pytest.mark.parametrize("delivered", [True, False])
 def test_another_message_in_between_ends_the_run(runtime, chat, between, delivered):
     slave_messages = processor(runtime)
@@ -215,6 +214,24 @@ def test_another_message_in_between_ends_the_run(runtime, chat, between, deliver
     drain(runtime)
     messages = visible(chat)
     assert "a.png" in messages[0] and messages[-1] == "<tg-collage>[b.png][c.png]</tg-collage>"
+
+
+@pytest.mark.parametrize("sticker_is_sent", [True, False])
+def test_a_sticker_parts_pictures_only_where_it_stands(runtime, chat, sticker_is_sent):
+    slave_messages = processor(runtime)
+    post(slave_messages, "a", 0)
+    drain(runtime)
+    post(slave_messages, "x", 1, author="Bob", **{VENDOR_KEY: True})
+    if sticker_is_sent:
+        drain(runtime)
+    post(slave_messages, "b", 2)
+    drain(runtime)
+    if sticker_is_sent:
+        post(slave_messages, "c", 3)
+        drain(runtime)
+    assert visible(chat) == (
+        ["photo a.png: Alice:\n🖼️", "a sticker", "<tg-collage>[b.png][c.png]</tg-collage>"] if sticker_is_sent
+        else ["<tg-collage>[a.png][b.png]</tg-collage>", "a sticker"])
 
 
 def test_a_run_that_ends_while_the_next_picture_is_stored_leaves_no_file(runtime, chat):

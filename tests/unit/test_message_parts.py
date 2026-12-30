@@ -316,7 +316,7 @@ def test_what_waited_for_a_message_with_many_gifs_follows_its_last_piece(
         restart(runtime, make_queue)
     slave_messages.send_message(message_of("later", "later"))
     drain(runtime)
-    assert words(shown) == [*PIECES, ["later"], ["a sticker"]]
+    assert words(shown) == [*PIECES[:-1], [*PIECES[-1], "later"], ["a sticker"]]
 
 
 def test_an_edit_and_a_text_between_the_pieces_of_a_message_with_many_gifs(
