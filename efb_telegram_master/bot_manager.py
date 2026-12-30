@@ -1307,6 +1307,9 @@ class TelegramBotManager(LocaleMixin):
 
         # The bot that sends the source's other messages comes first for these, and later for a low row.
         preferred_rank, main_rank, other_rank = (1, 2, 0) if row.priority < 0 else (0, 1, 2)
+        base = None if row.log_context is None or row.priority < 0 else self.live_aggregation.base_to_join(row.id)
+        if base and base["owner"] is None:
+            main_rank = -1
         candidates: list[tuple[int, str, SenderSelection, float]] = []
         main_selection = SenderSelection(self._bot, None)
         main_result = self._select_available_sender(main_selection, chat_id, now, gif, spare)
@@ -1335,7 +1338,8 @@ class TelegramBotManager(LocaleMixin):
                     else:
                         continue
                     preferred = self.bot_pool.preferred_sender(row.slave_id) if row.slave_id else None
-                    affinity_rank = preferred_rank if preferred is auxiliary else other_rank
+                    affinity_rank = (-1 if base and base["owner"] == str(auxiliary.bot_id)
+                                     else preferred_rank if preferred is auxiliary else other_rank)
                     candidates.append((affinity_rank, str(auxiliary.bot_id), selection, deadline))
         selectable = [candidate for candidate in candidates if candidate[3] <= now]
         if selectable:
@@ -1358,7 +1362,8 @@ class TelegramBotManager(LocaleMixin):
         from .queued_log import decode_aggregation
         payload = None if row.log_context is None else self._outbound_queue.aggregation_context(row.id)
         context = decode_aggregation(payload) if payload else None
-        return (context is not None and context["kind"] == ContextKind.LOGICAL and not context.get("base")
+        return (context is not None and context["kind"] == ContextKind.LOGICAL
+                and not (context.get("base") and self.live_aggregation.base_to_join(row.id))
                 and any("media" in member and member["media"][0] == TGMsgType.Animation for member in context["members"]))
 
     @staticmethod
@@ -2078,6 +2083,9 @@ class TelegramBotManager(LocaleMixin):
             if context is not None and context["kind"] != ContextKind.BOUNDARY:
                 real_tg_msg, sender_bot_id, file_bot_id = self._decode_queued_completion_receipt(row.completion_receipt)
                 return self.live_aggregation.reconcile(row, real_tg_msg, sender_bot_id, file_bot_id)
+            if context is not None and row.priority < 0:
+                self.live_aggregation.low_delivered(
+                    context["key"], self._decode_queued_completion_receipt(row.completion_receipt)[0].message_id)
             legacy_context = context["legacy_context"] if context else row.log_context
             if legacy_context is None:
                 return True

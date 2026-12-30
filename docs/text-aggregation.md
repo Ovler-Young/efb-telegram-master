@@ -123,13 +123,20 @@ these reasons:
 | `route-changed` | The source now delivers to another chat or topic. |
 | `idle` | No new message for `text_aggregation_idle_seconds`. |
 | `capacity` | The messages that still wait in the queue fill a combined message: one more would exceed `text_aggregation_max_members` or `text_aggregation_max_payload_bytes`, or Telegram's limit on its length or files. |
-| `independent-delivery` | A media, command or oversized message is sent on its own. |
+| `independent-delivery` | A media, command or oversized message is sent on its own. A [low-priority](delivery-recovery.md#low-priority) one, such as a QQ sticker, does not count here (see below). |
 | `split-tail-<kind>` | A batch that was not sent yet was split, and its last row is now a `boundary`, `source` or `redirect` row. |
 
 At most once a minute the log has a WARNING with a tally of them, for example
 `Live aggregation container closes in the last interval: {'idle': 3, 'capacity': 1} (latest capacity)`.
-A full combined message that is already in the chat, or on its way, is followed by
-a new one too, but the tally does not count that.
+
+A new combined message also starts in these cases, which the tally does not count:
+
+* The last one is full and already in the chat, or on its way.
+* A low-priority message, a QQ sticker or a large file, stands below the last one.
+  Until it is in the chat, which can take a while, texts still join the message above it.
+* The bot that sent the last one cannot send now, because of a rate limit for
+  example. Only that bot can add to its message, so another bot starts a new one
+  and the texts do not wait. As long as the first bot can send, it goes on.
 
 ## Messages in parts
 
@@ -212,8 +219,9 @@ as before.
 - The deletion is queued in the same step that hands over the new message, so a
   restart does not skip it. If Telegram refuses the deletion, the photo stays
   and ETM does not try again.
-- A message of another sender, a sticker, a file, a new Telegram message in the
-  chat or a restart of ETM ends the run. A message that is full (50 files or
+- A message of another sender, a file, a new Telegram message in the
+  chat or a restart of ETM ends the run. A sticker or a file of 100 MB or more ends it
+  once it is in the chat, as for texts. A message that is full (50 files or
   [too long](#how-long-a-message-with-files-can-be)) does not: the next picture
   starts another message.
 - One call uploads at most `ANIMATION_LIMIT` GIFs. If more of them wait, the

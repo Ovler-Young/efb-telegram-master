@@ -62,8 +62,13 @@ class _Stream:
     image_row: int | None = None
     # The sender of the pictures the next one may join, and when the first and last of them were sent. Memory only.
     run: tuple[str, int, int] | None = None
+    # The last delivered low row: no message above it takes new members. Memory only.
+    low_message_id: int = 0
+    # A low delivery has begun, which ends the container only if it queues a row that is not low. Memory only.
+    low_delivery: bool = False
 
     def close(self) -> None:
+        self.low_delivery = False
         self.closed = (self.base, self.generation)
         self.base = None
         self.lead = None
@@ -496,8 +501,11 @@ class LiveTextAggregation:
         return most
 
     @contextmanager
-    def independent(self, key: AggregationKey) -> Generator[None]:
-        """Order the existing independent send between this topic's text batches."""
+    def independent(self, key: AggregationKey, *, low: bool = False) -> Generator[None]:
+        """Order the existing independent send between this topic's text batches.
+
+        A ``low`` send may reach the chat after later texts, so it ends the container only once it is there.
+        """
         key = tuple(key)
         # Reserve the ordering boundary until the first independent request is
         # durable. The enqueue hook releases this lock before any blocking wait.
@@ -505,7 +513,10 @@ class LiveTextAggregation:
         reserved = [True]
         try:
             stream = self.streams.setdefault(key, _Stream())
-            self.close(key, CloseReason.INDEPENDENT_DELIVERY)
+            stream.low_delivery = low
+            stream.digest = None
+            if not low:
+                self.close(key, CloseReason.INDEPENDENT_DELIVERY)
             token = self._independent.set((key, self._existing_tail(stream), reserved))
             try:
                 yield
@@ -517,10 +528,17 @@ class LiveTextAggregation:
 
     def follow_image(self, key: AggregationKey, member: SourceMember, digest: bytes | None, *, lead: bool) -> None:
         stream = self.streams[tuple(key)]
-        stream.lead = member if lead else None
         stream.digest = digest
         stream.last_new = member["received_time"].timestamp()
-        self._start_run(stream, member)
+        if not stream.low_delivery:
+            stream.lead = member if lead else None
+            self._start_run(stream, member)
+
+    def low_delivered(self, key: AggregationKey, message_id: int) -> None:
+        """A low row stands in the chat now: later texts go below it."""
+        stream = self.streams.get(tuple(key))
+        if stream is not None:
+            stream.low_message_id = max(stream.low_message_id, message_id)
 
     def repeat(self, key: AggregationKey, digest: bytes | None, member: SourceMember, *, silent: bool = False) -> bool:
         """Add an image identical to the one just sent as a text member instead of sending it again."""
@@ -538,6 +556,8 @@ class LiveTextAggregation:
         key, predecessor, _ = boundary
         source = self._source_delivery.get()
         stream = self.streams[key]
+        if stream.low_delivery and any(request.kwargs.get("_send_mode") != "low" for request in requests):
+            self.close(key, CloseReason.INDEPENDENT_DELIVERY)
         contexts: list[QueueRequest] = []
         for request in requests:
             if source is not None:
@@ -690,15 +710,13 @@ class LiveTextAggregation:
         else:
             if not self.fits(context["members"]):
                 self._split_batch(row, context)
-            base = context.get("base")
-            if base:
+            base = self._batch_base(context)
+            if base and context.get("base"):
                 # An update confirmed after this batch was queued is the state to build on.
                 log = self.manager.channel.db.get_msg_log(
                     master_msg_id=TgChatMsgIDStr(f"{context['key'][1]}.{base['message_id']}"))
                 if log and log.aggregate and log.aggregate["revision"] > base["aggregate"]["revision"]:
                     base = AggregateBase({**base, "aggregate": log.aggregate})
-            elif context.get("lead") and not context.get("incoming_boundary"):
-                base = self._image_base(context)
             members = context["members"]
             children = None
         owner = base["owner"] if base else None
@@ -861,6 +879,20 @@ class LiveTextAggregation:
             format_version=1, kind=ContextKind.REDIRECT, key=key, member=member, message=member_message(member),
             old_container_id=container_id, generation=context["generation"], members=[], handoff=False, frozen=True)
         return self.queue.materialize_aggregation(row.id, "send_message", kwargs, encode_aggregation(frozen), selection)
+
+    def _batch_base(self, context: AggregationContext) -> AggregateBase | None:
+        """The delivered message that a batch joins, None if there is none or if a low row stands below it."""
+        base = context.get("base")
+        if not base and context.get("lead") and not context.get("incoming_boundary"):
+            base = self._image_base(context)
+        stream = self.streams.get(tuple(context["key"]))
+        return None if base and stream and base["message_id"] < stream.low_message_id else base
+
+    def base_to_join(self, row_id: int) -> AggregateBase | None:
+        """The delivered message that a queued batch joins: only the bot that sent it can add to it."""
+        payload = self.queue.aggregation_context(row_id)
+        context = decode_aggregation(payload) if payload else None
+        return self._batch_base(context) if context and context["kind"] == ContextKind.LOGICAL else None
 
     def _image_base(self, context: AggregationContext) -> AggregateBase | None:
         lead = cast("SourceMember", context["lead"])  # The caller checked it.

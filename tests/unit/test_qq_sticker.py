@@ -441,7 +441,7 @@ def test_no_message_waits_for_a_gif_being_made(stickers, making):
 
 
 @pytest.mark.parametrize("restarted", [False, True])
-def test_the_texts_around_a_waiting_sticker_stay_two_messages_above_it(stickers, making, make_queue, caplog, restarted):
+def test_the_texts_around_a_waiting_sticker_share_the_message_above_it(stickers, making, make_queue, caplog, restarted):
     manager = stickers.manager
     manager.channel.flag.config["text_aggregation_window_seconds"] = 0
     send_text(stickers, "first")
@@ -453,13 +453,12 @@ def test_the_texts_around_a_waiting_sticker_stay_two_messages_above_it(stickers,
     send_text(stickers, "after")
     send_text(stickers, "last")
     complete(manager)
-    complete(manager)
-    assert [call[0] for call in manager.transport.calls] == ["send_message", "edit_message_text", "send_message"]
+    assert [call[0] for call in manager.transport.calls] == ["send_message", "edit_message_text"]
     assert "never resolve" not in caplog.text, "a text was linked to the sticker"
     making.set()
-    assert finish(stickers)[3:] == ["send_sticker"]
+    assert finish(stickers)[2:] == ["send_sticker"]
     assert [[text for text in ("first", "before", "after", "last") if text in call[2]]
-            for call in manager.transport.calls[:3]] == [["first"], ["first", "before"], ["after", "last"]]
+            for call in manager.transport.calls[:2]] == [["first"], ["first", "before", "after", "last"]]
 
 
 @pytest.mark.parametrize("local_api", [False, True])  # a local Bot API server reads the GIF from a shared directory

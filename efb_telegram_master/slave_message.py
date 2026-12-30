@@ -533,7 +533,7 @@ class SlaveMessageProcessor(LocaleMixin):
                 sent_time = None if part else self._run_time(msg)
                 if (not msg.edit and (self.flag("text_aggregation") or key in aggregation.streams
                                       or sent_time is not None)):
-                    with aggregation.independent(key):
+                    with aggregation.independent(key, low=not msg.commands and self._is_low(msg)):
                         aggregation.close_source_routes(key)
                         if msg.type in (MsgType.Image, MsgType.Animation) and not msg.commands and target is None:
                             member = make_source_member(
@@ -1204,6 +1204,11 @@ class SlaveMessageProcessor(LocaleMixin):
             return html.escape(text[start:end])
         return text
 
+    def _is_low(self, msg: Message) -> bool:
+        """Whether no other message waits for this one: a sticker of QQ or a large file."""
+        return (qq_sticker.is_marked(msg) or qq_sticker.STICKER_KEY in (msg.vendor_specific or {})
+                or (msg.type in (MsgType.File, MsgType.Video) and media_size(msg.file) >= self.LOW_FILE_BYTES))
+
     def _make_send_kwargs(self, msg: Message,
                           old_msg_id: Optional[OldMsgID] = None,
                           *,
@@ -1217,8 +1222,7 @@ class SlaveMessageProcessor(LocaleMixin):
                 send_mode = force_send_mode
             elif old_msg_id is not None or msg.commands:
                 send_mode = 'blocking'
-            elif (qq_sticker.is_marked(msg) or qq_sticker.STICKER_KEY in (msg.vendor_specific or {})
-                    or (msg.type in (MsgType.File, MsgType.Video) and media_size(msg.file) >= self.LOW_FILE_BYTES)):
+            elif self._is_low(msg):
                 send_mode = 'low'
             else:
                 send_mode = 'eventual'
