@@ -15,12 +15,11 @@ from io import BytesIO
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from tempfile import NamedTemporaryFile
-from typing import Any, Dict, NamedTuple, Optional, Tuple, TYPE_CHECKING, IO, cast
+from typing import Any, Dict, NamedTuple, Optional, Tuple, TYPE_CHECKING, IO, NewType, cast
 
 import ffmpeg
 import telegram
 from PIL import Image, ImageOps
-from typing_extensions import NewType
 
 from ehforwarderbot import Channel
 from ehforwarderbot.chat import BaseChat, ChatMember, GroupChat, PrivateChat, SystemChat

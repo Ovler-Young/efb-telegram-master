@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable, Collection, Mapping
 from contextvars import ContextVar
-from typing import Any, Protocol, TypeAlias, cast
+from typing import Any, Protocol, TypeAlias, cast, override
 
 import httpx
 from telegram import Chat, Message, MessageOriginChannel
@@ -27,6 +27,7 @@ class _NotedUpload(httpx.AsyncByteStream):
         self._body = body
         self._note = note
 
+    @override
     async def __aiter__(self) -> AsyncIterator[bytes]:
         # In a thread, because the note waits for the database, and other requests share this loop.
         await asyncio.to_thread(self._note, False)

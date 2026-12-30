@@ -24,7 +24,7 @@ from concurrent.futures import Executor, Future
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Callable, IO, Iterable, Iterator, Mapping, Optional, Protocol, TYPE_CHECKING, cast, final
+from typing import Any, Callable, IO, Iterable, Iterator, Mapping, Optional, Protocol, TYPE_CHECKING, cast, final, override
 from urllib.parse import unquote, urlsplit
 
 from telegram import (
@@ -545,6 +545,7 @@ class _NamedMediaFile(io.BufferedReader):
         self._filename = filename
 
     @property
+    @override
     def name(self) -> str:
         if self._filename is None:
             raise AttributeError("Unnamed media stream")

@@ -3,9 +3,7 @@
 import io
 import pickle
 from types import SimpleNamespace
-from typing import cast, overload
-
-from typing_extensions import NotRequired, TypedDict
+from typing import NotRequired, TypedDict, cast, overload, override
 
 from ehforwarderbot.channel import Channel
 from ehforwarderbot.chat import Chat, ChatMember, GroupChat
@@ -43,6 +41,7 @@ class MessagePart(TypedDict):
 class LogMessage(ETMMsg):
     """Only used for durable MsgLog input, never as a media delivery object."""
 
+    @override
     def __setstate__(self, state: dict[str, object]) -> None:
         # Message.__setstate__ accesses self.path, which calls ETMMsg._load_file.
         # For historical contexts that can download/transcode an entire quoted
@@ -58,6 +57,7 @@ class LogMessage(ETMMsg):
 class LogUnpickler(pickle.Unpickler):
     """Read trusted old queue contexts without EFB's media restoration hooks."""
 
+    @override
     def find_class(self, module: str, name: str) -> object:
         if (module, name) in {
             ("efb_telegram_master.message", "ETMMsg"),

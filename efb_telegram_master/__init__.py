@@ -8,7 +8,7 @@ import time
 import gettext
 import shlex
 from gettext import NullTranslations, translation
-from typing import Any, Optional, List, Callable
+from typing import Any, Optional, List, Callable, override
 from xmlrpc.server import SimpleXMLRPCServer
 
 import telegram  # lgtm [py/import-and-import-from]
@@ -771,6 +771,7 @@ class TelegramChannel(MasterChannel):
             return None
         return self.slave_messages.send_status(status)
 
+    @override
     def get_message_by_id(self, chat: Chat,
                           msg_id: MessageID) -> Optional[EFBMessage]:
         from .member_selection import current_source_route
@@ -804,6 +805,7 @@ class TelegramChannel(MasterChannel):
                                                message_id=update.effective_message.message_id,
                                                cache_time=180)
 
+    @override
     def stop_polling(self) -> None:
         if getattr(self, "_stop_polling_called", False):
             return

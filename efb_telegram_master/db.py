@@ -15,7 +15,8 @@ from enum import Enum
 from functools import wraps
 from typing import (
     Any, Callable, Collection, Concatenate, Dict, Iterable, List, Mapping, Optional, ParamSpec, Protocol, Tuple, TYPE_CHECKING,
-    TypeVar, Union, cast, overload,
+    TypedDict, TypeVar, Union, cast, overload,
+    override,
 )
 
 from peewee import (
@@ -43,7 +44,6 @@ from .db_runtime import (
     SCHEMA_LOCK, DataDirectoryLock, connection_scope, current_schema, postgresql_database, sqlite_database,
 )
 from telegram import Message
-from typing_extensions import TypedDict
 
 from ehforwarderbot import Message as EFBMessage
 from ehforwarderbot import utils, Channel, coordinator, MsgType
@@ -83,6 +83,7 @@ def replace_nul(text: str) -> str:
 class ContentTextField(TextField):
     """Message and chat text. On PostgreSQL, U+0000 is stored as U+FFFD; SQLite keeps it."""
 
+    @override
     def db_value(self, value: object) -> object:
         value = super().db_value(value)
         if isinstance(value, str) and "\x00" in value:

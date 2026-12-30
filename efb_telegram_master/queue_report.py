@@ -27,7 +27,7 @@ import sqlite3
 import sys
 from contextlib import closing
 from pathlib import Path
-from typing import Any, NamedTuple, Protocol, TextIO
+from typing import Any, NamedTuple, Protocol, TextIO, override
 
 QUEUE_FILENAME = "outbound-queue.sqlite3"
 # Must match POSTGRESQL_QUEUE_MARKER in outbound.py; this file runs without the package.
@@ -278,6 +278,7 @@ class _Unknown:
 
 
 class _TopicUnpickler(pickle.Unpickler):
+    @override
     def find_class(self, module: str, name: str):
         if module == "builtins":
             return super().find_class(module, name)

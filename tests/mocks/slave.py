@@ -7,8 +7,7 @@ from io import BytesIO
 from logging import getLogger
 from pathlib import Path
 from queue import Queue
-from typing import Set, Optional, List, IO, Dict, TypeVar, Tuple, BinaryIO
-from typing_extensions import Literal
+from typing import Set, Optional, List, IO, Dict, TypeVar, Tuple, BinaryIO, Literal
 from uuid import uuid4
 
 from ehforwarderbot import Message, Status, MsgType, Chat, coordinator

@@ -427,7 +427,7 @@ database tests in unit mode with PostgreSQL variables set, so the old
 unit/integration selector cannot silently skip them. The queue tests run on SQLite and,
 when the PostgreSQL variables are set, on PostgreSQL too (a `make_queue` fixture in
 `tests/unit/conftest.py` builds the queue on the backend under test), apart from tests that
-need a SQLite-only feature such as WAL or the Python 3.10 BLOB helper.
+need a SQLite-only feature such as WAL.
 
 With `TEST_POSTGRES_HOST`, `TEST_POSTGRES_PORT`, `TEST_POSTGRES_DB`,
 `TEST_POSTGRES_USER` and `TEST_POSTGRES_PASSWORD` pointing at a test server:

@@ -105,6 +105,7 @@ class ETMMsg(Message):
                 # libmagic with the first 1048176 bytes (1 MiB) of data.
                 mime = magic.from_buffer(file.read(1048576), mime=True)
                 # mime = mime or magic.from_file(file.name, mime=True)
+                file.seek(0)  # lottie reads from where this left the file
                 if type(mime) is bytes:
                     mime = mime.decode()
             self.mime = mime

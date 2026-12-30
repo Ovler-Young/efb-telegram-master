@@ -7,12 +7,11 @@ import pickle
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
-from typing import Any, List, NamedTuple, Optional, Tuple
+from typing import Any, List, NamedTuple, NotRequired, Optional, Tuple, TypedDict
 
 from ehforwarderbot.chat import Chat, ChatMember, SelfChatMember
 from telegram import InputMedia, InputMediaAnimation, InputMediaDocument, InputMediaPhoto, InputMediaVideo
 from telegram.constants import MessageLimit
-from typing_extensions import NotRequired, TypedDict
 
 from . import queued_log
 from .custom_emoji import AuthorEmojiHeader, UserEmoji, body_custom_emoji, custom_emoji_tag

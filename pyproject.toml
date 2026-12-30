@@ -5,7 +5,7 @@ readme = "README.rst"
 authors = [{ name = "Eana Hufwe", email = "ilove@1a23.com" }]
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE.md", "AUTHORS"]
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 keywords = [
     "ehforwarderbot",
     "EH Forwarder Bot",
@@ -19,8 +19,6 @@ classifiers = [
     "Intended Audience :: Developers",
     "Intended Audience :: End Users/Desktop",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
@@ -29,7 +27,7 @@ classifiers = [
 ]
 dependencies = [
     "ehforwarderbot>=2.0.0",
-    "setuptools==81.0.0; python_version>='3.9'",  # ehforwarderbot imports pkg_resources
+    "setuptools==81.0.0",  # ehforwarderbot imports pkg_resources
     "python-telegram-bot~=22.7",
     "python-magic",
     "ffmpeg-python",
@@ -44,7 +42,6 @@ dependencies = [
     "bullet>=2.2.0",
     "cjkwrap",
     "humanize",
-    "typing-extensions>=3.7.4.1",
     "prometheus_client",
     "psutil>=5.9,<8",
     "pyrate-limiter>=3.9.0",
@@ -100,10 +97,7 @@ include = ["efb_telegram_master*"]
 preset = "strict"
 project-includes = ["efb_telegram_master", "tests"]
 search-path = ["."]  # tests import each other
-python-version = "3.12"  # where the server is going; the code still has to run on 3.10
-
-[tool.pyrefly.errors]
-missing-override-decorator = false  # typing.override exists from Python 3.12
+python-version = "3.12"
 
 # Tests hand stand-ins to typed code on purpose; "basic" still finds names, imports and syntax that are wrong.
 [[tool.pyrefly.sub-config]]
