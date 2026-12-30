@@ -121,6 +121,20 @@ def test_an_animated_sticker_keeps_its_length(tgs_gif):
     assert milliseconds == pytest.approx(40 / 30 * 1000, abs=10)
 
 
+def test_a_fetched_animated_sticker_becomes_a_gif(tgs_gif, monkeypatch):
+    sticker = Path('tests/mocks/AnimatedSticker.tgs').read_bytes()
+    file_meta = SimpleNamespace(file_path="stickers/file_1.tgs", file_size=len(sticker),
+                                download_to_memory=lambda out: out.write(sticker))
+    bot_manager = SimpleNamespace(get_file=lambda *args, **kwargs: file_meta, _transfer_min_mbps=None,
+                                  file_transfer_timeout=lambda floor, size: floor,
+                                  _runtime=SimpleNamespace(call=lambda written, timeout: written))
+    monkeypatch.setattr(coordinator, "master", SimpleNamespace(bot_manager=bot_manager), raising=False)
+    message = ETMMsg(type_telegram=TGMsgType.AnimatedSticker, file_id="sticker")
+
+    assert Image.open(message.get_file()).n_frames == tgs_gif.n_frames
+    assert message.mime == "image/gif"
+
+
 def test_aggregation_origin_configuration():
     assert ExperimentalFlagsManager(SimpleNamespace(config={}))("text_aggregation_origins") is None
     for invalid in ("tests.source", [1], [""]):
