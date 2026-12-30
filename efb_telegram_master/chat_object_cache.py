@@ -1,8 +1,6 @@
 import logging
 from contextlib import suppress
-from typing import TYPE_CHECKING, Optional, Dict, Tuple, Iterator, overload, MutableSequence, Collection
-
-from typing_extensions import Literal
+from typing import TYPE_CHECKING, Optional, Dict, Tuple, Iterator, overload, MutableSequence, Collection, Literal
 
 from ehforwarderbot import coordinator
 from ehforwarderbot.chat import Chat, ChatMember, BaseChat, SystemChatMember, SelfChatMember

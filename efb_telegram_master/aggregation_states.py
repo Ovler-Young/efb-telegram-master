@@ -13,9 +13,7 @@ are a separate machine in ``delivery_states``.
 from __future__ import annotations
 
 from enum import Enum
-from typing import TYPE_CHECKING, Optional, Tuple
-
-from typing_extensions import NotRequired, TypedDict
+from typing import TYPE_CHECKING, NotRequired, Optional, Tuple, TypedDict
 
 if TYPE_CHECKING:
     from .aggregate import AggregatePayload, SourceMember

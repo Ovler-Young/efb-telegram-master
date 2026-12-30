@@ -24,7 +24,7 @@ from collections import Counter
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Generator, Iterable, Iterator, Optional, Sequence, cast
+from typing import TYPE_CHECKING, Any, Callable, Generator, Iterable, Iterator, Optional, Sequence, cast, override
 
 from peewee import (
     AutoField, BigIntegerField, BlobField, BooleanField, CharField, CompositeKey, DateTimeField, DoubleField, FloatField,
@@ -480,6 +480,7 @@ def _media_payload(payload: bytes, visit: Callable[[_StoredMediaSnapshot], _Stor
     changed = False
 
     class MediaPickler(pickle.Pickler):
+        @override
         def reducer_override(self, value: object) -> Any:
             nonlocal changed
             if isinstance(value, _StoredMediaSnapshot):

@@ -4,7 +4,7 @@ import time
 from abc import ABC
 from contextlib import suppress
 from datetime import datetime
-from typing import Optional, TYPE_CHECKING, Pattern, List, Dict, Any, Union, TypeVar, overload, MutableSequence
+from typing import Optional, TYPE_CHECKING, Pattern, List, Dict, Any, Union, TypeVar, overload, MutableSequence, override
 
 from ehforwarderbot import Middleware, coordinator
 from ehforwarderbot.channel import SlaveChannel
@@ -256,11 +256,13 @@ class ETMChatMixin(ETMBaseChatMixin, Chat, ABC):
     def pickle(self) -> bytes:
         return pickle.dumps(self)
 
+    @override
     def remove_from_db(self) -> None:
         super().remove_from_db()
         for i in self.members:
             self.db.delete_slave_chat_info(self.module_id, i.uid, self.uid)
 
+    @override
     def add_self(self) -> ETMSelfChatMember:
         if getattr(self, 'self', None) and isinstance(self.self, ETMSelfChatMember):
             return self.self
@@ -292,6 +294,7 @@ class ETMChatMixin(ETMBaseChatMixin, Chat, ABC):
         self.members.append(member)
         return member
 
+    @override
     def make_system_member(self, name: str = "", alias: Optional[str] = None, id: ChatID = ChatID(""),
                            uid: ChatID = ChatID(""), vendor_specific: Optional[Dict[str, Any]] = None, description: str = "",
                            middleware: Optional[Middleware] = None) -> ETMSystemChatMember:
@@ -300,6 +303,7 @@ class ETMChatMixin(ETMBaseChatMixin, Chat, ABC):
         return ETMSystemChatMember(self.db, self, name=name, alias=alias, uid=uid,
                                    vendor_specific=vendor_specific, description=description, middleware=middleware)
 
+    @override
     def get_member(self, member_id: ChatID) -> ETMChatMember:
         return super().get_member(member_id)  # type: ignore
 

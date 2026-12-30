@@ -30,7 +30,7 @@ Bot API, ``python-telegram-bot``.
 Requirements
 ------------
 
--  Python >= 3.6
+-  Python >= 3.12
 -  EH Forwarder Bot >= 2.0.0
 -  ffmpeg
 -  libmagic
@@ -1041,7 +1041,7 @@ Development notes (CI and tooling)
   ``.github/workflows/live-tests.yml`` runs the same tests on GitHub; it is
   disabled there.
 - **CI Python versions**: GitHub Actions workflows in this branch run tests on
-  Python 3.10+ (and use Python 3.10 for Crowdin tasks).
+  Python 3.12+ (and use Python 3.12 for Crowdin tasks).
 - **Media sending with local Bot API**: when ``local_tdlib_api`` is enabled,
   ETM can copy files into a shared directory derived from ``api_base_file_url``
   (when it is a ``file://`` URL) for better container/shared-filesystem
