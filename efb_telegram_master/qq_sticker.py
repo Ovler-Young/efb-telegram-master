@@ -23,6 +23,7 @@ import itertools
 import logging
 import math
 import os
+import re
 import tempfile
 import threading
 import time
@@ -115,7 +116,7 @@ def animation(data: bytes, must_fit: bool = False) -> tuple[int, float] | None:
         for index in range(frames):
             image.seek(index)
             delay = image.info.get("duration") or 0
-            durations.append(delay if delay >= 20 else 100)  # as browsers and ffmpeg play tiny delays
+            durations.append(delay if delay >= 20 else 100)  # as browsers play tiny delays
     except (OSError, ValueError, Image.DecompressionBombError) as error:
         raise NotConvertible(f"unreadable picture: {error}") from error
     seconds = sum(durations) / 1000
@@ -164,6 +165,12 @@ def _static_sticker(data: bytes) -> bytes:
     raise NotConvertible("still sticker over 512 KB")
 
 
+def _with_browser_delays(data: bytes) -> bytes:
+    """The GIF with 100 ms for each delay of 10 ms, as browsers play it; ffmpeg takes 10 ms as it is, and so
+    dropped most frames of such a GIF, or all of them."""
+    return re.sub(rb"(?<=\x21\xf9\x04.)\x01\x00(?=.\x00[\x21\x2c])", b"\x0a\x00", data, flags=re.DOTALL)
+
+
 def _video_sticker(data: bytes, frames: int, seconds: float, must_fit: bool = False) -> bytes:
     factor = min(1.0, VIDEO_SECONDS / seconds) if seconds > 0 else 1.0
     source_rate = frames / (seconds * factor) if seconds > 0 else 30
@@ -171,11 +178,12 @@ def _video_sticker(data: bytes, frames: int, seconds: float, must_fit: bool = Fa
         source = os.path.join(directory, "in.gif")
         target = os.path.join(directory, "out.webm")
         with open(source, "wb") as file:
-            file.write(data)
+            file.write(_with_browser_delays(data))
         for quality, highest_rate in (*VIDEO_ATTEMPTS, LAST_VIDEO_ATTEMPT) if must_fit else VIDEO_ATTEMPTS:
             rate = max(1, min(highest_rate, round(source_rate)))
             utils._run_ffmpeg_command([
-                *(["nice"] if must_fit else []), "ffmpeg", "-y", "-loglevel", "error", "-i", source,
+                *(["nice"] if must_fit else []), "ffmpeg", "-y", "-loglevel", "error",
+                "-abort_on", "empty_output_stream", "-i", source,  # else a video without frames is a success
                 "-vf", (f"setpts=PTS*{factor:.5f},fps={rate},"
                         f"scale={STICKER_SIDE}:{STICKER_SIDE}:force_original_aspect_ratio=decrease"
                         ":force_divisible_by=2:flags=lanczos,format=yuva420p"),
