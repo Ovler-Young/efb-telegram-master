@@ -2,6 +2,7 @@ import datetime
 import io
 import logging
 import shutil
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import ffmpeg
 import pytest
 from ehforwarderbot import MsgType
 from PIL import Image
@@ -64,6 +66,21 @@ def test_an_animated_gif_becomes_a_short_small_webm(frames, frame_ms, background
     sticker_format, content, filename = make_sticker(gif(frames, frame_ms, background=background))
     assert (sticker_format, filename) == ("video", "sticker.webm")
     assert content[:4] == b"\x1a\x45\xdf\xa3" and len(content) <= 256 * 1024
+
+
+@needs_ffmpeg
+def test_a_video_sticker_has_every_frame_of_a_gif_with_10_ms_delays(tmp_path):
+    (tmp_path / "sticker.webm").write_bytes(make_sticker(gif(3, 10))[1])
+    packets = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "packet=pts_time", "-of", "csv=p=0",
+                              tmp_path / "sticker.webm"], capture_output=True, text=True, check=True).stdout
+    assert packets.replace(",", "").split() == ["0.000000", "0.100000", "0.200000"]
+
+
+@needs_ffmpeg
+def test_a_conversion_without_a_frame_fails(monkeypatch):
+    monkeypatch.setattr(qq_sticker, "_with_browser_delays", lambda data: data)
+    with pytest.raises(ffmpeg.Error, match="ffmpeg"):
+        make_sticker(gif(2, 10))
 
 
 @needs_ffmpeg
