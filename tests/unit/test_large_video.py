@@ -10,7 +10,7 @@ from io import BytesIO
 
 import pytest
 from PIL import Image
-from telegram import Bot, InputMediaVideo
+from telegram import Bot, InputFile, InputMediaVideo
 from telegram.request import BaseRequest
 
 from efb_telegram_master import bot_manager, utils
@@ -51,7 +51,8 @@ class Telegram(BaseRequest):
             thumbnail = entry.get("thumbnail")
             if thumbnail:
                 upload = request_data.multipart_data[thumbnail.removeprefix("attach://")][1]
-                thumbnail = Image.open(BytesIO(upload)).size
+                # A queued file is still unread; one that ETM made is bytes.
+                thumbnail = Image.open(BytesIO(upload) if isinstance(upload, bytes) else upload).size
             self.videos.append((entry.get("width"), entry.get("height"), entry.get("duration"), thumbnail))
         if method == "sendMessage":
             self.on_text()
@@ -111,6 +112,16 @@ def test_what_the_source_says_about_a_large_video_is_kept(tmp_path, make_queue, 
            **{RICH_MEDIA_KEY: [InputMediaVideo(videos[1].as_uri(), width=9, height=16, duration=7)]})
     _run(_manager(queue, telegram))
     assert telegram.videos == [(9, 16, 7, (240, 320))]
+
+
+def test_a_large_video_has_the_thumbnail_the_source_gives(tmp_path, make_queue, videos):
+    queue, telegram, picture = make_queue(tmp_path), Telegram(), BytesIO()
+    Image.new("RGB", (320, 180), "red").save(picture, "JPEG")
+    thumbnail = InputFile(picture.getvalue(), filename="thumbnail.jpg")
+    _queue(queue, "send_message", False, text="text",
+           **{RICH_MEDIA_KEY: [InputMediaVideo(videos[1].as_uri(), thumbnail=thumbnail)]})
+    _run(_manager(queue, telegram))
+    assert telegram.videos == [(480, 640, 3, (320, 180))]
 
 
 def test_a_large_file_that_cannot_be_read_goes_out_as_it_is(tmp_path, make_queue, caplog):

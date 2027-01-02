@@ -1584,8 +1584,11 @@ class TelegramBotManager(LocaleMixin):
                     request[f"file{index}"] = source
                     source = source.attach_uri or f"attach://file{index}"
                 entry = {"type": item.type, "media": source, **video_shape(item)}
-                if getattr(item, "thumbnail", None):
-                    entry["thumbnail"] = item.thumbnail
+                if thumbnail := getattr(item, "thumbnail", None):
+                    if isinstance(thumbnail, InputFile):
+                        request[f"thumbnail{index}"] = thumbnail
+                        thumbnail = thumbnail.attach_uri or f"attach://thumbnail{index}"
+                    entry["thumbnail"] = thumbnail
                 if item.type == "document":
                     # Otherwise Telegram takes a song, video or GIF for one and then refuses it as a document.
                     entry["disable_content_type_detection"] = True
